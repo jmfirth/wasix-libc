@@ -2352,3 +2352,10 @@ int munlockall(void) {
     __atomic_store_n(&g_locked_bytes, 0, __ATOMIC_SEQ_CST);
     return 0;
 }
+
+/* firebox#CTX ACCEPTANCE CANARY -- NEVER MERGE. A behavior-only change to
+ * mman.c that must reach every consumer through a provider rebuild alone. */
+__attribute__((constructor)) static void __firebox_ctx_canary(void) {
+    static const char msg[] = "ctx-canary: mman.c\n";
+    (void)write(2, msg, sizeof msg - 1);
+}
