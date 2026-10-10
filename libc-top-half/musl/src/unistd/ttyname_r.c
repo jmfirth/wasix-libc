@@ -33,7 +33,9 @@ int ttyname_r(int fd, char *name, size_t size)
 
 	return 0;
 #else
-	const char *path = fd == 0 ? "/dev/stdin" : fd == 1 ? "/dev/stdout" : fd == 2 ? "/dev/stderr" : "/dev/tty";
+	/* GFR: a terminal name denotes its device, not an fd alias. Opening
+	 * /dev/stderr for keyboard input must not duplicate a write-only fd. */
+	const char *path = "/dev/tty";
 	__wasi_tty_t tty;
 	int r = __wasilibc_tty_get_for_fd(fd, &tty);
 	if (r != 0) {
