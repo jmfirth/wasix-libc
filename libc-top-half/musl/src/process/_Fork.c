@@ -37,21 +37,25 @@ weak_alias(dummy, __aio_atfork);
  * and exit. */
 extern void __fbx_clear_pending_on_fork(void);
 
-/* firebox#6RT — whether fork() must refuse because the process maps writable
- * anonymous MAP_SHARED memory that is process-local (no shared window), which a
+/* firebox#6RT — whether fork() must refuse because the process maps anonymous
+ * MAP_SHARED memory that is process-local (no shared window), which a
  * memory-copying fork would silently split in two. Defined by the emulated-mman
- * object (libc-bottom-half/mman/mman.c); a program that never links mmap has no
- * such mapping, hence this weak default.
+ * object (libc-bottom-half/mman/mman.c): __wasix_mman_fork_lock takes mman's
+ * locks and answers under them, and __wasix_mman_fork_unlock releases them, in
+ * the parent and in the child. A program that never links mmap has no such
+ * mapping and no such lock, hence these weak defaults.
  *
  * ⚠️ NOT wired for a dynamically linked program. proc_fork has forked those
  * since #DZ0 (it refuses only copy_memory=false), but a shared libc.so whose
- * closure lacks mmap resolves this to its own weak default, and a thin main's
+ * closure lacks mmap resolves these to its own weak defaults, and a thin main's
  * mapping registry lives in the main's copy of mman, which libc.so cannot see —
  * so the refusal never fires there. Today's reach needs an asyncified dynamic
  * main with no shared window. The wiring is firebox#2BB: the main's
- * definition must reach libc.so. */
-static int __fbx_no_mman_fork_refusal(void) { return 0; }
-weak_alias(__fbx_no_mman_fork_refusal, __wasix_mman_fork_refused);
+ * definitions must reach libc.so. */
+static int __fbx_no_mman_fork_lock(void) { return 0; }
+static void __fbx_no_mman_fork_unlock(void) { }
+weak_alias(__fbx_no_mman_fork_lock, __wasix_mman_fork_lock);
+weak_alias(__fbx_no_mman_fork_unlock, __wasix_mman_fork_unlock);
 #endif
 
 pid_t _Fork(int copy_mem)
@@ -87,14 +91,6 @@ pid_t _Fork(int copy_mem)
 			return -1;
 		}
 	}
-	// firebox#6RT: a child that would get a private copy of memory the process
-	// maps MAP_SHARED|MAP_ANON is refused rather than silently unshared (see
-	// __wasix_mman_fork_refused). ENOMEM, the browser's answer for a writable
-	// file copy it cannot share. Only a memory-copying fork splits memory.
-	if (copy_mem && __wasix_mman_fork_refused()) {
-		errno = ENOMEM;
-		return -1;
-	}
 #endif
 	__block_all_sigs(&set);
 	__aio_atfork(-1);
@@ -107,7 +103,22 @@ pid_t _Fork(int copy_mem)
 #endif
 #else
 	__wasi_pid_t pid = -1;
-    int err = __wasi_proc_fork(copy_mem, &pid);
+	int err;
+	/* firebox#6RT: a child that would get a private copy of memory the process
+	 * maps MAP_SHARED|MAP_ANON is refused rather than silently unshared, with
+	 * ENOMEM, the browser's answer for a writable file copy it cannot share.
+	 * Only a memory-copying fork splits memory. mman's locks are held from the
+	 * check through proc_fork, so the answer cannot go stale and the child does
+	 * not inherit one held by a thread it lacks. They are taken last, after
+	 * every libc lock fork() and this function hold: no mman lock holder takes
+	 * a libc lock, so the order cannot invert (see __wasix_mman_fork_lock). */
+	const int mman_locked = copy_mem;
+	if (mman_locked && __wasix_mman_fork_lock())
+		err = __WASI_ERRNO_NOMEM;
+	else
+		err = __wasi_proc_fork(copy_mem, &pid);
+	if (mman_locked)
+		__wasix_mman_fork_unlock();
 	if (err != 0) {
 		/* firebox#87F/#XBX — TRANSLATE the WASI errno into the guest's own
 		 * numbering before it becomes `errno`. `__wasi_proc_fork` returns a

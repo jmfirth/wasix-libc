@@ -441,7 +441,7 @@ struct map {
     int host_protected;
     // firebox#6RT: 1 for MAP_SHARED anonymous memory (MAP_ANON, or a MAP_SHARED
     // of /dev/zero) that lives here, process-local, because no window took it.
-    // fork() refuses while one lives (__wasix_mman_fork_refused), whatever its
+    // fork() refuses while one lives (__wasix_mman_fork_lock), whatever its
     // protection: Blink's own mprotect can make a PROT_NONE one writable later.
     int anon_shared;
     // firebox#MMP: the mapped file's identity (st_dev, st_ino), recorded for a
@@ -1244,6 +1244,7 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
 static int wasix_fixed_unmap_shared_files(uintptr_t a, uintptr_t b);
 // firebox#6RT: defined with the anonymous-shared-memory helpers further down.
 static int wasix_fd_is_dev_zero(int fd);
+static int wasix_fd_is_unmappable_device(int fd);
 static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot, int flags);
 
 // firebox#MMP: a MAP_FIXED that fails after registering its range undoes it with
@@ -1253,7 +1254,9 @@ static void wasix_fixed_disarm_writeback(uintptr_t addr) {
     wasix_vma_lock_acquire();
     for (int i = 0; i < g_fixed_count; i++) {
         if (g_fixed_maps[i].addr == addr && g_fixed_maps[i].wb_fd >= 0) {
-            (void)close(g_fixed_maps[i].wb_fd);
+            // The raw import, not close(): close() is a cancellation point, and
+            // acting on a cancel here would exit the thread holding g_vma_lock.
+            (void)__wasi_fd_close((__wasi_fd_t)g_fixed_maps[i].wb_fd);
             g_fixed_maps[i].wb_fd = -1;
         }
     }
@@ -1543,6 +1546,15 @@ static int wasix_mmap_check_file_preconditions(int prot, int flags, int fd,
     // where mmap of a pipe/socket returns ENODEV rather than reading it.
     if (fds.fs_filetype != __WASI_FILETYPE_REGULAR_FILE &&
         fds.fs_filetype != __WASI_FILETYPE_CHARACTER_DEVICE) {
+        errno = ENODEV;
+        return -1;
+    }
+    // firebox#6RT: nor is a character device whose driver has no mmap — on Linux
+    // /dev/null, /dev/urandom, a tty or an input device returns ENODEV, private or
+    // shared. Mapping one as zeroed local memory was a false success. Asked of
+    // fstat, not of fs_filetype: the host's fdstat reports these devices as
+    // regular files (4) while fstat says S_ISCHR (MEASURED, 6RT lane).
+    if (wasix_fd_is_unmappable_device(fd)) {
         errno = ENODEV;
         return -1;
     }
@@ -2125,10 +2137,30 @@ static int wasix_fd_is_dev_zero(int fd) {
            a.st_ino == z.st_ino;
 }
 
+// firebox#6RT: is `fd` a character device mmap must refuse with ENODEV? Of the
+// devices Firebox installs, two have an mmap on Linux: /dev/zero (anonymous
+// memory) and the DRM render node (GEM buffers, served by the pread/msync
+// emulation). Every other one — /dev/null, /dev/urandom, input devices — has
+// none. The test is an allow-list, so a device added later fails ENODEV, the
+// honest answer, until it is given an mmap here. Identity is (st_dev, st_ino), as
+// for /dev/zero, because Firebox reports st_rdev 0 for every device (#TRD).
+static int wasix_fd_is_unmappable_device(int fd) {
+    struct stat a, d;
+    if (fd < 0 || fstat(fd, &a) != 0 || !S_ISCHR(a.st_mode))
+        return 0;
+    static const char *const mappable[] = {"/dev/zero", "/dev/dri/renderD128"};
+    for (size_t i = 0; i < sizeof mappable / sizeof *mappable; i++) {
+        if (stat(mappable[i], &d) == 0 && S_ISCHR(d.st_mode) && a.st_dev == d.st_dev &&
+            a.st_ino == d.st_ino)
+            return 0;
+    }
+    return 1;
+}
+
 // Map an unnamed object into the window. Returns the address, or MAP_FAILED when
 // the window cannot take it — no window (the browser, a small wasm64 memory), no
 // /dev/shm, a full window or registry. The caller then keeps the process-local
-// reservation, which fork() refuses to split (__wasix_mman_fork_refused). errno
+// reservation, which fork() refuses to split (__wasix_mman_fork_lock). errno
 // is unchanged either way.
 //
 // Every protection goes to the window, so a PROT_READ or PROT_NONE mapping is
@@ -2236,20 +2268,38 @@ static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot,
 // vfork and posix_spawn share or replace the memory and are not refused. Counted
 // whatever the protection: plain wasm has no guest mprotect, but Blink installs
 // its own (packages/blink/build.sh) that can make a PROT_NONE mapping writable.
-// _Fork.c holds the weak default (0) used when this object is not linked.
-int __wasix_mman_fork_refused(void) {
+//
+// _Fork (copy_mem only) calls __wasix_mman_fork_lock just before proc_fork and
+// __wasix_mman_fork_unlock just after it, in the parent and in the child, so:
+//   - the answer cannot go stale: no other thread can add a mapping between the
+//     check and the copy;
+//   - the child never inherits one of these spinlocks held mid-section by a
+//     thread that does not exist in it (proc_fork does not pause the other
+//     threads), which would spin its first mmap/munmap forever.
+// Lock order is the module's own: g_vma_lock, then g_res_lock, then
+// g_window_lock. No holder of any of them takes a libc lock (no malloc, free,
+// stdio or thread-list call; the only syscalls are fd_close and shm_file, which
+// take none), and _Fork takes these after every libc lock fork() holds (the
+// atfork locks, malloc, the thread list, aio, abort), so no order can invert.
+// _Fork.c holds the weak defaults used when this object is not linked.
+int __wasix_mman_fork_lock(void) {
     int refused = 0;
     wasix_vma_lock_acquire();
+    wasix_res_lock_acquire();
+    wasix_window_lock_acquire();
     for (size_t i = 0; i < g_frag_count && !refused; i++)
         refused = g_frags[i].hdr->anon_shared;
     for (int i = 0; i < g_fixed_count && !refused; i++)
         refused = g_fixed_maps[i].anon_shared;
-    wasix_vma_lock_release();
-    wasix_window_lock_acquire();
     for (int i = 0; i < g_window_count && !refused; i++)
         refused = g_window_maps[i].unshared;
-    wasix_window_lock_release();
     return refused;
+}
+
+void __wasix_mman_fork_unlock(void) {
+    wasix_window_lock_release();
+    wasix_res_lock_release();
+    wasix_vma_lock_release();
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags,
@@ -2287,6 +2337,11 @@ void *mmap(void *addr, size_t length, int prot, int flags,
         }
         // firebox#MMP: a fixed request at a live window mapping's address is a
         // replacement of THAT mapping, which only the host can perform.
+        // A device with no mmap is ENODEV here too (see the preconditions).
+        if ((flags & MAP_ANON) == 0 && wasix_fd_is_unmappable_device(fd)) {
+            errno = ENODEV;
+            return MAP_FAILED;
+        }
         if (wasix_window_addr_live((uintptr_t)addr))
             return wasix_mmap_fixed_window(addr, length, prot, flags, fd, offset);
         return wasix_mmap_fixed(addr, length, prot, flags, fd, offset);
