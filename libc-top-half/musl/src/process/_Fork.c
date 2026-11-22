@@ -41,10 +41,15 @@ extern void __fbx_clear_pending_on_fork(void);
  * anonymous MAP_SHARED memory that is process-local (no shared window), which a
  * memory-copying fork would silently split in two. Defined by the emulated-mman
  * object (libc-bottom-half/mman/mman.c); a program that never links mmap has no
- * such mapping, hence this weak default. A PIC thin main keeps its mapping
- * registry in its own copy of mman, which a shared libc.so's _Fork cannot see;
- * that is moot while proc_fork refuses PIC mains (gotcha 22), and must become an
- * import of the main's definition before PIC fork is enabled. */
+ * such mapping, hence this weak default.
+ *
+ * ⚠️ NOT wired for a dynamically linked program. proc_fork has forked those
+ * since #DZ0 (it refuses only copy_memory=false), but a shared libc.so whose
+ * closure lacks mmap resolves this to its own weak default, and a thin main's
+ * mapping registry lives in the main's copy of mman, which libc.so cannot see —
+ * so the refusal never fires there. Today's reach needs an asyncified dynamic
+ * main with no shared window. The wiring is firebox#2BB: the main's
+ * definition must reach libc.so. */
 static int __fbx_no_mman_fork_refusal(void) { return 0; }
 weak_alias(__fbx_no_mman_fork_refusal, __wasix_mman_fork_refused);
 #endif

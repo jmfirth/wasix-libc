@@ -439,6 +439,11 @@ struct map {
     //                  handed back to the allocator would fault a normal access).
     size_t prefix;
     int host_protected;
+    // firebox#6RT: 1 for MAP_SHARED anonymous memory (MAP_ANON, or a MAP_SHARED
+    // of /dev/zero) that lives here, process-local, because no window took it.
+    // fork() refuses while one lives (__wasix_mman_fork_refused), whatever its
+    // protection: Blink's own mprotect can make a PROT_NONE one writable later.
+    int anon_shared;
     // firebox#MMP: the mapped file's identity (st_dev, st_ino), recorded for a
     // file-backed mapping so a LATER mapping of the same object can be seeded from
     // this one's live bytes (wasix_seed_from_live_copy). On Linux every mapping of a
@@ -725,7 +730,7 @@ static struct {
     int wb_fd;
     int host_copy;
     off_t wb_off;
-    int anon_shared;   // firebox#6RT: a writable MAP_SHARED|MAP_ANON range (fork refuses)
+    int anon_shared;   // firebox#6RT: MAP_SHARED anonymous (or /dev/zero) memory (fork refuses)
 } g_fixed_maps[WASIX_MMAN_FIXED_MAX];
 static int g_fixed_count;
 
@@ -802,11 +807,35 @@ static struct {
                        //      never copies them itself
     dev_t dev;         // firebox#MMP: the mapped object's identity, so a later
     ino_t ino;         // mapping of the same object seeds from the window's bytes
+    int unshared;      // firebox#6RT: an unnamed object standing in for PRIVATE
+                       // memory (a MAP_FIXED|MAP_PRIVATE|MAP_ANON over a window
+                       // address). A fork would share it, so fork() refuses.
 } g_window_maps[WASIX_MMAN_WINDOW_MAX];
 static int g_window_count;
 
-static void wasix_window_register(uintptr_t addr, int fd, off_t offset,
-                                  size_t length, int writeback, dev_t dev, ino_t ino) {
+// firebox#6RT: g_window_maps/g_window_count were changed with no lock, so two
+// threads mapping or unmapping window memory at once could lose an entry (leaking
+// its held fd and host claim) or duplicate one (a double close() of whatever fd
+// then had that number). #6RT put every anonymous MAP_SHARED on this path. The
+// lock covers the array only: it is the innermost lock, and nothing that holds it
+// takes another lock or makes a syscall — callers copy an entry out, release it,
+// then act on the copy.
+static volatile int g_window_lock;
+static void wasix_window_lock_acquire(void) {
+    while (__atomic_exchange_n(&g_window_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
+}
+static void wasix_window_lock_release(void) {
+    __atomic_store_n(&g_window_lock, 0, __ATOMIC_RELEASE);
+}
+
+// Returns 1 if registered. On a full registry returns 0 and leaves `fd` to the
+// caller (the inode-pin callers close it; an anonymous mapping must not exist
+// untracked, so its caller undoes the mapping).
+static int wasix_window_register_entry(uintptr_t addr, int fd, off_t offset,
+                                       size_t length, int writeback, dev_t dev,
+                                       ino_t ino, int unshared) {
+    int ok = 0;
+    wasix_window_lock_acquire();
     if (g_window_count < WASIX_MMAN_WINDOW_MAX) {
         g_window_maps[g_window_count].addr = addr;
         g_window_maps[g_window_count].fd = fd;
@@ -815,8 +844,17 @@ static void wasix_window_register(uintptr_t addr, int fd, off_t offset,
         g_window_maps[g_window_count].writeback = writeback;
         g_window_maps[g_window_count].dev = dev;
         g_window_maps[g_window_count].ino = ino;
+        g_window_maps[g_window_count].unshared = unshared;
         g_window_count++;
-    } else {
+        ok = 1;
+    }
+    wasix_window_lock_release();
+    return ok;
+}
+
+static void wasix_window_register(uintptr_t addr, int fd, off_t offset,
+                                  size_t length, int writeback, dev_t dev, ino_t ino) {
+    if (!wasix_window_register_entry(addr, fd, offset, length, writeback, dev, ino, 0)) {
         // Registry full — cannot track the held fd for later close, so don't
         // leak it. The inode-pin is best-effort; drop it rather than leak.
         close(fd);
@@ -870,25 +908,38 @@ static size_t wasix_file_writeback_extent(int fd, off_t offset, size_t extent) {
 // requested extent (SIZE_MAX = whole mapping). Best-effort like the seed: a pwrite
 // error leaves the file partially synced rather than failing the sync.
 static void wasix_window_writeback(uintptr_t addr, size_t cap) {
+    int found = 0, writeback = 0, fd = -1;
+    off_t base_off = 0;
+    size_t map_length = 0;
+    wasix_window_lock_acquire();
     for (int i = 0; i < g_window_count; i++) {
         if (g_window_maps[i].addr == addr) {
-            if (!g_window_maps[i].writeback)
+            found = 1;
+            writeback = g_window_maps[i].writeback;
+            fd = g_window_maps[i].fd;
+            base_off = g_window_maps[i].offset;
+            map_length = g_window_maps[i].length;
+            break;
+        }
+    }
+    wasix_window_lock_release();
+    {
+        if (found) {
+            if (!writeback)
                 return;                          // /dev/shm entry: no file flush
-            if (g_window_maps[i].writeback == 2) {
+            if (writeback == 2) {
                 // firebox#GAG: the host page cache flushes the whole file; a
                 // guest pwrite here would race other mappers' stores.
-                if (g_window_maps[i].fd >= 0)
-                    (void)__wasilibc_shm_file(WASIX_SHM_FILE_SYNC, g_window_maps[i].fd, 0, 0);
+                if (fd >= 0)
+                    (void)__wasilibc_shm_file(WASIX_SHM_FILE_SYNC, fd, 0, 0);
                 return;
             }
-            const int fd = g_window_maps[i].fd;
-            const off_t base_off = g_window_maps[i].offset;
             if (fd < 0)
                 return;
             // firebox#MMP: the whole last page, up to the file's current end —
             // not just `length` (see wasix_file_writeback_extent).
             size_t total = wasix_file_writeback_extent(
-                fd, base_off, wasix_posix_extent(g_window_maps[i].length));
+                fd, base_off, wasix_posix_extent(map_length));
             if (cap < total)
                 total = cap;
             volatile unsigned char *win = (volatile unsigned char *)addr;
@@ -920,42 +971,65 @@ static void wasix_window_writeback(uintptr_t addr, size_t cap) {
 // claimed (MAP_FIXED of the same object over its own mapping): its host claim is
 // that new mapping's, so it is not ended here.
 static int wasix_window_release(uintptr_t addr, size_t *length, const struct stat *keep) {
+    int found = 0, fd = -1, host_cached = 0, still_mapped = 0;
+    wasix_window_lock_acquire();
     for (int i = 0; i < g_window_count; i++) {
         if (g_window_maps[i].addr == addr) {
-            const int fd = g_window_maps[i].fd;
-            const int host_cached = g_window_maps[i].writeback == 2;
+            found = 1;
+            fd = g_window_maps[i].fd;
+            host_cached = g_window_maps[i].writeback == 2;
             const dev_t dev = g_window_maps[i].dev;
             const ino_t ino = g_window_maps[i].ino;
             if (length) *length = g_window_maps[i].length;
             g_window_maps[i] = g_window_maps[--g_window_count];
-            // firebox#GAG: the last mapping of a host-cached file in this
-            // process ends this process's claim on the host page cache (which
-            // flushes). Told while the held fd is still open: it names the file.
-            if (host_cached && fd >= 0) {
-                int still_mapped = 0;
-                for (int j = 0; j < g_window_count; j++)
-                    if (g_window_maps[j].writeback == 2 && g_window_maps[j].dev == dev &&
-                        g_window_maps[j].ino == ino)
-                        still_mapped = 1;
-                if (keep && keep->st_dev == dev && keep->st_ino == ino)
+            for (int j = 0; j < g_window_count; j++)
+                if (g_window_maps[j].writeback == 2 && g_window_maps[j].dev == dev &&
+                    g_window_maps[j].ino == ino)
                     still_mapped = 1;
-                if (!still_mapped)
-                    (void)__wasilibc_shm_file(WASIX_SHM_FILE_UNMAP, fd, 0, 0);
-            }
-            if (fd >= 0) close(fd);
-            return 1;
+            if (keep && keep->st_dev == dev && keep->st_ino == ino)
+                still_mapped = 1;
+            break;
         }
     }
-    return 0;
+    wasix_window_lock_release();
+    if (!found)
+        return 0;
+    // firebox#GAG: the last mapping of a host-cached file in this process ends
+    // this process's claim on the host page cache (which flushes). Told while the
+    // held fd is still open: it names the file.
+    if (host_cached && fd >= 0 && !still_mapped)
+        (void)__wasilibc_shm_file(WASIX_SHM_FILE_UNMAP, fd, 0, 0);
+    if (fd >= 0) close(fd);
+    return 1;
 }
 
 // firebox#MMP: does any registered window mapping still start at `addr`? Every
 // mapping of one window slot shares its address, so the host pages there may be
 // released only when the last of them goes.
-static int wasix_window_addr_live(uintptr_t addr) {
+// firebox#6RT: the largest POSIX extent of the window mappings starting at
+// `addr` (0 if none). The host rounds every object up to ITS page (16 KiB on
+// darwin-arm64), so a smaller MAP_FIXED at `addr` looks to it like a whole
+// replacement and it would silently replace the rest of the old mapping too —
+// pages that on Linux stay the old mapping, still shared with whoever maps it.
+// A replacement must cover this extent, or it is a split the window cannot do.
+static size_t wasix_window_extent_at(uintptr_t addr) {
+    size_t ext = 0;
+    wasix_window_lock_acquire();
     for (int i = 0; i < g_window_count; i++)
-        if (g_window_maps[i].addr == addr) return 1;
-    return 0;
+        if (g_window_maps[i].addr == addr &&
+            wasix_posix_extent(g_window_maps[i].length) > ext)
+            ext = wasix_posix_extent(g_window_maps[i].length);
+    wasix_window_lock_release();
+    return ext;
+}
+
+static int wasix_window_addr_live(uintptr_t addr) {
+    int live = 0;
+    wasix_window_lock_acquire();
+    for (int i = 0; i < g_window_count && !live; i++)
+        live = g_window_maps[i].addr == addr;
+    wasix_window_lock_release();
+    return live;
 }
 
 // firebox#6Q8: widen the host protection of every WASIX_MMAN_HOST_PAGE_SIZE unit
@@ -1168,6 +1242,9 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
 }
 
 static int wasix_fixed_unmap_shared_files(uintptr_t a, uintptr_t b);
+// firebox#6RT: defined with the anonymous-shared-memory helpers further down.
+static int wasix_fd_is_dev_zero(int fd);
+static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot, int flags);
 
 // firebox#MMP: a MAP_FIXED that fails after registering its range undoes it with
 // munmap — which would write the range back to the NEW mapping's file before its
@@ -1208,6 +1285,11 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     // stores are written back (see g_fixed_maps' `wb_fd`). dup()'s errno (EMFILE)
     // is kept, as on the private-copy path.
     int wb_fd = -1;
+    // firebox#6RT: MAP_SHARED anonymous memory placed here is process-local, so
+    // fork() must refuse while it lives — whatever its protection. It must be
+    // registered to be counted.
+    const int anon_shared = (flags & MAP_SHARED) != 0 &&
+                            ((flags & MAP_ANON) != 0 || wasix_fd_is_dev_zero(fd));
     const int copy = (flags & MAP_SHARED) && !(flags & MAP_ANON) && wasix_copy_file(fd);
     if ((flags & MAP_SHARED) && !(flags & MAP_ANON) && (prot & PROT_WRITE) && fd >= 0 &&
         (wb_fd = dup(fd)) < 0)
@@ -1235,7 +1317,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     // firebox#MMP: a written-back mapping must be registered, or its stores are
     // lost; refuse it while the registry is (nearly — a split may need a slot)
     // full, before anything changes. ENOMEM: the mapping limit.
-    if ((wb_fd >= 0 || copy) && g_fixed_count >= WASIX_MMAN_FIXED_MAX - 1) {
+    if ((wb_fd >= 0 || copy || anon_shared) && g_fixed_count >= WASIX_MMAN_FIXED_MAX - 1) {
         wasix_vma_lock_release();
         if (wb_fd >= 0) (void)close(wb_fd);
         errno = ENOMEM;
@@ -1301,8 +1383,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         g_fixed_maps[g_fixed_count].wb_fd = wb_fd;
         g_fixed_maps[g_fixed_count].host_copy = 0;
         g_fixed_maps[g_fixed_count].wb_off = offset;
-        g_fixed_maps[g_fixed_count].anon_shared =
-            (flags & MAP_SHARED) != 0 && (flags & MAP_ANON) != 0 && (prot & PROT_WRITE) != 0;
+        g_fixed_maps[g_fixed_count].anon_shared = anon_shared;
         g_fixed_count++;
         registered = 1;
     } else if (wb_fd >= 0) {
@@ -1795,6 +1876,10 @@ static void wasix_seed_from_live_copy(char *dst, off_t off, size_t extent, dev_t
     // SHORTEST of them: the slot was sized by its first mapper, and a byte past
     // the slot is a host fault, not a byte of the object.
     int win_i = -1;
+    uintptr_t win_addr = 0;
+    off_t win_off = 0;
+    size_t win_len = 0;
+    wasix_window_lock_acquire();
     for (int i = 0; i < g_window_count; i++) {
         if (g_window_maps[i].dev != dev || g_window_maps[i].ino != ino)
             continue;
@@ -1802,14 +1887,19 @@ static void wasix_seed_from_live_copy(char *dst, off_t off, size_t extent, dev_t
             win_i = i;
     }
     if (win_i >= 0) {
-        const uint64_t w0 = (uint64_t)g_window_maps[win_i].offset;
-        const uint64_t w1 = w0 + (uint64_t)wasix_posix_extent(g_window_maps[win_i].length);
+        win_addr = g_window_maps[win_i].addr;
+        win_off = g_window_maps[win_i].offset;
+        win_len = g_window_maps[win_i].length;
+    }
+    wasix_window_lock_release();
+    if (win_i >= 0) {
+        const uint64_t w0 = (uint64_t)win_off;
+        const uint64_t w1 = w0 + (uint64_t)wasix_posix_extent(win_len);
         const uint64_t s = a > w0 ? a : w0;
         const uint64_t e = b < w1 ? b : w1;
         // The window lives above memory.size: read it with raw volatile loads
         // (never memcpy, which bounds-traps there — see the routing block).
-        volatile const unsigned char *win =
-            (volatile const unsigned char *)g_window_maps[win_i].addr;
+        volatile const unsigned char *win = (volatile const unsigned char *)win_addr;
         for (uint64_t o = s; o < e; o++)
             dst[o - a] = win[o - w0];
         return;
@@ -1917,6 +2007,10 @@ static void *wasix_mmap_fixed_window(void *addr, size_t length, int prot, int fl
         return MAP_FAILED;
     }
 #endif
+    // firebox#6RT: anonymous memory (or a MAP_SHARED of /dev/zero) replaces the
+    // window mapping with a fresh unnamed object.
+    if ((flags & MAP_ANON) != 0 || ((flags & MAP_SHARED) != 0 && wasix_fd_is_dev_zero(fd)))
+        return wasix_mmap_fixed_window_anon(addr, length, prot, flags);
     struct stat st;
     if ((flags & MAP_SHARED) == 0 || (flags & MAP_ANON) != 0 || fd < 0 || offset != 0 ||
         fstat(fd, &st) != 0) {
@@ -1930,6 +2024,12 @@ static void *wasix_mmap_fixed_window(void *addr, size_t length, int prot, int fl
         return MAP_FAILED;
     }
     const size_t map_len = wasix_posix_extent(length);
+    // firebox#6RT: a replacement that covers only part of the old mapping is a
+    // split the window cannot do (wasix_window_extent_at). Refuse it honestly.
+    if (map_len < wasix_window_extent_at(a)) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
     // The old mapping's bytes reach its file before its pages are replaced, as a
     // munmap would write them back.
     wasix_window_writeback(a, (size_t)-1);
@@ -1958,51 +2058,35 @@ static void *wasix_mmap_fixed_window(void *addr, size_t length, int prot, int fl
 // on Linux the child inherits the same physical pages, coherent for plain and
 // atomic stores in both directions (Postgres' spinlocks and every
 // PTHREAD_PROCESS_SHARED object in anonymous shared memory rely on it). Before
-// #6RT every window path below excluded MAP_ANON, so the mapping became the
-// private reservation and proc_fork's memory copy split it in two: parent and
-// child each stored into their own copy, and a process-shared condvar there
-// never woke — while sysconf(_SC_THREAD_PROCESS_SHARED) said it would.
+// #6RT every window path excluded MAP_ANON, so the mapping became the private
+// reservation and proc_fork's memory copy split it in two: parent and child each
+// stored into their own copy, and a process-shared condvar there never woke —
+// while sysconf(_SC_THREAD_PROCESS_SHARED) said it would.
 //
 // Linux backs the mapping with an unnamed shmem object (mm/shmem.c:
-// shmem_zero_setup). This does the same with what the window already has: a
-// fresh /dev/shm object, unlinked before anything can name it, mapped through
+// shmem_zero_setup) — for MAP_ANON and for a MAP_SHARED of /dev/zero alike
+// (drivers/char/mem.c mmap_zero), which portable code uses where MAP_ANON is
+// missing. This does the same with what the window already has: a fresh
+// /dev/shm object, unlinked before anything can name it, mapped through
 // shm_file MAP exactly like a shm_open+mmap. The host page cache then owns the
 // segment's lifetime the way it owns any window mapping's — fork inherits the
-// claim, exec and exit end it, the last munmap releases it — so no new host
-// mechanism is involved.
+// claim, exec and exit end it, the last munmap releases it.
 //
 // The object stays at size 0. The segment is the whole mapping (bind sizes it
 // at `len`, seed zero-fills it), and the page cache's flush is clipped to the
 // file's size, so the stores are never copied into the file: no second copy of
 // the bytes, no write-back cost. A non-zero size would only double the memory.
 //
-// The opening descriptor is kept as the mapping's held fd (O_CLOEXEC: an exec
-// drops the mapping, and the host ends the claim at exec itself), which is what
-// munmap's shm_file UNMAP names the object by.
-//
-// Returns MAP_FAILED when the window cannot take the mapping — no window (the
-// browser, a small wasm64 memory), a protection the window cannot enforce, no
-// /dev/shm, a full window or registry. The caller then keeps the process-local
-// reservation, and fork() refuses to split it (__wasix_mman_fork_refused).
-static void *wasix_mmap_anon_shared_window(size_t length, int prot) {
-    // The window is shared host pages and cannot carry a sub-RW protection; a
-    // mapping that is not writable has nothing to share (no guest mprotect can
-    // make it writable later) and keeps the enforced private path.
-    if ((prot & PROT_WRITE) == 0)
-        return MAP_FAILED;
-    if (__wasilibc_shm_file(3 /* PROBE */, -1, 0, 0) != 0)
-        return MAP_FAILED;
-    if (g_window_count >= WASIX_MMAN_WINDOW_MAX)
-        return MAP_FAILED;
-    uint64_t map_len;
-    {
-        const uint64_t mask = (uint64_t)(WASIX_MMAN_SYS_PAGE_SIZE - 1);
-        if (__builtin_add_overflow((uint64_t)length, mask, &map_len))
-            return MAP_FAILED;
-        map_len &= ~mask;
-    }
+// The opening descriptor (O_CLOEXEC: an exec drops the mapping, and the host
+// ends the claim at exec itself) is kept as the mapping's held fd, which is what
+// munmap's shm_file UNMAP names the object by. The name is random, created
+// O_EXCL with mode 0600 and unlinked before open() returns to this code, so it
+// is visible in /dev/shm only between those two calls.
+
+// Open a fresh unnamed object; returns its fd (stat in *st) or -1. errno is the
+// caller's to restore.
+static int wasix_anon_object_open(struct stat *st) {
     static unsigned g_anon_seq;
-    const int saved_errno = errno;
     int fd = -1;
     for (int attempt = 0; attempt < 16 && fd < 0; attempt++) {
         // "/dev/shm/.fbx-anon-" + 3 x 8 hex digits: pid, sequence, random.
@@ -2018,48 +2102,153 @@ static void *wasix_mmap_anon_shared_window(size_t length, int prot) {
                 *p++ = "0123456789abcdef"[(parts[k] >> sh) & 0xf];
         *p = '\0';
         fd = open(name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0) {
+        if (fd >= 0)
             (void)unlink(name);
-        } else if (errno != EEXIST) {
-            break;
-        }
+        else if (errno != EEXIST)
+            return -1;
     }
+    if (fd >= 0 && fstat(fd, st) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// firebox#6RT: is `fd` the zero device? A MAP_SHARED of it is anonymous shared
+// memory (see above). Firebox reports st_rdev 0 for every character device
+// (MEASURED, 6RT lane), so the device is recognised by its identity — the same
+// (st_dev, st_ino) as /dev/zero — not by its device number.
+static int wasix_fd_is_dev_zero(int fd) {
+    struct stat a, z;
+    return fd >= 0 && fstat(fd, &a) == 0 && S_ISCHR(a.st_mode) &&
+           stat("/dev/zero", &z) == 0 && S_ISCHR(z.st_mode) && a.st_dev == z.st_dev &&
+           a.st_ino == z.st_ino;
+}
+
+// Map an unnamed object into the window. Returns the address, or MAP_FAILED when
+// the window cannot take it — no window (the browser, a small wasm64 memory), no
+// /dev/shm, a full window or registry. The caller then keeps the process-local
+// reservation, which fork() refuses to split (__wasix_mman_fork_refused). errno
+// is unchanged either way.
+//
+// Every protection goes to the window, so a PROT_READ or PROT_NONE mapping is
+// shared and fork() serves it — including one Blink's own mprotect later makes
+// writable. The cost: the window is shared host pages and carries no per-mapping
+// protection, so a disallowed access to such a mapping does not fault (the
+// private path's #SAH enforcement does not apply). That is a lost fault, the
+// lesser divergence than refusing a fork the window can serve.
+static void *wasix_mmap_anon_shared_window(size_t length, int prot) {
+    (void)prot;
+    if (__wasilibc_shm_file(3 /* PROBE */, -1, 0, 0) != 0)
+        return MAP_FAILED;
+    uint64_t map_len;
+    {
+        const uint64_t mask = (uint64_t)(WASIX_MMAN_SYS_PAGE_SIZE - 1);
+        if (__builtin_add_overflow((uint64_t)length, mask, &map_len))
+            return MAP_FAILED;
+        map_len &= ~mask;
+    }
+    const int saved_errno = errno;
     struct stat st;
+    const int fd = wasix_anon_object_open(&st);
     uint64_t win = 0;
-    if (fd < 0 || fstat(fd, &st) != 0 ||
-        __wasilibc_shm_file(WASIX_SHM_FILE_MAP, fd, map_len, &win) != 0) {
+    if (fd < 0 || __wasilibc_shm_file(WASIX_SHM_FILE_MAP, fd, map_len, &win) != 0) {
         if (fd >= 0)
             close(fd);
         errno = saved_errno;
         return MAP_FAILED;
     }
-    wasix_window_register((uintptr_t)win, fd, 0, length, /*writeback=*/2, st.st_dev,
-                          st.st_ino);
+    if (!wasix_window_register_entry((uintptr_t)win, fd, 0, length, /*writeback=*/2,
+                                     st.st_dev, st.st_ino, /*unshared=*/0)) {
+        // Untracked, it could never be unmapped: undo it.
+        (void)__wasilibc_shm_file(WASIX_SHM_FILE_UNMAP, fd, 0, 0);
+        uint64_t at = win;
+        (void)__wasilibc_shm_file(WASIX_SHM_FILE_RELEASE, -1, 0, &at);
+        close(fd);
+        errno = saved_errno;
+        return MAP_FAILED;
+    }
     wasix_map_count_inc();
     errno = saved_errno;
     return (void *)(uintptr_t)win;
 }
 
-// firebox#6RT: an anonymous MAP_SHARED mapping that is NOT in the window (see
-// above) is process-local memory. A fork child would get a private copy of it,
-// and a store on either side would silently not reach the other — a false
-// success. fork() asks this first and fails ENOMEM instead, the same answer the
-// browser gives a fork that would inherit a writable file copy it cannot share.
-// vfork and posix_spawn share or replace the memory and are not refused.
-// Only writable mappings count: nothing else can be stored to, because the guest
-// has no mprotect to widen one later. If one is added, it must count these too.
+// firebox#6RT: MAP_FIXED of anonymous memory at a live window address — replace
+// the window mapping there, as Linux replaces any mapping under a MAP_FIXED. The
+// window holds only host objects, so the new mapping is a fresh unnamed object
+// mapped over the old one (shm_file MAP_AT):
+//   * MAP_SHARED (MAP_ANON, or /dev/zero): exactly the anonymous shared mapping
+//     mmap() would have made.
+//   * MAP_PRIVATE|MAP_ANON: private in this process — nothing else maps the new
+//     object — but a fork would share it instead of copying it, so the entry is
+//     marked `unshared` and fork() refuses while it lives.
+// Only the whole mapping(s) starting at `addr` can be replaced: the host cannot
+// split one (bookkeeping, and below its 16 KiB page on darwin-arm64 the pages
+// themselves), and refuses; that stays ENOMEM.
+static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot,
+                                          int flags) {
+    const uintptr_t a = (uintptr_t)addr;
+    const int shared = (flags & MAP_SHARED) != 0;
+    const int saved_errno = errno;
+    if (wasix_posix_extent(length) < wasix_window_extent_at(a)) {
+        errno = ENOMEM;   // a split: see wasix_window_extent_at
+        return MAP_FAILED;
+    }
+    struct stat st;
+    const int fd = wasix_anon_object_open(&st);
+    if (fd < 0) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    uint64_t at = (uint64_t)a;
+    const int32_t map_error = __wasilibc_shm_file(
+        WASIX_SHM_FILE_MAP_AT, fd, (uint64_t)wasix_posix_extent(length), &at);
+    if (map_error != 0) {
+        close(fd);
+        errno = map_error == ENOTSUP ? ENOMEM : map_error;
+        return MAP_FAILED;
+    }
+    // The mappings that started at `a` are gone: their bytes reach their files
+    // first, then their pins, claims and counts go.
+    wasix_window_writeback(a, (size_t)-1);
+    while (wasix_window_release(a, NULL, NULL))
+        wasix_map_count_dec();
+    if (!wasix_window_register_entry(a, fd, 0, length, /*writeback=*/2, st.st_dev,
+                                     st.st_ino, /*unshared=*/!shared)) {
+        (void)__wasilibc_shm_file(WASIX_SHM_FILE_UNMAP, fd, 0, 0);
+        uint64_t rel = (uint64_t)a;
+        (void)__wasilibc_shm_file(WASIX_SHM_FILE_RELEASE, -1, 0, &rel);
+        close(fd);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    wasix_map_count_inc();
+    (void)prot;
+    errno = saved_errno;
+    return addr;
+}
+
+// firebox#6RT: anonymous shared memory that is NOT in the window is process-local.
+// A fork child would get a private copy of it, and a store on either side would
+// silently not reach the other — a false success. So would an `unshared` window
+// entry (private memory a fork would share). fork() asks this first and fails
+// ENOMEM instead, the browser's answer for a writable file copy it cannot share.
+// vfork and posix_spawn share or replace the memory and are not refused. Counted
+// whatever the protection: plain wasm has no guest mprotect, but Blink installs
+// its own (packages/blink/build.sh) that can make a PROT_NONE mapping writable.
 // _Fork.c holds the weak default (0) used when this object is not linked.
 int __wasix_mman_fork_refused(void) {
     int refused = 0;
     wasix_vma_lock_acquire();
-    for (size_t i = 0; i < g_frag_count && !refused; i++) {
-        const struct map *m = g_frags[i].hdr;
-        refused = (m->flags & MAP_SHARED) != 0 && (m->flags & MAP_ANON) != 0 &&
-                  (m->prot & PROT_WRITE) != 0;
-    }
+    for (size_t i = 0; i < g_frag_count && !refused; i++)
+        refused = g_frags[i].hdr->anon_shared;
     for (int i = 0; i < g_fixed_count && !refused; i++)
         refused = g_fixed_maps[i].anon_shared;
     wasix_vma_lock_release();
+    wasix_window_lock_acquire();
+    for (int i = 0; i < g_window_count && !refused; i++)
+        refused = g_window_maps[i].unshared;
+    wasix_window_lock_release();
     return refused;
 }
 
@@ -2204,11 +2393,14 @@ void *mmap(void *addr, size_t length, int prot, int flags,
         }
     }
 
-    // firebox#6RT: an anonymous MAP_SHARED mapping is shared with fork children;
-    // back it with an unnamed object in the window (wasix_mmap_anon_shared_window).
-    // Without a window it stays the private reservation below, and fork() refuses
-    // to split it.
-    if ((flags & MAP_SHARED) != 0 && (flags & MAP_ANON) != 0) {
+    // firebox#6RT: anonymous MAP_SHARED memory (MAP_ANON, or a MAP_SHARED of
+    // /dev/zero) is shared with fork children; back it with an unnamed object in
+    // the window (wasix_mmap_anon_shared_window). Where the window cannot take it,
+    // it stays process-local below (map->anon_shared), and fork() refuses to
+    // split it.
+    const int anon_shared = (flags & MAP_SHARED) != 0 &&
+                            ((flags & MAP_ANON) != 0 || wasix_fd_is_dev_zero(fd));
+    if (anon_shared) {
         void *win = wasix_mmap_anon_shared_window(length, prot);
         if (win != MAP_FAILED)
             return win;
@@ -2416,6 +2608,7 @@ void *mmap(void *addr, size_t length, int prot, int flags,
     map->body_len = body_len;
     map->prefix = prefix;
     map->host_protected = 0;
+    map->anon_shared = anon_shared;   // firebox#6RT: process-local, fork refuses
     map->host_copy = 0;
     map->backing = reserve_backed ? WASIX_MMAN_BACKING_RESERVE
                                   : WASIX_MMAN_BACKING_DLMALLOC;
