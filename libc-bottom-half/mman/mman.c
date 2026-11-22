@@ -33,6 +33,8 @@
 #include <sys/stat.h>
 // firebox#6RT: open()/O_* for the unnamed object behind an anonymous MAP_SHARED.
 #include <fcntl.h>
+#include <dirent.h>
+#include <stdio.h>
 // firebox#R23: the POSIX RLIMIT_MEMLOCK privilege/accounting gate for
 // mlock/mlockall (getrlimit, struct rlimit, RLIMIT_MEMLOCK, RLIM_INFINITY,
 // rlim_t). getrlimit here reads the firebox#KZ1 stored process rlimit table
@@ -1153,17 +1155,27 @@ static int wasix_fixed_writeback_locked(int i, uintptr_t s, uintptr_t e, int unm
     const char *body = (const char *)s;
     size_t len = s < e ? (size_t)(e - s) : 0;
     off_t off = base + (off_t)(s - fa);
+    // The raw import, not pwrite(): pwrite() is a cancellation point, and acting
+    // on a cancel here would exit the thread holding g_vma_lock, after which every
+    // mmap spins forever. (fstat, in wasix_file_writeback_extent, is not one.)
     while (len > 0) {
-        const ssize_t n = pwrite(fd, body, len, off);
-        if (n > 0) {
-            len -= (size_t)n;
-            off += n;
-            body += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+        __wasi_ciovec_t iov = {.buf = (const uint8_t *)body, .buf_len = len};
+        __wasi_size_t n = 0;
+        const __wasi_errno_t err =
+            __wasi_fd_pwrite((__wasi_fd_t)fd, &iov, 1, (__wasi_filesize_t)off, &n);
+        if (err == __WASI_ERRNO_INTR)
             continue;
-        } else {
+        if (err != 0) {
+            errno = __wasilibc_errno_from_wasi(err);
             return -1;
         }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        len -= (size_t)n;
+        off += (off_t)n;
+        body += (size_t)n;
     }
     return 0;
 }
@@ -1178,14 +1190,20 @@ static int wasix_fixed_writeback_locked(int i, uintptr_t s, uintptr_t e, int unm
 static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
     // firebox#MMP: the split tail of a written-back mapping needs its own fd; dup
     // it before anything changes, so a failure leaves the registry as it was.
+    // Raw imports throughout (fd_dup, fd_close): close() is a cancellation point,
+    // and the caller holds g_vma_lock (see wasix_fixed_disarm_writeback).
     int tail_fd = -1;
     for (int i = 0; i < g_fixed_count; i++) {
         uintptr_t fa = g_fixed_maps[i].addr;
         uintptr_t fb = fa + g_fixed_maps[i].len;
         if (fa < a && b < fb) {
             if (g_fixed_count >= WASIX_MMAN_FIXED_MAX) return -1;
-            if (g_fixed_maps[i].wb_fd >= 0 && (tail_fd = dup(g_fixed_maps[i].wb_fd)) < 0)
-                return -1;
+            if (g_fixed_maps[i].wb_fd >= 0) {
+                int nfd = -1;
+                if (__wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].wb_fd, &nfd) != 0)
+                    return -1;
+                tail_fd = nfd;
+            }
         }
     }
     for (int i = 0; i < g_fixed_count;) {
@@ -1200,7 +1218,7 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
         // firebox#MMP: the piece's stores reach the file before it goes away.
         wasix_fixed_writeback_locked(i, s, e, 1);
         if (s == fa && e == fb) {
-            if (wb_fd >= 0) (void)close(wb_fd);
+            if (wb_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)wb_fd);
             g_fixed_maps[i] = g_fixed_maps[--g_fixed_count];   // re-examine slot i
         } else {
             if (s == fa) {                                     // head unmapped
@@ -1390,7 +1408,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         g_fixed_count++;
         registered = 1;
     } else if (wb_fd >= 0) {
-        (void)close(wb_fd);   // unreachable: refused above while the registry was full
+        (void)__wasi_fd_close((__wasi_fd_t)wb_fd);   // unreachable: refused above while the registry was full
     }
     wasix_vma_lock_release();
     // firebox#MMP: MAP_FIXED UNMAPS what it replaces (POSIX: "any previous mapping
@@ -2138,20 +2156,70 @@ static int wasix_fd_is_dev_zero(int fd) {
 }
 
 // firebox#6RT: is `fd` a character device mmap must refuse with ENODEV? Of the
-// devices Firebox installs, two have an mmap on Linux: /dev/zero (anonymous
-// memory) and the DRM render node (GEM buffers, served by the pread/msync
-// emulation). Every other one — /dev/null, /dev/urandom, input devices — has
-// none. The test is an allow-list, so a device added later fails ENODEV, the
-// honest answer, until it is given an mmap here. Identity is (st_dev, st_ino), as
-// for /dev/zero, because Firebox reports st_rdev 0 for every device (#TRD).
+// devices Firebox installs, these have an mmap on Linux and keep it here:
+// /dev/zero (anonymous memory), the DRM nodes /dev/dri/* (GEM buffers), the
+// framebuffers /dev/fb<N> (fbdev) and the ALSA PCM nodes /dev/snd/pcmC<c>D<d>p|c
+// (the mmap'd ring buffer), all served by the pread/msync emulation. Every other
+// one — /dev/null, /dev/urandom, the ALSA control node, input devices — has none.
+// The test is an allow-list, so a device added later fails ENODEV, the honest
+// answer, until it is named here. Identity is (st_dev, st_ino), as for /dev/zero,
+// because Firebox reports st_rdev 0 for every device (#TRD). Today fbdev and the
+// PCM nodes report S_IFREG and never reach this test; they are listed so the
+// #TRD identity fix cannot turn their mmap into ENODEV.
+static int wasix_dev_same(const struct stat *a, const char *path) {
+    struct stat d;
+    return stat(path, &d) == 0 && S_ISCHR(d.st_mode) && a->st_dev == d.st_dev &&
+           a->st_ino == d.st_ino;
+}
+
+static int wasix_dev_name_mappable(const char *dir, const char *name) {
+    if (strcmp(dir, "/dev/dri") == 0)
+        return name[0] != '.';
+    if (strcmp(dir, "/dev") == 0) {                     // fb<N>
+        if (strncmp(name, "fb", 2) != 0 || name[2] == '\0')
+            return 0;
+        for (const char *c = name + 2; *c; c++)
+            if (*c < '0' || *c > '9')
+                return 0;
+        return 1;
+    }
+    // /dev/snd: pcmC<digits>D<digits> then 'p' or 'c', nothing after.
+    const char *c = name;
+    if (strncmp(c, "pcmC", 4) != 0)
+        return 0;
+    c += 4;
+    if (*c < '0' || *c > '9')
+        return 0;
+    while (*c >= '0' && *c <= '9')
+        c++;
+    if (*c++ != 'D' || *c < '0' || *c > '9')
+        return 0;
+    while (*c >= '0' && *c <= '9')
+        c++;
+    return (c[0] == 'p' || c[0] == 'c') && c[1] == '\0';
+}
+
 static int wasix_fd_is_unmappable_device(int fd) {
-    struct stat a, d;
+    struct stat a;
     if (fd < 0 || fstat(fd, &a) != 0 || !S_ISCHR(a.st_mode))
         return 0;
-    static const char *const mappable[] = {"/dev/zero", "/dev/dri/renderD128"};
-    for (size_t i = 0; i < sizeof mappable / sizeof *mappable; i++) {
-        if (stat(mappable[i], &d) == 0 && S_ISCHR(d.st_mode) && a.st_dev == d.st_dev &&
-            a.st_ino == d.st_ino)
+    if (wasix_dev_same(&a, "/dev/zero"))
+        return 0;
+    static const char *const dirs[] = {"/dev/dri", "/dev", "/dev/snd"};
+    char path[PATH_MAX];
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        DIR *d = opendir(dirs[i]);
+        if (d == NULL)
+            continue;
+        int found = 0;
+        for (struct dirent *e; !found && (e = readdir(d)) != NULL;) {
+            if (!wasix_dev_name_mappable(dirs[i], e->d_name))
+                continue;
+            if (snprintf(path, sizeof path, "%s/%s", dirs[i], e->d_name) < (int)sizeof path)
+                found = wasix_dev_same(&a, path);
+        }
+        closedir(d);
+        if (found)
             return 0;
     }
     return 1;
