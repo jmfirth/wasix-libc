@@ -36,6 +36,17 @@ weak_alias(dummy, __aio_atfork);
  * unboundedly. Clearing here makes the child's drain re-check see an empty ring
  * and exit. */
 extern void __fbx_clear_pending_on_fork(void);
+
+/* firebox#6RT — whether fork() must refuse because the process maps writable
+ * anonymous MAP_SHARED memory that is process-local (no shared window), which a
+ * memory-copying fork would silently split in two. Defined by the emulated-mman
+ * object (libc-bottom-half/mman/mman.c); a program that never links mmap has no
+ * such mapping, hence this weak default. A PIC thin main keeps its mapping
+ * registry in its own copy of mman, which a shared libc.so's _Fork cannot see;
+ * that is moot while proc_fork refuses PIC mains (gotcha 22), and must become an
+ * import of the main's definition before PIC fork is enabled. */
+static int __fbx_no_mman_fork_refusal(void) { return 0; }
+weak_alias(__fbx_no_mman_fork_refusal, __wasix_mman_fork_refused);
 #endif
 
 pid_t _Fork(int copy_mem)
@@ -70,6 +81,14 @@ pid_t _Fork(int copy_mem)
 			errno = EAGAIN;
 			return -1;
 		}
+	}
+	// firebox#6RT: a child that would get a private copy of memory the process
+	// maps MAP_SHARED|MAP_ANON is refused rather than silently unshared (see
+	// __wasix_mman_fork_refused). ENOMEM, the browser's answer for a writable
+	// file copy it cannot share. Only a memory-copying fork splits memory.
+	if (copy_mem && __wasix_mman_fork_refused()) {
+		errno = ENOMEM;
+		return -1;
 	}
 #endif
 	__block_all_sigs(&set);
