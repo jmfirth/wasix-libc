@@ -328,6 +328,12 @@ __wasi_errno_t __wasix_port_if_list(struct __wasix_if_rec *buf,uint64_t *count){
  * Host: lib/wasix/src/syscalls/wasix/system_info.rs. */
 int32_t __imported_wasix_fbx_system_info(intptr_t) __attribute__((__import_module__(FBX_WASIX_V1),__import_name__("system_info")));
 __wasi_errno_t __wasix_system_info(uint64_t *out){return (uint16_t)__imported_wasix_fbx_system_info((intptr_t)out);}
+/* firebox#7VA — statfs(2) facts (out = uint64_t[11]).
+ * Host: lib/wasix/src/syscalls/wasix/fs_stats.rs. */
+int32_t __imported_wasix_fbx_fd_statfs(int32_t,intptr_t) __attribute__((__import_module__(FBX_WASIX_V1),__import_name__("fd_statfs")));
+__wasi_errno_t __wasix_fd_statfs(__wasi_fd_t fd,uint64_t *out){return (uint16_t)__imported_wasix_fbx_fd_statfs((int32_t)fd,(intptr_t)out);}
+int32_t __imported_wasix_fbx_path_statfs(int32_t,intptr_t,intptr_t,intptr_t) __attribute__((__import_module__(FBX_WASIX_V1),__import_name__("path_statfs")));
+__wasi_errno_t __wasix_path_statfs(__wasi_fd_t fd,const char *path,size_t path_len,uint64_t *out){return (uint16_t)__imported_wasix_fbx_path_statfs((int32_t)fd,(intptr_t)path,(intptr_t)path_len,(intptr_t)out);}
 int32_t __imported_wasix_fbx_clock_discipline_get(intptr_t) __attribute__((__import_module__(FBX_WASIX_V1),__import_name__("clock_discipline_get")));
 __wasi_errno_t __wasix_clock_discipline_get(int64_t *out){return (uint16_t)__imported_wasix_fbx_clock_discipline_get((intptr_t)out);}
 
