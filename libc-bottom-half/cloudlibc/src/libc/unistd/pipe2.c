@@ -6,6 +6,15 @@
 
 int pipe2(int fd[2], int flag)
 {
+	// firebox#88K: Linux pipe2(2) fails EINVAL for any flag outside
+	// O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_NOTIFICATION_PIPE. Packet-mode
+	// (O_DIRECT) and notification pipes are not provided, so they fail EINVAL
+	// too, as on a kernel that predates them, rather than succeeding as an
+	// ordinary pipe.
+	if (flag & ~(O_CLOEXEC | O_NONBLOCK)) {
+		errno = EINVAL;
+		return -1;
+	}
 	int fd1;
 	int fd2;
     __wasi_errno_t error = __wasi_fd_pipe(&fd1, &fd2);
