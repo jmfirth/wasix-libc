@@ -19,6 +19,11 @@
 #define CLOCK_REALTIME (__WASI_CLOCKID_REALTIME)
 #define CLOCK_THREAD_CPUTIME_ID (__WASI_CLOCKID_THREAD_CPUTIME_ID)
 #define CLOCK_BOOTTIME 7
+/* firebox#2HY: Linux's refinement clocks, served by clock_gettime and
+ * clock_getres from the clock they refine (cloudlibc common/clock.h). */
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_REALTIME_COARSE 5
+#define CLOCK_MONOTONIC_COARSE 6
 
 /*
  * TIME_UTC is the only standardized time base value.
