@@ -28,7 +28,8 @@ int clock_getres(clockid_t clock_id, struct timespec *res) {
   // dereferencing it as a pointer-ABI clockid (the old unconditional deref
   // faulted out-of-bounds on bogus integer ids such as 50 / INT32_MIN).
   __wasi_clockid_t id;
-  if (__wasilibc_clockid_from_any_checked(raw, &id)) {
+  if (__wasilibc_clockid_from_any_checked(raw, &id) ||
+      __wasilibc_refinement_clock(raw, &id)) {
     error = __wasi_clock_res_get(id, &ts);
   } else if (__wasilibc_is_named_cpu_clock(raw)) {
     error = __wasilibc_cpu_clock_get((int32_t)raw, 1, &ts);

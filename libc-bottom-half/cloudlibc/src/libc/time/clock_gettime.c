@@ -28,7 +28,8 @@ int __clock_gettime(clockid_t clock_id, struct timespec *tp) {
   // dereferencing it as a pointer-ABI clockid (avoids the out-of-bounds
   // fault on bogus integer ids).
   __wasi_clockid_t id;
-  if (__wasilibc_clockid_from_any_checked(raw, &id)) {
+  if (__wasilibc_clockid_from_any_checked(raw, &id) ||
+      __wasilibc_refinement_clock(raw, &id)) {
     error = __wasi_clock_time_get(id, 1, &ts);
   } else if (__wasilibc_is_named_cpu_clock(raw)) {
     error = __wasilibc_cpu_clock_get((int32_t)raw, 0, &ts);

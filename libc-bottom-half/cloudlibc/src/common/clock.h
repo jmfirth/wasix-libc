@@ -109,6 +109,31 @@ static inline bool __wasilibc_clockid_from_any_checked(uintptr_t raw,
   return false;
 }
 
+// firebox#2HY: Linux's refinement clocks, read from the clock they refine.
+// CLOCK_REALTIME_COARSE and CLOCK_MONOTONIC_COARSE are their base clocks read
+// cheaply at tick granularity; serving the base clock at full resolution is
+// within their contract (a finer value, an honest finer clock_getres).
+// CLOCK_MONOTONIC_RAW is the monotonic clock without NTP frequency slew. On a
+// macOS host the guest's CLOCK_MONOTONIC already is the unslewed
+// mach_absolute_time clock (CLOCK_UPTIME_RAW), so it is RAW exactly; on a
+// Linux host it is the host CLOCK_MONOTONIC, which differs from RAW only by
+// the NTP frequency correction (bounded at 500 ppm). Only clock_gettime and
+// clock_getres accept these, as on Linux: clock_settime, clock_nanosleep and
+// timers refuse them.
+static inline bool __wasilibc_refinement_clock(uintptr_t raw,
+                                               __wasi_clockid_t *out) {
+  switch (raw) {
+  case 4: /* CLOCK_MONOTONIC_RAW */
+  case 6: /* CLOCK_MONOTONIC_COARSE */
+    *out = __WASI_CLOCKID_MONOTONIC;
+    return true;
+  case 5: /* CLOCK_REALTIME_COARSE */
+    *out = __WASI_CLOCKID_REALTIME;
+    return true;
+  }
+  return false;
+}
+
 // Backward-compatible unchecked resolver (callers that have already
 // validated, or that cannot signal an error). Falls back to REALTIME for an
 // unrecognised value rather than faulting on an arbitrary dereference.
