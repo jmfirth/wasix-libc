@@ -20,8 +20,8 @@
 // = 4096 since #QAB, matching Linux) for the offset-alignment / MAP_FIXED-addr /
 // partial-page-zero-fill semantics. <limits.h> exposes PAGESIZE on wasm via
 // arch/wasm{32,64}/bits/limits.h → <__macro_PAGESIZE.h>. The 64 KiB WebAssembly
-// linear-memory page is a DISTINCT concept (WASIX_MMAN_HOST_PAGE_SIZE below, and
-// the raw 65536 in the reservation allocator) — see the constants below.
+// linear-memory page is a DISTINCT concept (the raw 65536 in the reservation
+// allocator), and so is the host page (wasix_host_page) — see the constants below.
 #include <limits.h>
 // firebox#TTB: the POSIX mmap(2) precondition errnos (EBADF/EACCES/EOVERFLOW)
 // are derived from the file descriptor's WASI rights and the offset/length
@@ -43,6 +43,8 @@
 // emulated-mman objects are not compiled with -I headers/private (only the
 // top-half objects are); getrlimit reaches the same table with no Makefile change.
 #include <sys/resource.h>
+// firebox#KPQ: mremap() takes its MREMAP_FIXED new address as a variadic argument.
+#include <stdarg.h>
 #include <wasi/libc.h>
 
 // firebox#6ZJ: PIC-THIN errno routing — reach errno through __errno_location()
@@ -174,11 +176,58 @@ static int wasix_copy_publish(uintptr_t start, uintptr_t end, int unmap) {
 // Defined in libc-bottom-half/sources/__wasixlibc_firebox.c.
 extern int __wasilibc_mprotect_host(uintptr_t offset, uintptr_t len, int prot);
 
+// firebox#KPQ: a zero-length __wasilibc_mprotect_host with this `prot` answers the
+// host page size instead of probing (MUST MATCH wasmer mprotect_host.rs
+// MPROTECT_HOST_QUERY_PAGE_SIZE). A host older than the query answers 0 and the
+// browser answers -1; both read as "unknown".
+#define WASIX_MPROTECT_QUERY_PAGE_SIZE 0x40000000
+
+// firebox#KPQ: the host page size — the unit a mapping must own alone for its
+// protections to be exact. The host records protections per 4096 POSIX page and
+// gives each host page the UNION of its POSIX pages' protections (a lost fault,
+// never a forged one), so a mapping that shares a host page with a neighbour
+// loses enforcement on that page whenever the host page is larger than 4096
+// (16 KiB on Apple Silicon). Every private mapping is therefore laid out on this
+// unit (see mmap() below), and it is learned from the host rather than assumed:
+// on a 4 KiB host the layout is as compact as it always was. Unknown (an older
+// host) is 64 KiB, the superset of every host page; where nothing can be
+// protected (the browser) it is the POSIX page. Cached; a race computes the same
+// value twice.
+// firebox#KPQ: may the host enforce page protection at all? The same probe
+// sysconf(_SC_MEMORY_PROTECTION) answers (0 on native; -1 on the browser, which
+// has no page protection). Cached.
+static int g_mprotect_capable;   // 0 unknown, 1 yes, 2 no
+static int wasix_mprotect_capable(void) {
+    int c = __atomic_load_n(&g_mprotect_capable, __ATOMIC_RELAXED);
+    if (c == 0) {
+        c = __wasilibc_mprotect_host(0, 0, 0) == 0 ? 1 : 2;
+        __atomic_store_n(&g_mprotect_capable, c, __ATOMIC_RELAXED);
+    }
+    return c == 1;
+}
+
+static size_t g_host_page;
+static size_t wasix_host_page(void) {
+    size_t hp = __atomic_load_n(&g_host_page, __ATOMIC_RELAXED);
+    if (hp != 0) return hp;
+    if (!wasix_mprotect_capable()) {
+        // Nothing is ever protected, so nothing needs isolating: the compact
+        // 4096 layout.
+        hp = (size_t)4096;
+    } else {
+        const int r = __wasilibc_mprotect_host(0, 0, WASIX_MPROTECT_QUERY_PAGE_SIZE);
+        hp = (size_t)0x10000;
+        if (r >= 4096 && r <= 0x10000 && (r & (r - 1)) == 0) hp = (size_t)r;
+    }
+    __atomic_store_n(&g_host_page, hp, __ATOMIC_RELAXED);
+    return hp;
+}
+
 // firebox#SAH: does this mapping's protection require host-mprotect enforcement?
 // A mapping missing PROT_WRITE (read-only or PROT_NONE) must fault a guest write
 // (and PROT_NONE must additionally fault a guest read). The malloc-backed no-MMU
 // emulation always yields RW pages, so such a mapping is instead backed by host
-// pages that belong to it ALONE (64 KiB-isolated) and `region::protect`ed via
+// pages that belong to it ALONE (host-page isolated) and `region::protect`ed via
 // __wasilibc_mprotect_host. An ordinary read-write mapping needs no enforcement
 // and keeps the compact legacy backing. (A PROT_EXEC-only / PROT_READ|PROT_EXEC
 // mapping also lacks PROT_WRITE, so a guest write to it faults too — faithful
@@ -279,8 +328,9 @@ static int wasix_prot_needs_enforcement(int prot) {
 //     mapping's header-prefix page. A malloc-backing implementation detail — it
 //     numerically equals the POSIX page today, but is a separate concept
 //     (header-prefix layout, not POSIX addr/offset semantics).
-//   - WASIX_MMAN_HOST_PAGE_SIZE (64 KiB): the host-page isolation unit for the
-//     #SAH region::protect enforcement (defined just below).
+//   - the host page (wasix_host_page(), measured: 4 KiB on x86-64 Linux, 16 KiB
+//     on Apple Silicon): the unit a mapping owns alone so the host can enforce
+//     its protections exactly (firebox#KPQ; it was a fixed 64 KiB before).
 // Blink's wasm64 linear mapping hands us only 64 KiB-aligned MAP_FIXED addresses
 // (map.c: ReserveVirtual rejects a non-64 KiB-aligned `virt`). 64 KiB is a
 // multiple of 4096, so LOOSENING the addr-alignment gate from 64 KiB to 4096 is
@@ -289,19 +339,6 @@ static int wasix_prot_needs_enforcement(int prot) {
 // Linux program is also denied — stay rejected.
 #define WASIX_MMAN_SYS_PAGE_SIZE ((size_t)PAGESIZE)
 
-// firebox#SAH/#QAB: the HOST-page-granularity isolation unit — the 64 KiB safe
-// superset of any host OS page (4 KiB Linux / 16 KiB Apple Silicon). This is a
-// HOST-side requirement, NOT a POSIX page size, so it stays 64 KiB regardless of
-// the POSIX page (#QAB decoupled it from PAGESIZE, which is now 4096). A mapping
-// that must ENFORCE a sub-RW protection is backed by host pages belonging to it
-// ALONE: both its header prefix AND its rounded body use this unit so the later
-// host `region::protect` (__wasilibc_mprotect_host) covers only whole host pages
-// of THIS mapping and can never disturb a neighbouring allocation. Rounding the
-// enforced body to 4096 instead would leave the body's tail sharing a host page
-// with the next allocation — a region::protect(PROT_NONE) there would corrupt the
-// neighbour. (Numerically equal to the WebAssembly linear-memory page, but a
-// distinct concept: host-page isolation vs wasm memory.grow granularity.)
-#define WASIX_MMAN_HOST_PAGE_SIZE ((size_t)0x10000)
 
 // firebox#9VY-24: the Linux per-process mapping-count ceiling (vm.max_map_count,
 // default 65530). POSIX mmap(2) mandates [ENOMEM] "if the process exceeds the
@@ -421,17 +458,16 @@ struct map {
     int flags;
     off_t offset;
     size_t length;     // user-requested mapping length
-    size_t body_len;   // allocated user-visible body = round_up(length, body page):
-                       // the 4096 POSIX page for an ordinary mapping, the 64 KiB
-                       // host page (WASIX_MMAN_HOST_PAGE_SIZE) for an enforced one
+    size_t body_len;   // allocated user-visible body = round_up(length, host page)
+                       // (wasix_host_page, firebox#KPQ)
     int fd;
     int host_copy;
     // firebox#SAH: host-mprotect bookkeeping.
-    //   prefix         distance from the user addr back to the aligned_alloc base
-    //                  (== WASIX_MMAN_PAGE_SIZE for the compact 4 KiB-prefixed
-    //                  legacy layout; == WASIX_MMAN_HOST_PAGE_SIZE / 64 KiB for a
-    //                  host-protectable mapping whose body is 64 KiB-isolated so
-    //                  region::protect never disturbs a neighbour). The header
+    //   prefix         distance from the user addr back to the aligned_alloc base:
+    //                  one host page (wasix_host_page), so the body is host-page
+    //                  isolated and a host protection never reaches a neighbour
+    //                  (firebox#KPQ: every mapping; before it only one mapped with
+    //                  a sub-RW protection, at a fixed 64 KiB). The header
     //                  always sits at addr - WASIX_MMAN_PAGE_SIZE either way, so
     //                  munmap()/msync() header recovery is uniform; free() takes
     //                  addr - prefix.
@@ -733,6 +769,9 @@ static struct {
     int host_copy;
     off_t wb_off;
     int anon_shared;   // firebox#6RT: MAP_SHARED anonymous (or /dev/zero) memory (fork refuses)
+    int prot;          // firebox#KPQ: the entry's protection; -1 once an mprotect()
+                       // changed only part of it (mremap() then refuses it EFAULT,
+                       // as Linux refuses a range that spans two VMAs)
 } g_fixed_maps[WASIX_MMAN_FIXED_MAX];
 static int g_fixed_count;
 
@@ -765,6 +804,10 @@ struct wasix_frag {
     uintptr_t start;
     uintptr_t end;
     struct map *hdr;
+    // firebox#KPQ: this fragment's protection. A Linux VMA has ONE protection and
+    // mprotect() of part of one splits it, so mprotect() splits fragments the same
+    // way; mremap() moves a single VMA and carries its protection with it.
+    int prot;
 };
 static struct wasix_frag *g_frags;
 static size_t g_frag_count;
@@ -812,6 +855,7 @@ static struct {
     int unshared;      // firebox#6RT: an unnamed object standing in for PRIVATE
                        // memory (a MAP_FIXED|MAP_PRIVATE|MAP_ANON over a window
                        // address). A fork would share it, so fork() refuses.
+    int prot;          // firebox#KPQ: the mapping's protection, for mremap()
 } g_window_maps[WASIX_MMAN_WINDOW_MAX];
 static int g_window_count;
 
@@ -847,11 +891,38 @@ static int wasix_window_register_entry(uintptr_t addr, int fd, off_t offset,
         g_window_maps[g_window_count].dev = dev;
         g_window_maps[g_window_count].ino = ino;
         g_window_maps[g_window_count].unshared = unshared;
+        g_window_maps[g_window_count].prot = PROT_READ | PROT_WRITE;
         g_window_count++;
         ok = 1;
     }
     wasix_window_lock_release();
     return ok;
+}
+
+static size_t wasix_host_page(void);
+
+// firebox#KPQ: record the protection of the window mapping at `addr`, and have
+// the host enforce it. The host keeps a per-page record over window segments
+// too, so a window mapping is protected like a private one: through its last
+// page to the end of its host page (window segments are host-page aligned, and
+// the rest of that host page is no page of the program's). A refusal (the
+// browser, which has no page protection) leaves the mapping read-write.
+static void wasix_window_set_prot(uintptr_t addr, int prot) {
+    size_t length = 0;
+    wasix_window_lock_acquire();
+    for (int i = 0; i < g_window_count; i++)
+        if (g_window_maps[i].addr == addr) {
+            g_window_maps[i].prot = prot;
+            length = g_window_maps[i].length;
+        }
+    wasix_window_lock_release();
+    if (length != 0 && (prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) {
+        const uintptr_t hp = (uintptr_t)wasix_host_page();
+        const uintptr_t end = (addr + length + hp - 1) & ~(hp - 1);
+        (void)__wasilibc_mprotect_host(addr, (size_t)(end - addr),
+                                       (prot & (PROT_READ | PROT_WRITE)) |
+                                           ((prot & PROT_EXEC) ? PROT_READ : 0));
+    }
 }
 
 static void wasix_window_register(uintptr_t addr, int fd, off_t offset,
@@ -1034,16 +1105,18 @@ static int wasix_window_addr_live(uintptr_t addr) {
     return live;
 }
 
-// firebox#6Q8: widen the host protection of every WASIX_MMAN_HOST_PAGE_SIZE unit
-// that [start, start+len) touches back to read-write. Rounding OUTWARD is the only
-// safe direction for a widen: it can lose a fault in a partially-covered unit, but
-// it can never forge one. An enforced (#SAH) mapping owns its 64 KiB units alone,
-// so the units rounded over belong either to the range's own mapping or to memory
-// that was read-write already. A -1 from the host (browser: no page protection at
-// all, declared by sysconf(_SC_MEMORY_PROTECTION) == -1) means nothing was ever
-// enforced there, so it is ignored.
+// firebox#6Q8: widen the host protection of every POSIX page [start, start+len)
+// touches back to read-write. firebox#KPQ: the host records protection per POSIX
+// page and derives each host page's protection itself (the union of its POSIX
+// pages'), so the widen names exactly the pages it means. Before #KPQ the host
+// took only whole 64 KiB units and this rounded OUTWARD to them, which was safe
+// only while nothing but a 64 KiB-isolated #SAH mapping was ever protected; with
+// a guest mprotect() a neighbour in the same unit may carry its own protection,
+// and an outward widen would silently drop it. A -1 from the host (browser: no
+// page protection at all, declared by sysconf(_SC_MEMORY_PROTECTION) == -1)
+// means nothing was ever enforced there, so it is ignored.
 static void wasix_host_widen_rw(uintptr_t start, size_t len) {
-    const uintptr_t unit = (uintptr_t)WASIX_MMAN_HOST_PAGE_SIZE;
+    const uintptr_t unit = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
     uintptr_t end;
     if (len == 0 || __builtin_add_overflow(start, (uintptr_t)len, &end) ||
         __builtin_add_overflow(end, unit - 1, &end))
@@ -1235,6 +1308,7 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
                     g_fixed_maps[g_fixed_count].host_copy = g_fixed_maps[i].host_copy;
                     g_fixed_maps[g_fixed_count].wb_off = wb_off + (off_t)(e - fa);
                     g_fixed_maps[g_fixed_count].anon_shared = g_fixed_maps[i].anon_shared;
+                    g_fixed_maps[g_fixed_count].prot = g_fixed_maps[i].prot;
                     g_fixed_count++;
                 }
             }
@@ -1405,6 +1479,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         g_fixed_maps[g_fixed_count].host_copy = 0;
         g_fixed_maps[g_fixed_count].wb_off = offset;
         g_fixed_maps[g_fixed_count].anon_shared = anon_shared;
+        g_fixed_maps[g_fixed_count].prot = prot;
         g_fixed_count++;
         registered = 1;
     } else if (wb_fd >= 0) {
@@ -1489,21 +1564,14 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     }
     // firebox#6Q8: the new mapping's own protection — the other half of MAP_FIXED
     // replace. Before #6Q8 a fixed mapping ignored `prot` entirely, so a PROT_READ
-    // MAP_FIXED segment accepted writes. The host protects whole 64 KiB units while
-    // the POSIX page is 4 KiB, so only the units lying WHOLLY inside the range get
-    // the requested protection; a partial unit at either edge is shared with a
-    // neighbour and stays read-write (widened above) — over-granting loses a fault,
-    // narrowing would forge one. This is the same routing the blink64 mprotect
-    // bridge (#86C) applies to a guest mprotect. PROT_EXEC is dropped: wasm never
-    // executes linear memory, so it is meaningless to the host pages.
-    if (wasix_prot_needs_enforcement(prot)) {
-        const uintptr_t unit = (uintptr_t)WASIX_MMAN_HOST_PAGE_SIZE;
-        const uintptr_t lo = (target + unit - 1) & ~(unit - 1);
-        const uintptr_t hi = (uintptr_t)need & ~(unit - 1);
-        if (lo >= target && lo < hi)
-            (void)__wasilibc_mprotect_host(lo, hi - lo,
-                                           prot & (PROT_READ | PROT_WRITE));
-    }
+    // MAP_FIXED segment accepted writes. firebox#KPQ: the protection covers the
+    // mapping's whole POSIX pages, exactly; the host gives a host page shared with
+    // a read-write neighbour the union of the two (over-granting loses a fault,
+    // narrowing would forge one). PROT_EXEC is dropped: wasm never executes linear
+    // memory, so it is meaningless to the host pages.
+    if (wasix_prot_needs_enforcement(prot) && span_end > target)
+        (void)__wasilibc_mprotect_host(target, (size_t)(span_end - target),
+                                       prot & (PROT_READ | PROT_WRITE));
     return addr;
 }
 
@@ -1616,7 +1684,7 @@ static uintptr_t wasix_map_addr0(const struct map *m) {
 }
 
 // The POSIX extent of a mapping: its length rounded up to the 4096 page. An
-// enforced mapping's body runs on to the 64 KiB host page (body_len); that slack
+// mapping's body runs on to the host page (body_len); that slack
 // is never a fragment — it belongs to the backing and goes with it.
 static size_t wasix_map_extent(const struct map *m) {
     return (m->length + (WASIX_MMAN_SYS_PAGE_SIZE - 1)) & ~(WASIX_MMAN_SYS_PAGE_SIZE - 1);
@@ -1653,6 +1721,7 @@ static void wasix_frag_add_locked(uintptr_t start, uintptr_t end, struct map *m)
     g_frags[g_frag_count].start = start;
     g_frags[g_frag_count].end = end;
     g_frags[g_frag_count].hdr = m;
+    g_frags[g_frag_count].prot = m->prot;
     g_frag_count++;
     m->nfrags++;
     wasix_map_count_inc();   // firebox#9VY-24: every fragment is a VMA
@@ -1700,8 +1769,10 @@ static int wasix_frags_take_locked(uintptr_t a, uintptr_t b, struct wasix_piece 
             f->end = s;
         } else {
             uintptr_t tail_end = f->end;
+            const int tail_prot = f->prot;
             f->end = s;
             wasix_frag_add_locked(e, tail_end, m);
+            g_frags[g_frag_count - 1].prot = tail_prot;   // firebox#KPQ
         }
         m->inflight++;
         pc->start = s;
@@ -2008,6 +2079,7 @@ static void wasix_window_adopt(uintptr_t win_addr, uint32_t created, int fd, int
                               /*writeback=*/host_cached ? 2
                                   : (reg_reseed && (prot & PROT_WRITE) != 0),
                               st->st_dev, st->st_ino);
+    wasix_window_set_prot(win_addr, prot);
     wasix_map_count_inc();
 }
 
@@ -2233,10 +2305,8 @@ static int wasix_fd_is_unmappable_device(int fd) {
 //
 // Every protection goes to the window, so a PROT_READ or PROT_NONE mapping is
 // shared and fork() serves it — including one Blink's own mprotect later makes
-// writable. The cost: the window is shared host pages and carries no per-mapping
-// protection, so a disallowed access to such a mapping does not fault (the
-// private path's #SAH enforcement does not apply). That is a lost fault, the
-// lesser divergence than refusing a fork the window can serve.
+// writable. firebox#KPQ: the host enforces the protection on window pages too
+// (wasix_window_set_prot), and a forked child's re-aliased window carries it.
 static void *wasix_mmap_anon_shared_window(size_t length, int prot) {
     (void)prot;
     if (__wasilibc_shm_file(3 /* PROBE */, -1, 0, 0) != 0)
@@ -2268,6 +2338,7 @@ static void *wasix_mmap_anon_shared_window(size_t length, int prot) {
         errno = saved_errno;
         return MAP_FAILED;
     }
+    wasix_window_set_prot((uintptr_t)win, prot);
     wasix_map_count_inc();
     errno = saved_errno;
     return (void *)(uintptr_t)win;
@@ -2322,8 +2393,8 @@ static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot,
         errno = ENOMEM;
         return MAP_FAILED;
     }
+    wasix_window_set_prot(a, prot);
     wasix_map_count_inc();
-    (void)prot;
     errno = saved_errno;
     return addr;
 }
@@ -2632,23 +2703,15 @@ void *mmap(void *addr, size_t length, int prot, int flags,
         }
     }
 
-    // firebox#QAB: decide the backing discriminant FIRST — whether the mapping
-    // must ENFORCE a sub-RW protection (missing PROT_WRITE) — because since #QAB it
-    // also selects the page granularity the body is rounded to:
-    //   - An ENFORCED mapping is host-protected via region::protect, which operates
-    //     at HOST-page granularity. Its body must round to the host-page superset
-    //     (WASIX_MMAN_HOST_PAGE_SIZE, 64 KiB) so the protection covers only whole
-    //     host pages of THIS mapping and cannot touch a neighbour. Rounding it to
-    //     the 4096 POSIX page would leave the body's tail sharing a host page with
-    //     the next allocation — an Inv-0 corruption hazard.
-    //   - An ORDINARY read-write mapping only needs the POSIX partial-page
-    //     zero-fill extent (WASIX_MMAN_SYS_PAGE_SIZE, 4096 since #QAB).
-    // NB: an enforced mapping's layout is therefore byte-identical to pre-#QAB
-    // (still 64 KiB body + 64 KiB prefix); only ordinary RW mappings change (body
-    // now rounds to the faithful 4096 POSIX page instead of 64 KiB).
+    // Whether the mapping is created with a sub-RW protection (missing
+    // PROT_WRITE), which the host enforces from the start (#SAH).
     const int enforce = wasix_prot_needs_enforcement(prot);
-    const size_t body_page = enforce ? WASIX_MMAN_HOST_PAGE_SIZE
-                                     : WASIX_MMAN_SYS_PAGE_SIZE;
+    // firebox#KPQ: EVERY private mapping is host-page isolated now, not only one
+    // mapped with a sub-RW protection: a guest mprotect() can restrict any mapping
+    // later, and only a mapping that owns its host pages alone is enforced exactly
+    // (see wasix_host_page). The unit is the measured host page, so on a 4 KiB host
+    // an ordinary mapping is exactly as compact as it was.
+    const size_t body_page = wasix_host_page();
 
     // firebox#7C5/#QAB: POSIX mmap(2) maps WHOLE pages. "The system shall always
     // zero-fill any partial page at the end of an object" (mmap/11-4/5/6): when
@@ -2656,11 +2719,10 @@ void *mmap(void *addr, size_t length, int prot, int flags,
     // end up to the end of the last mapped page are accessible and read as zero.
     // The malloc-backed body must therefore span round_up(length, body_page), not
     // just `length`, or a conformant program reading those trailing bytes runs
-    // off the end of the allocation (a heap OOB). `body_page` is the 4096 POSIX
-    // page for an ordinary mapping; for an enforced mapping it is the 64 KiB host
-    // page, a superset of the POSIX zero-fill extent that additionally guarantees
-    // host-page isolation for region::protect. We record this rounded body length
-    // so munmap()/msync() also operate on the true mapped extent.
+    // off the end of the allocation (a heap OOB). `body_page` is the host page, a
+    // superset of the POSIX zero-fill extent that additionally gives the mapping
+    // host pages of its own. We record this rounded body length so
+    // munmap()/msync() also operate on the true mapped extent.
     size_t body_len = length;
     {
         const size_t mask = body_page - 1;
@@ -2675,16 +2737,11 @@ void *mmap(void *addr, size_t length, int prot, int flags,
         }
     }
 
-    // firebox#SAH/#QAB: the backing prefix follows the same `enforce` flag. An
-    // enforceable mapping is backed by host pages that belong to it ALONE: the body
-    // is host-page-isolated (WASIX_MMAN_HOST_PAGE_SIZE, the safe superset of any
-    // host page — 4 KiB Linux / 16 KiB Apple Silicon; rounded above) so the later
-    // region::protect cannot disturb a neighbour, and the header lives in a matching
-    // host-page prefix. An ordinary read-write mapping keeps the compact 4 KiB
-    // prefix (unchanged from pre-#SAH). EITHER WAY the header sits at
-    // addr - WASIX_MMAN_PAGE_SIZE (uniform munmap()/msync() recovery); free()
-    // takes addr - prefix.
-    const size_t prefix = enforce ? WASIX_MMAN_HOST_PAGE_SIZE : WASIX_MMAN_PAGE_SIZE;
+    // firebox#SAH/#KPQ: the header lives in a host-page prefix, so the body starts
+    // on a host page of its own and a protection of the body never reaches the
+    // header. The header sits at addr - WASIX_MMAN_PAGE_SIZE (uniform
+    // munmap()/msync() recovery); free() takes addr - prefix.
+    const size_t prefix = body_page;
 
     // Compute allocation size: rounded body plus one full prefix page for the
     // header. Overflow-check before passing to aligned_alloc.
@@ -2701,7 +2758,7 @@ void *mmap(void *addr, size_t length, int prot, int flags,
     // whether the backing is STALE: dlmalloc memory always is; a reservation is
     // stale only when reused from the free list (a fresh memory.grow extent is
     // zero by wasm semantics). (base + prefix) is the user-visible mapping; it is
-    // prefix-aligned (== 64 KiB / host-page aligned for an enforceable mapping)
+    // prefix-aligned (host-page aligned)
     // because both backings return a prefix-aligned base.
     const int reserve_backed = (flags & MAP_ANON) != 0;
     int needs_zero = 1;                       // dlmalloc memory is always stale
@@ -2721,8 +2778,8 @@ void *mmap(void *addr, size_t length, int prot, int flags,
 
     // Initialize the header — it sits exactly one WASIX_MMAN_PAGE_SIZE below the
     // user addr regardless of prefix, so munmap()/msync() recover it uniformly
-    // (for the legacy 4 KiB prefix this is `base` itself; for the 64 KiB prefix
-    // it is the last 4 KiB slot of the prefix page).
+    // (for a 4 KiB prefix this is `base` itself; for a larger host-page prefix
+    // it is the last 4 KiB slot of the prefix).
     struct map *map = (struct map *)((char *)addr - WASIX_MMAN_PAGE_SIZE);
     map->prot = prot;
     map->flags = flags;
@@ -2856,10 +2913,8 @@ void *mmap(void *addr, size_t length, int prot, int flags,
     // js/v8 where the capability is absent, or an unexpected host error) leaves
     // the body RW — the mapping is never FAILED for lack of enforcement, which is
     // exactly the no-MMU degradation the browser profile declares via
-    // sysconf(_SC_MEMORY_PROTECTION) == -1. For an enforced mapping `body_len` is
-    // WASIX_MMAN_HOST_PAGE_SIZE-aligned (64 KiB — the `enforce` path rounded it to
-    // the host page above, NOT the 4096 POSIX page), so the host mprotect covers
-    // whole host pages that back ONLY this mapping and never a neighbour.
+    // sysconf(_SC_MEMORY_PROTECTION) == -1. `body_len` is host-page aligned, so
+    // the host mprotect covers whole host pages that back ONLY this mapping.
     if (enforce &&
         __wasilibc_mprotect_host((uintptr_t)addr, body_len, prot) == 0) {
         map->host_protected = 1;
@@ -3355,4 +3410,404 @@ int munlockall(void) {
     __atomic_store_n(&g_mlock_mode, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_locked_bytes, 0, __ATOMIC_SEQ_CST);
     return 0;
+}
+
+// ── firebox#KPQ: mprotect() and mremap() ────────────────────────────────────
+
+// <sys/mman.h> declares these under _GNU_SOURCE only, which this file does not
+// define; the values are Linux's (uapi/linux/mman.h).
+#ifndef MREMAP_MAYMOVE
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED 2
+#define MREMAP_DONTUNMAP 4
+#endif
+void *mremap(void *, size_t, size_t, int, ...);
+//
+// Both were declared by <sys/mman.h> and defined nowhere, so every program that
+// called either failed to link (the gVisor and LTP mprotect/mremap rows), while
+// the host had enforced page protection since #SAH. The protection itself is the
+// host's: it records it per POSIX page, enforces it on its own pages, reports a
+// violation to the guest as SIGSEGV with si_addr and SEGV_ACCERR, and carries it
+// into a forked child. These functions do what the kernel's VMA layer does on
+// Linux: validate, keep the per-mapping record (one protection per fragment, the
+// way one VMA has one), and hand the host the range.
+
+// Is `fd` open for writing? A MAP_SHARED file mapping may become writable only
+// through a descriptor that was (EACCES otherwise, as on Linux).
+static int wasix_fd_open_for_write(int fd) {
+    const int fl = fcntl(fd, F_GETFL);
+    return fl >= 0 && (fl & O_ACCMODE) != O_RDONLY;
+}
+
+// Split the fragment that strictly contains `x` (start < x < end) into two with
+// the same header and protection, so a protection change can stop at `x`.
+// Returns -1 when no fragment slot is left. Caller holds g_vma_lock.
+static int wasix_frags_split_at_locked(uintptr_t x) {
+    for (size_t i = 0; i < g_frag_count; i++) {
+        if (g_frags[i].start < x && x < g_frags[i].end) {
+            if (wasix_frags_reserve(1) != 0) return -1;
+            const uintptr_t tail_end = g_frags[i].end;
+            const int prot = g_frags[i].prot;
+            g_frags[i].end = x;
+            wasix_frag_add_locked(x, tail_end, g_frags[i].hdr);
+            g_frags[g_frag_count - 1].prot = prot;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// The protection the host enforces for `prot`. PROT_EXEC implies PROT_READ, as it
+// does on x86-64 Linux, where a page table cannot express execute-without-read.
+static int wasix_host_prot(int prot) {
+    return (prot & (PROT_READ | PROT_WRITE)) | ((prot & PROT_EXEC) ? PROT_READ : 0);
+}
+
+int mprotect(void *addr, size_t len, int prot) {
+    // musl rounds the start down and the end up to the page before the syscall
+    // (src/mman/mprotect.c), so an unaligned address protects the page holding
+    // it — the answer Alpine gives; glibc passes the address through and the
+    // kernel answers EINVAL. This libc is musl.
+    const uintptr_t pg = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
+    const uintptr_t start = (uintptr_t)addr & ~(pg - 1);
+    uintptr_t end;
+    if (__builtin_add_overflow((uintptr_t)addr, (uintptr_t)len, &end) ||
+        __builtin_add_overflow(end, pg - 1, &end)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    end &= ~(pg - 1);
+    // Linux: a zero length succeeds before anything else is checked.
+    if (end == start) return 0;
+    // PROT_SEM (0x8) is a valid Linux bit with no meaning here. PROT_GROWSDOWN /
+    // PROT_GROWSUP are valid only on a grows-down VMA, and mmap() refuses
+    // MAP_GROWSDOWN, so none exists: EINVAL, the Linux answer for any other VMA.
+    if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC | 0x8)) {
+        errno = EINVAL;
+        return -1;
+    }
+    const size_t n = (size_t)(end - start);
+    const int in_window = start >= WASIX_SHM_WINDOW_BASE && !wasix_copy_supported();
+    // ENOMEM: "Addresses in the range [addr, addr+len) are invalid for the
+    // address space of the process, or specify one or more pages which are not
+    // mapped." Out of linear memory, or a hole mman tracks. A window range is the
+    // host's to judge (below).
+    if (!in_window && wasix_pages_unmapped((void *)start, n)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    const int host_prot = wasix_host_prot(prot);
+    // The browser has no page protection (sysconf(_SC_MEMORY_PROTECTION) == -1):
+    // a protection that would have to be enforced is the unsupported combination
+    // POSIX answers ENOTSUP for. Making memory read-write needs no enforcement.
+    if (!wasix_mprotect_capable() && host_prot != (PROT_READ | PROT_WRITE)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    // EACCES: write access asked of a MAP_SHARED file mapping whose descriptor is
+    // not open for writing. The descriptors are copied out under the lock and
+    // checked after it (fcntl is a syscall; none runs under g_vma_lock).
+    if (prot & PROT_WRITE) {
+        int fds[8];
+        int nfd = 0;
+        wasix_vma_lock_acquire();
+        for (size_t i = 0; i < g_frag_count && nfd < 8; i++) {
+            const struct map *m = g_frags[i].hdr;
+            if (g_frags[i].start < end && start < g_frags[i].end && m->fd >= 0 &&
+                (m->flags & MAP_SHARED) && !(m->flags & MAP_ANON) && !m->anon_shared)
+                fds[nfd++] = m->fd;
+        }
+        wasix_vma_lock_release();
+        wasix_window_lock_acquire();
+        for (int i = 0; i < g_window_count && nfd < 8; i++) {
+            const uintptr_t wa = g_window_maps[i].addr;
+            const uintptr_t we = wa + wasix_posix_extent(g_window_maps[i].length);
+            if (wa < end && start < we && g_window_maps[i].fd >= 0 &&
+                !g_window_maps[i].unshared)
+                fds[nfd++] = g_window_maps[i].fd;
+        }
+        wasix_window_lock_release();
+        for (int i = 0; i < nfd; i++) {
+            if (!wasix_fd_open_for_write(fds[i])) {
+                errno = EACCES;
+                return -1;
+            }
+        }
+    }
+    // The record: every fragment wholly inside [start, end) takes `prot`, after
+    // the fragments straddling either edge are split there (a Linux mprotect of
+    // part of a VMA splits it, and the split pieces count toward the mapping
+    // limit, as they do here). A MAP_SHARED file mapping made writable is written
+    // back from now on. A fixed mapping covered whole takes `prot`; one covered
+    // only in part no longer has one protection (-1).
+    //
+    // The SLACK: a mapping's backing runs on past its last POSIX page to the end
+    // of its host page (body_len), and those bytes are no page of the program's.
+    // The host gives a host page the union of its POSIX pages' protections, so a
+    // slack page left read-write would cancel the protection of a mapping smaller
+    // than a host page — mprotect(PROT_NONE) of a one-page mapping on a 16 KiB
+    // host would enforce nothing. The slack therefore takes the protection of the
+    // mapping's last page whenever that page changes. (A window mapping's slack
+    // is the rest of its host page: window segments are host-page aligned.)
+    struct { uintptr_t a, b; } slack[16];
+    int nslack = 0;
+    wasix_vma_lock_acquire();
+    if (wasix_frags_split_at_locked(start) != 0 || wasix_frags_split_at_locked(end) != 0) {
+        wasix_vma_lock_release();
+        errno = ENOMEM;
+        return -1;
+    }
+    for (size_t i = 0; i < g_frag_count; i++) {
+        if (start <= g_frags[i].start && g_frags[i].end <= end) {
+            struct map *m = g_frags[i].hdr;
+            g_frags[i].prot = prot;
+            if (prot & PROT_WRITE) m->prot |= PROT_WRITE;
+            const uintptr_t a0 = wasix_map_addr0(m);
+            const uintptr_t pend = a0 + wasix_map_extent(m);
+            if (g_frags[i].end == pend && a0 + m->body_len > pend && nslack < 16) {
+                slack[nslack].a = pend;
+                slack[nslack].b = a0 + m->body_len;
+                nslack++;
+            }
+        }
+    }
+    for (int i = 0; i < g_fixed_count; i++) {
+        const uintptr_t fa = g_fixed_maps[i].addr;
+        const uintptr_t fb = fa + g_fixed_maps[i].len;
+        if (!(fa < end && start < fb)) continue;
+        g_fixed_maps[i].prot = (start <= fa && fb <= end) ? prot : -1;
+    }
+    wasix_vma_lock_release();
+    if (in_window) {
+        const uintptr_t hp = (uintptr_t)wasix_host_page();
+        wasix_window_lock_acquire();
+        for (int i = 0; i < g_window_count; i++) {
+            const uintptr_t wa = g_window_maps[i].addr;
+            const uintptr_t we = wa + wasix_posix_extent(g_window_maps[i].length);
+            const uintptr_t wh = (we + hp - 1) & ~(hp - 1);
+            if (start <= wa && we <= end) g_window_maps[i].prot = prot;
+            if (start < we && we <= end && wh > we && nslack < 16) {
+                slack[nslack].a = we;
+                slack[nslack].b = wh;
+                nslack++;
+            }
+        }
+        wasix_window_lock_release();
+    }
+    if (__wasilibc_mprotect_host(start, n, host_prot) != 0 && wasix_mprotect_capable()) {
+        // The host found part of the range unmapped (a window hole, say).
+        errno = ENOMEM;
+        return -1;
+    }
+    // Best effort: a slack page the host refuses stays as it was, which can only
+    // lose a fault, never forge one.
+    for (int i = 0; i < nslack; i++)
+        (void)__wasilibc_mprotect_host(slack[i].a, (size_t)(slack[i].b - slack[i].a), host_prot);
+    return 0;
+}
+
+// The single mapping (VMA) holding the whole of [a, b), for mremap(): its
+// protection, MAP_* flags, and — for a file mapping — the descriptor and the file
+// offset of `a`. Returns 1, or 0 when no one mapping holds the range (unmapped,
+// or spanning two mappings). A fixed mapping is preferred: one placed over a
+// private mapping is the one that is live there. Caller holds g_vma_lock.
+struct wasix_vma_view {
+    int prot;
+    int flags;
+    int fd;
+    off_t off;
+    int anon_shared;
+};
+static int wasix_vma_find_locked(uintptr_t a, uintptr_t b, struct wasix_vma_view *v) {
+    for (int i = 0; i < g_fixed_count; i++) {
+        const uintptr_t fa = g_fixed_maps[i].addr;
+        if (fa <= a && b <= fa + g_fixed_maps[i].len) {
+            if (g_fixed_maps[i].prot < 0) return 0;
+            v->prot = g_fixed_maps[i].prot;
+            v->flags = MAP_PRIVATE | MAP_ANON;
+            v->fd = -1;
+            v->off = 0;
+            v->anon_shared = g_fixed_maps[i].anon_shared;
+            // A written-back fixed mapping is a MAP_SHARED file mapping; moving it
+            // would need its file view moved too, which this registry cannot do.
+            if (g_fixed_maps[i].wb_fd >= 0 || g_fixed_maps[i].host_copy) v->anon_shared = 1;
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < g_frag_count; i++) {
+        if (g_frags[i].start <= a && b <= g_frags[i].end) {
+            const struct map *m = g_frags[i].hdr;
+            v->prot = g_frags[i].prot;
+            v->flags = m->flags;
+            v->fd = m->fd;
+            v->off = m->offset + (off_t)(a - wasix_map_addr0(m));
+            v->anon_shared = m->anon_shared || m->host_copy;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...) {
+    void *new_address = NULL;
+    if (flags & MREMAP_FIXED) {
+        va_list ap;
+        va_start(ap, flags);
+        new_address = va_arg(ap, void *);
+        va_end(ap);
+    }
+    const uintptr_t pg = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
+    const uintptr_t a = (uintptr_t)old_address;
+    // Linux (mm/mremap.c), in its order.
+    if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP)) goto einval;
+    if ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE)) goto einval;
+    if ((flags & MREMAP_DONTUNMAP) &&
+        (!(flags & MREMAP_MAYMOVE) || old_size != new_size)) goto einval;
+    if (a & (pg - 1)) goto einval;
+    size_t old_len, new_len;
+    if (__builtin_add_overflow(old_size, (size_t)(pg - 1), &old_len) ||
+        __builtin_add_overflow(new_size, (size_t)(pg - 1), &new_len)) goto einval;
+    old_len &= ~(size_t)(pg - 1);
+    new_len &= ~(size_t)(pg - 1);
+    // new_size == 0 is EINVAL. old_size == 0 duplicates a MAP_SHARED mapping on
+    // Linux; there is no second view of one here to make, and of a private
+    // mapping it is EINVAL on Linux too.
+    if (new_len == 0 || old_len == 0) goto einval;
+    uintptr_t ob, nb = 0;
+    if (__builtin_add_overflow(a, (uintptr_t)old_len, &ob)) goto einval;
+    if (flags & MREMAP_FIXED) {
+        const uintptr_t na = (uintptr_t)new_address;
+        if ((na & (pg - 1)) || __builtin_add_overflow(na, (uintptr_t)new_len, &nb))
+            goto einval;
+        if (na < ob && a < nb) goto einval;   // the ranges overlap
+    }
+
+    // A window mapping (a MAP_SHARED file or /dev/shm object, or shared
+    // anonymous memory) is a view of ONE object, so it moves by mapping the
+    // object again at the new size and unmapping the old view — the bytes stay
+    // where they are, in the object. Only a whole window mapping can move: the
+    // host maps and unmaps them whole.
+    if (a >= WASIX_SHM_WINDOW_BASE && !wasix_copy_supported()) {
+        int wfd = -1, wprot = 0, unshared = 0, found_w = 0;
+        size_t wext = 0;
+        wasix_window_lock_acquire();
+        for (int i = 0; i < g_window_count; i++) {
+            const uintptr_t wa = g_window_maps[i].addr;
+            const size_t ext = wasix_posix_extent(g_window_maps[i].length);
+            if (wa <= a && ob <= wa + ext) {
+                found_w = 1;
+                if (wa == a) {
+                    wfd = g_window_maps[i].fd;
+                    wprot = g_window_maps[i].prot;
+                    unshared = g_window_maps[i].unshared;
+                    wext = ext;
+                }
+                break;
+            }
+        }
+        wasix_window_lock_release();
+        if (!found_w) {
+            errno = EFAULT;
+            return MAP_FAILED;
+        }
+        if (flags & MREMAP_DONTUNMAP) goto einval;   // Linux: private anonymous only
+        if (new_len == old_len && !(flags & MREMAP_FIXED)) return old_address;
+        if (wfd < 0 || unshared || old_len != wext || !(flags & MREMAP_MAYMOVE)) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        // The window holds one view of an object at a time, so the old view goes
+        // first (its bytes reach the object, then its claim is released) and the
+        // new one is made; should that fail, the old view is put back where it
+        // was, as Linux leaves a mapping it could not move.
+        const int obj = dup(wfd);
+        if (obj < 0) return MAP_FAILED;
+        (void)msync(old_address, old_len, MS_SYNC);
+        if (munmap(old_address, old_len) != 0) {
+            const int e = errno;
+            close(obj);
+            errno = e;
+            return MAP_FAILED;
+        }
+        void *dst = mmap(new_address, new_len, wprot,
+                         MAP_SHARED | ((flags & MREMAP_FIXED) ? MAP_FIXED : 0), obj, 0);
+        if (dst == MAP_FAILED) {
+            const int e = errno;
+            (void)mmap(old_address, old_len, wprot, MAP_SHARED | MAP_FIXED, obj, 0);
+            close(obj);
+            errno = e;
+            return MAP_FAILED;
+        }
+        close(obj);
+        return dst;
+    }
+
+    // EFAULT: the old range must lie wholly inside ONE mapping, as on Linux.
+    struct wasix_vma_view v;
+    wasix_vma_lock_acquire();
+    const int found = wasix_vma_find_locked(a, ob, &v);
+    wasix_vma_lock_release();
+    if (!found) {
+        errno = EFAULT;
+        return MAP_FAILED;
+    }
+
+    // Shrink: the tail goes, the head stays where it is.
+    if (new_len < old_len) {
+        if (munmap((void *)(a + new_len), old_len - new_len) != 0) return MAP_FAILED;
+        old_len = new_len;
+        ob = a + old_len;
+        if (!(flags & MREMAP_FIXED)) return old_address;
+    }
+    if (new_len == old_len && !(flags & MREMAP_FIXED) && !(flags & MREMAP_DONTUNMAP))
+        return old_address;
+
+    // Grow (or move). The backing of a mapping here is one allocation with its
+    // header in front, which cannot be extended in place, so growth always moves —
+    // and without MREMAP_MAYMOVE that is ENOMEM, the Linux answer when the pages
+    // after the mapping are taken. Shared memory cannot be moved: the window, a
+    // MAP_SHARED anonymous object, or a file mapping written back by the host is
+    // ONE object, and a copy would split it.
+    if (!(flags & MREMAP_MAYMOVE) || v.anon_shared || a >= WASIX_SHM_WINDOW_BASE) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    const int file = v.fd >= 0 && !(v.flags & MAP_ANON);
+    int mflags = (v.flags & (MAP_SHARED | MAP_PRIVATE)) | (file ? 0 : MAP_ANON);
+    if (flags & MREMAP_FIXED) mflags |= MAP_FIXED;
+    // The new mapping is made read-write so the old bytes can be copied in, and
+    // takes the old mapping's protection after. A file mapping maps the file
+    // again from the same offset, so its grown tail shows the file's bytes (zero
+    // past its end), as a grown Linux file mapping does.
+    char *dst = mmap(new_address, new_len, PROT_READ | PROT_WRITE, mflags,
+                     file ? v.fd : -1, file ? v.off : 0);
+    if (dst == MAP_FAILED) return MAP_FAILED;
+    // MAP_PRIVATE bytes are the mapping's own (a store to a private file mapping
+    // never reaches the file), so they move with it. A read-only MAP_SHARED file
+    // mapping holds nothing the file does not — the new view already has them.
+    if (!(file && (v.flags & MAP_SHARED))) {
+        if (!(wasix_host_prot(v.prot) & PROT_READ))
+            (void)mprotect((void *)a, old_len, PROT_READ | PROT_WRITE);
+        memcpy(dst, (const void *)a, old_len);
+    }
+    if (mprotect(dst, new_len, v.prot) != 0 && wasix_mprotect_capable()) {
+        const int e = errno;
+        (void)munmap(dst, new_len);
+        errno = e;
+        return MAP_FAILED;
+    }
+    if (flags & MREMAP_DONTUNMAP) {
+        // The old range stays mapped and reads as fresh zero pages, with its
+        // protection: Linux moves the pages out and leaves the VMA behind.
+        (void)mprotect((void *)a, old_len, PROT_READ | PROT_WRITE);
+        memset((void *)a, 0, old_len);
+        (void)mprotect((void *)a, old_len, v.prot);
+    } else {
+        (void)munmap((void *)a, old_len);
+    }
+    return dst;
+
+einval:
+    errno = EINVAL;
+    return MAP_FAILED;
 }
