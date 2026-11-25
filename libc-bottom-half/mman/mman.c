@@ -235,6 +235,7 @@ static size_t wasix_host_page(void) {
 static int wasix_prot_needs_enforcement(int prot) {
     return (prot & PROT_WRITE) == 0;
 }
+static int wasix_host_prot(int prot);
 
 // firebox#61X: the base of the cross-process shared window in the guest address
 // space. A pointer at or above this was returned by mmap() routing a /dev/shm
@@ -916,12 +917,10 @@ static void wasix_window_set_prot(uintptr_t addr, int prot) {
             length = g_window_maps[i].length;
         }
     wasix_window_lock_release();
-    if (length != 0 && (prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) {
+    if (length != 0 && wasix_host_prot(prot) != (PROT_READ | PROT_WRITE)) {
         const uintptr_t hp = (uintptr_t)wasix_host_page();
         const uintptr_t end = (addr + length + hp - 1) & ~(hp - 1);
-        (void)__wasilibc_mprotect_host(addr, (size_t)(end - addr),
-                                       (prot & (PROT_READ | PROT_WRITE)) |
-                                           ((prot & PROT_EXEC) ? PROT_READ : 0));
+        (void)__wasilibc_mprotect_host(addr, (size_t)(end - addr), wasix_host_prot(prot));
     }
 }
 
@@ -1567,11 +1566,11 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     // MAP_FIXED segment accepted writes. firebox#KPQ: the protection covers the
     // mapping's whole POSIX pages, exactly; the host gives a host page shared with
     // a read-write neighbour the union of the two (over-granting loses a fault,
-    // narrowing would forge one). PROT_EXEC is dropped: wasm never executes linear
-    // memory, so it is meaningless to the host pages.
+    // narrowing would forge one). The host gets what a Linux page table grants
+    // (`wasix_host_prot`): PROT_EXEC reads, as it does on Linux.
     if (wasix_prot_needs_enforcement(prot) && span_end > target)
         (void)__wasilibc_mprotect_host(target, (size_t)(span_end - target),
-                                       prot & (PROT_READ | PROT_WRITE));
+                                       wasix_host_prot(prot));
     return addr;
 }
 
@@ -2916,7 +2915,7 @@ void *mmap(void *addr, size_t length, int prot, int flags,
     // sysconf(_SC_MEMORY_PROTECTION) == -1. `body_len` is host-page aligned, so
     // the host mprotect covers whole host pages that back ONLY this mapping.
     if (enforce &&
-        __wasilibc_mprotect_host((uintptr_t)addr, body_len, prot) == 0) {
+        __wasilibc_mprotect_host((uintptr_t)addr, body_len, wasix_host_prot(prot)) == 0) {
         map->host_protected = 1;
     }
 
@@ -3457,10 +3456,16 @@ static int wasix_frags_split_at_locked(uintptr_t x) {
     return 0;
 }
 
-// The protection the host enforces for `prot`. PROT_EXEC implies PROT_READ, as it
-// does on x86-64 Linux, where a page table cannot express execute-without-read.
+// The protection the host enforces for `prot`: what an x86-64 or arm64 Linux page
+// table grants. Neither can express execute-without-read or write-without-read,
+// so PROT_EXEC and PROT_WRITE each imply PROT_READ (a PROT_WRITE-only page is
+// readable on Linux, and a read(2) into it succeeds). Execute itself is dropped:
+// wasm never executes linear memory.
 static int wasix_host_prot(int prot) {
-    return (prot & (PROT_READ | PROT_WRITE)) | ((prot & PROT_EXEC) ? PROT_READ : 0);
+    int host = prot & (PROT_READ | PROT_WRITE);
+    if (prot & (PROT_WRITE | PROT_EXEC))
+        host |= PROT_READ;
+    return host;
 }
 
 int mprotect(void *addr, size_t len, int prot) {
@@ -3492,7 +3497,16 @@ int mprotect(void *addr, size_t len, int prot) {
     // address space of the process, or specify one or more pages which are not
     // mapped." Out of linear memory, or a hole mman tracks. A window range is the
     // host's to judge (below).
+    //
+    // Linux walks the VMAs in order and changes each one until it meets the
+    // hole (mm/mprotect.c), so the mapped head before the first unmapped page
+    // takes `prot` and the call still fails ENOMEM.
     if (!in_window && wasix_pages_unmapped((void *)start, n)) {
+        uintptr_t hole = start;
+        while (hole < end && !wasix_pages_unmapped((void *)hole, (size_t)pg))
+            hole += pg;
+        if (hole > start && mprotect((void *)start, (size_t)(hole - start), prot) != 0)
+            return -1;
         errno = ENOMEM;
         return -1;
     }
@@ -3507,31 +3521,46 @@ int mprotect(void *addr, size_t len, int prot) {
     // EACCES: write access asked of a MAP_SHARED file mapping whose descriptor is
     // not open for writing. The descriptors are copied out under the lock and
     // checked after it (fcntl is a syscall; none runs under g_vma_lock).
+    //
+    // Every overlapping descriptor is checked, in batches of eight: a batch is
+    // collected under the lock from where the last one stopped, then checked
+    // without it.
     if (prot & PROT_WRITE) {
-        int fds[8];
-        int nfd = 0;
-        wasix_vma_lock_acquire();
-        for (size_t i = 0; i < g_frag_count && nfd < 8; i++) {
-            const struct map *m = g_frags[i].hdr;
-            if (g_frags[i].start < end && start < g_frags[i].end && m->fd >= 0 &&
-                (m->flags & MAP_SHARED) && !(m->flags & MAP_ANON) && !m->anon_shared)
-                fds[nfd++] = m->fd;
-        }
-        wasix_vma_lock_release();
-        wasix_window_lock_acquire();
-        for (int i = 0; i < g_window_count && nfd < 8; i++) {
-            const uintptr_t wa = g_window_maps[i].addr;
-            const uintptr_t we = wa + wasix_posix_extent(g_window_maps[i].length);
-            if (wa < end && start < we && g_window_maps[i].fd >= 0 &&
-                !g_window_maps[i].unshared)
-                fds[nfd++] = g_window_maps[i].fd;
-        }
-        wasix_window_lock_release();
-        for (int i = 0; i < nfd; i++) {
-            if (!wasix_fd_open_for_write(fds[i])) {
-                errno = EACCES;
-                return -1;
+        size_t next_frag = 0;
+        int next_win = 0;
+        for (;;) {
+            int fds[8];
+            int nfd = 0;
+            wasix_vma_lock_acquire();
+            for (; next_frag < g_frag_count && nfd < 8; next_frag++) {
+                const struct map *m = g_frags[next_frag].hdr;
+                if (g_frags[next_frag].start < end && start < g_frags[next_frag].end &&
+                    m->fd >= 0 && (m->flags & MAP_SHARED) && !(m->flags & MAP_ANON) &&
+                    !m->anon_shared)
+                    fds[nfd++] = m->fd;
             }
+            const int frags_done = next_frag >= g_frag_count;
+            wasix_vma_lock_release();
+            int wins_done = 1;
+            if (frags_done) {
+                wasix_window_lock_acquire();
+                for (; next_win < g_window_count && nfd < 8; next_win++) {
+                    const uintptr_t wa = g_window_maps[next_win].addr;
+                    const uintptr_t we = wa + wasix_posix_extent(g_window_maps[next_win].length);
+                    if (wa < end && start < we && g_window_maps[next_win].fd >= 0 &&
+                        !g_window_maps[next_win].unshared)
+                        fds[nfd++] = g_window_maps[next_win].fd;
+                }
+                wins_done = next_win >= g_window_count;
+                wasix_window_lock_release();
+            }
+            for (int i = 0; i < nfd; i++) {
+                if (!wasix_fd_open_for_write(fds[i])) {
+                    errno = EACCES;
+                    return -1;
+                }
+            }
+            if (frags_done && wins_done) break;
         }
     }
     // The record: every fragment wholly inside [start, end) takes `prot`, after
@@ -3669,12 +3698,14 @@ void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...
         __builtin_add_overflow(new_size, (size_t)(pg - 1), &new_len)) goto einval;
     old_len &= ~(size_t)(pg - 1);
     new_len &= ~(size_t)(pg - 1);
-    // new_size == 0 is EINVAL. old_size == 0 duplicates a MAP_SHARED mapping on
-    // Linux; there is no second view of one here to make, and of a private
-    // mapping it is EINVAL on Linux too.
-    if (new_len == 0 || old_len == 0) goto einval;
+    // new_size == 0 is EINVAL. old_size == 0 is judged against the mapping, as
+    // Linux looks the VMA up first (mm/mremap.c): EFAULT where nothing is mapped,
+    // EINVAL for a private mapping, and for a MAP_SHARED one a request for a
+    // second view of it, which this layout cannot make (ENOMEM, below).
+    if (new_len == 0) goto einval;
+    const int dup_view = old_len == 0;
     uintptr_t ob, nb = 0;
-    if (__builtin_add_overflow(a, (uintptr_t)old_len, &ob)) goto einval;
+    if (__builtin_add_overflow(a, (uintptr_t)(dup_view ? pg : old_len), &ob)) goto einval;
     if (flags & MREMAP_FIXED) {
         const uintptr_t na = (uintptr_t)new_address;
         if ((na & (pg - 1)) || __builtin_add_overflow(na, (uintptr_t)new_len, &nb))
@@ -3708,6 +3739,10 @@ void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...
         wasix_window_lock_release();
         if (!found_w) {
             errno = EFAULT;
+            return MAP_FAILED;
+        }
+        if (dup_view) {
+            errno = ENOMEM;
             return MAP_FAILED;
         }
         if (flags & MREMAP_DONTUNMAP) goto einval;   // Linux: private anonymous only
@@ -3751,6 +3786,13 @@ void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...
         errno = EFAULT;
         return MAP_FAILED;
     }
+    if (dup_view) {
+        if (v.anon_shared || (v.flags & MAP_SHARED)) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        goto einval;
+    }
 
     // Shrink: the tail goes, the head stays where it is.
     if (new_len < old_len) {
@@ -3785,14 +3827,19 @@ void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...
     // MAP_PRIVATE bytes are the mapping's own (a store to a private file mapping
     // never reaches the file), so they move with it. A read-only MAP_SHARED file
     // mapping holds nothing the file does not — the new view already has them.
+    // An unreadable old mapping is made readable for the copy; every path out
+    // that keeps the old mapping gives it its protection back.
+    const int widened = !(file && (v.flags & MAP_SHARED)) && !(wasix_host_prot(v.prot) & PROT_READ);
     if (!(file && (v.flags & MAP_SHARED))) {
-        if (!(wasix_host_prot(v.prot) & PROT_READ))
+        if (widened)
             (void)mprotect((void *)a, old_len, PROT_READ | PROT_WRITE);
         memcpy(dst, (const void *)a, old_len);
     }
     if (mprotect(dst, new_len, v.prot) != 0 && wasix_mprotect_capable()) {
         const int e = errno;
         (void)munmap(dst, new_len);
+        if (widened)
+            (void)mprotect((void *)a, old_len, v.prot);
         errno = e;
         return MAP_FAILED;
     }
