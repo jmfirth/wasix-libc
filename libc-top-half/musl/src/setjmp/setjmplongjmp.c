@@ -27,12 +27,33 @@ struct arg {
 
 /* The throw payload must remain live through the catch, without overlapping
  * capture state or the persistent signal mask. The old inline payload ran
- * through __fl on wasm64. __ss has ample unused tail after WASIX's sigset_t. */
+ * through __fl on wasm64. */
+#ifdef __linux__
+/* firebox#B16 L4b: in the linux family's frozen jmp_buf (riscv-shaped: __jb
+ * 152/208 bytes, __fl at 152/208, __ss at 156/216) the 128-byte sigset_t fills
+ * __ss, so nothing fits after the mask. wasm keeps no registers in __jb, so
+ * the payload sits there, right after the EH capture state that
+ * __wasm_setjmp_test still reads once the throw lands. */
+#define FBX_SJLJ_ARG_OFFSET \
+	((sizeof(struct __wasm_jmp_buf) + _Alignof(struct arg) - 1) & ~(_Alignof(struct arg) - 1))
+_Static_assert(FBX_SJLJ_ARG_OFFSET + sizeof(struct arg) <=
+               sizeof(((struct __jmp_buf_tag *)0)->__jb),
+               "EH throw payload must fit in __jb after the capture state");
+_Static_assert(offsetof(struct __jmp_buf_tag, __jb) == 0 &&
+               offsetof(struct __jmp_buf_tag, __fl) >= FBX_SJLJ_ARG_OFFSET + sizeof(struct arg),
+               "EH throw payload must not reach the saved-mask flag");
+_Static_assert(sizeof(((struct __jmp_buf_tag *)0)->__ss) == sizeof(sigset_t),
+               "the linux mask fills __ss (F's frozen layout)");
+#define FBX_SJLJ_ARG(buf) ((struct arg *)((unsigned char *)(buf)->__jb + FBX_SJLJ_ARG_OFFSET))
+#else
+/* __ss has ample unused tail after WASIX's sigset_t. */
 _Static_assert(sizeof(((struct __jmp_buf_tag *)0)->__ss) >=
                sizeof(sigset_t) + sizeof(struct arg),
                "EH throw payload must fit after the saved signal mask");
 _Static_assert((offsetof(struct __jmp_buf_tag, __ss) + sizeof(sigset_t)) %
                _Alignof(struct arg) == 0, "EH throw payload must be aligned");
+#define FBX_SJLJ_ARG(buf) ((struct arg *)((unsigned char *)(buf)->__ss + sizeof(sigset_t)))
+#endif
 
 void
 __wasm_setjmp(void *env, unsigned int label, void *func_invocation_id)
@@ -71,7 +92,7 @@ __wasm_longjmp(void *env, int val)
 {
         struct __wasm_jmp_buf *jb = env;
         struct __jmp_buf_tag *buf = env;
-        struct arg *arg = (void *)((unsigned char *)buf->__ss + sizeof(sigset_t));
+        struct arg *arg = FBX_SJLJ_ARG(buf);
         /*
          * C standard says:
          * The longjmp function cannot cause the setjmp macro to return
