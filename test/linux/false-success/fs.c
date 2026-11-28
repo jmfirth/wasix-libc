@@ -24,14 +24,18 @@
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -382,11 +386,517 @@ static int row_vfork(const char *self)
 	return code[0] == 7 && code[1] == 9 && canary == 0x5eed;
 }
 
+/* ==== firebox#B16 L7: control messages ====================================
+ * No import carries ancillary data, so the linux provider answers a control
+ * message the way an unsupported optional feature fails, never by dropping
+ * it. */
+
+/* The kernel's struct cmsghdr is {size_t cmsg_len; int cmsg_level; int
+ * cmsg_type}, and CMSG_ALIGN rounds to a long. The libc layout and macros must
+ * agree, or CMSG_DATA lands on the wrong bytes. wasm takes riscv32's numbers
+ * (12/16/16) and riscv64's (16/20/24). */
+static int row_cmsg_layout(void)
+{
+	union { struct cmsghdr h; unsigned char b[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(2 * sizeof(int))]; } u;
+	memset(&u, 0, sizeof u);
+	struct msghdr m = {0};
+	m.msg_control = u.b;
+	m.msg_controllen = sizeof u.b;
+	struct cmsghdr *c1 = CMSG_FIRSTHDR(&m);
+	c1->cmsg_len = CMSG_LEN(sizeof(int));
+	struct cmsghdr *c2 = CMSG_NXTHDR(&m, c1);
+	if (c2) c2->cmsg_len = CMSG_LEN(2 * sizeof(int));
+	struct cmsghdr *c3 = c2 ? CMSG_NXTHDR(&m, c2) : (struct cmsghdr *)1;
+	size_t hdr = sizeof(struct cmsghdr), len4 = CMSG_LEN(4), sp4 = CMSG_SPACE(4);
+	WHY("sizeof %zu (want %zu), level@%zu type@%zu, ALIGN(1) %zu, LEN(4) %zu, SPACE(4) %zu, "
+	    "first %d, next at +%td (want +%zu), last %p, DATA at +%td",
+	    hdr, sizeof(size_t) + 2 * sizeof(int), offsetof(struct cmsghdr, cmsg_level),
+	    offsetof(struct cmsghdr, cmsg_type), (size_t)CMSG_ALIGN(1), len4, sp4, c1 == &u.h,
+	    c2 ? (unsigned char *)c2 - u.b : -1, sp4, (void *)c3, CMSG_DATA(c1) - u.b);
+	int ok = hdr == sizeof(size_t) + 2 * sizeof(int) && offsetof(struct cmsghdr, cmsg_level) == sizeof(size_t) &&
+	         offsetof(struct cmsghdr, cmsg_type) == sizeof(size_t) + sizeof(int) &&
+	         CMSG_ALIGN(1) == sizeof(long) && len4 == CMSG_ALIGN(hdr) + 4 &&
+	         sp4 == CMSG_ALIGN(hdr) + CMSG_ALIGN(4) && c1 == &u.h && c2 &&
+	         (unsigned char *)c2 - u.b == (ptrdiff_t)sp4 && c3 == NULL &&
+	         CMSG_DATA(c1) - u.b == (ptrdiff_t)CMSG_ALIGN(hdr);
+#ifdef __wasm__
+	ok = ok && hdr == (sizeof(long) == 8 ? 16 : 12) && len4 == (sizeof(long) == 8 ? 20 : 16) &&
+	     sp4 == (sizeof(long) == 8 ? 24 : 16);
+#endif
+	return ok;
+}
+
+/* A one-byte sendmsg on sv[0] carrying `control` (len bytes). */
+static ssize_t send_ctl(int s, void *control, size_t len)
+{
+	struct iovec iov = {"m", 1};
+	struct msghdr m = {0};
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	m.msg_control = control;
+	m.msg_controllen = len;
+	return sendmsg(s, &m, 0);
+}
+
+/* SCM_RIGHTS over AF_UNIX either passes the descriptor, so the received fd
+ * shares the sender's open file description (an lseek through it moves the
+ * sender's offset), or, where descriptors cannot cross, fails EOPNOTSUPP with
+ * nothing sent: the cascade's answer until an additive import exists. A
+ * sendmsg that counts the byte as sent while the peer gets no descriptor is
+ * the false success this row is for. */
+static int row_scm_rights(const char *dir, int type)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/scm_%d", dir, type);
+	int f = open(p, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	write(f, "0123456789", 10);
+	lseek(f, 0, SEEK_SET);
+	int sv[2];
+	if (f < 0 || socketpair(AF_UNIX, type, 0, sv) != 0) { WHY("setup: %s", strerror(errno)); return 0; }
+	union { struct cmsghdr h; unsigned char b[CMSG_SPACE(sizeof(int))]; } u;
+	memset(&u, 0, sizeof u);
+	u.h.cmsg_len = CMSG_LEN(sizeof(int));
+	u.h.cmsg_level = SOL_SOCKET;
+	u.h.cmsg_type = SCM_RIGHTS;
+	memcpy(CMSG_DATA(&u.h), &f, sizeof f);
+	errno = 0;
+	ssize_t n = send_ctl(sv[0], u.b, sizeof u.b);
+	int e = errno, ok = 0;
+	if (n == -1 && e == EOPNOTSUPP) {
+		char b;
+		errno = 0;
+		ssize_t r = recv(sv[1], &b, 1, MSG_DONTWAIT);
+		ok = r == -1 && errno == EAGAIN;
+		WHY("sendmsg EOPNOTSUPP, then the peer's recv = %zd (%s), want -1 EAGAIN: nothing sent", r, strerror(errno));
+	} else if (n == 1) {
+		union { struct cmsghdr h; unsigned char b[CMSG_SPACE(sizeof(int)) + 16]; } ru;
+		memset(&ru, 0, sizeof ru);
+		char b = 0;
+		struct iovec riov = {&b, 1};
+		struct msghdr rm = {0};
+		rm.msg_iov = &riov;
+		rm.msg_iovlen = 1;
+		rm.msg_control = ru.b;
+		rm.msg_controllen = sizeof ru.b;
+		ssize_t r = recvmsg(sv[1], &rm, MSG_DONTWAIT);
+		struct cmsghdr *rc = r == 1 ? CMSG_FIRSTHDR(&rm) : NULL;
+		int got = -1, shared = 0;
+		if (rc && rc->cmsg_level == SOL_SOCKET && rc->cmsg_type == SCM_RIGHTS &&
+		    rc->cmsg_len == CMSG_LEN(sizeof(int)))
+			memcpy(&got, CMSG_DATA(rc), sizeof got);
+		struct stat a, c;
+		if (got >= 0 && got != f && fstat(got, &a) == 0 && fstat(f, &c) == 0 && a.st_ino == c.st_ino &&
+		    a.st_dev == c.st_dev) {
+			lseek(got, 7, SEEK_SET);
+			shared = lseek(f, 0, SEEK_CUR) == 7;
+		}
+		ok = shared;
+		WHY("sendmsg sent %zd; the peer's recvmsg %zd, msg_controllen %zu, fd %d, shared description %d",
+		    n, r, (size_t)rm.msg_controllen, got, shared);
+		if (got >= 0) close(got);
+	} else {
+		WHY("sendmsg = %zd (%s), want 1 (passed) or -1 EOPNOTSUPP (refused)", n, strerror(e));
+	}
+	close(sv[0]); close(sv[1]); close(f);
+	return ok;
+}
+
+/* A control buffer too short to hold a header carries no message
+ * (CMSG_FIRSTHDR is NULL), so the data goes as if there were none; a header
+ * whose cmsg_len is shorter than itself, or overruns the buffer, is EINVAL
+ * with nothing sent. */
+static int row_cmsg_short_and_bad(void)
+{
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { WHY("socketpair: %s", strerror(errno)); return 0; }
+	union { struct cmsghdr h; unsigned char b[CMSG_SPACE(sizeof(int))]; } u;
+	memset(&u, 0, sizeof u);
+	ssize_t s1 = send_ctl(sv[0], u.b, sizeof(struct cmsghdr) - 1);
+	char b[4];
+	ssize_t r1 = recv(sv[1], b, sizeof b, MSG_DONTWAIT);
+	u.h.cmsg_level = SOL_SOCKET;
+	u.h.cmsg_type = SCM_RIGHTS;
+	u.h.cmsg_len = sizeof(struct cmsghdr) - 1;
+	errno = 0;
+	ssize_t s2 = send_ctl(sv[0], u.b, sizeof u.b);
+	int e2 = errno;
+	u.h.cmsg_len = sizeof u.b + 1;
+	errno = 0;
+	ssize_t s3 = send_ctl(sv[0], u.b, sizeof u.b);
+	int e3 = errno;
+	errno = 0;
+	ssize_t r2 = recv(sv[1], b, sizeof b, MSG_DONTWAIT);
+	int e4 = errno;
+	close(sv[0]); close(sv[1]);
+	WHY("short buffer: sent %zd, peer got %zd (want 1 1); cmsg_len short %zd/%d, long %zd/%d (want -1 EINVAL); "
+	    "then peer %zd/%d (want -1 EAGAIN)", s1, r1, s2, e2, s3, e3, r2, e4);
+	return s1 == 1 && r1 == 1 && s2 == -1 && e2 == EINVAL && s3 == -1 && e3 == EINVAL && r2 == -1 && e4 == EAGAIN;
+}
+
+/* struct msghdr is 28 bytes on wasm32 and 56 on wasm64 (musl's LP64 padding
+ * around msg_iovlen and msg_controllen): a gather of three iovecs and a
+ * scatter into two must cross intact, with msg_control placed where the
+ * layout puts it (#B16 r3 section 3, "wasm64 msghdr 56"). */
+static int row_msghdr_iov(void)
+{
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { WHY("socketpair: %s", strerror(errno)); return 0; }
+	struct iovec out[3] = {{"ab", 2}, {"cde", 3}, {"f", 1}};
+	struct msghdr m = {0};
+	m.msg_iov = out;
+	m.msg_iovlen = 3;
+	ssize_t n = sendmsg(sv[0], &m, 0);
+	char x[4] = {0}, y[8] = {0};
+	struct iovec in[2] = {{x, 4}, {y, 8}};
+	unsigned char ctl[32];
+	struct msghdr r = {0};
+	r.msg_iov = in;
+	r.msg_iovlen = 2;
+	r.msg_control = ctl;
+	r.msg_controllen = sizeof ctl;
+	ssize_t k = recvmsg(sv[1], &r, 0);
+	close(sv[0]); close(sv[1]);
+	size_t want = sizeof(void *) == 8 ? 56 : 28;
+	WHY("sizeof(struct msghdr) %zu (want %zu), sent %zd, got %zd '%.4s|%.8s', msg_controllen %zu", sizeof(struct msghdr),
+	    want, n, k, x, y, (size_t)r.msg_controllen);
+	int ok = n == 6 && k == 6 && !memcmp(x, "abcd", 4) && !memcmp(y, "ef", 2) && r.msg_controllen == 0;
+#ifdef __wasm__
+	ok = ok && sizeof(struct msghdr) == want;
+#endif
+	return ok;
+}
+
+/* recvmsg reports how much control data it wrote: none here, so
+ * msg_controllen is 0 and MSG_CTRUNC clear, whatever the caller left in the
+ * buffer. A stale length makes CMSG_FIRSTHDR walk the caller's garbage. Both
+ * recvmsg paths: no msg_name (AF_UNIX) and msg_name (UDP). */
+static int recv_ctl_check(int s, int named, char *what, size_t wn)
+{
+	unsigned char ctl[64];
+	memset(ctl, 0xAA, sizeof ctl);
+	char b = 0;
+	struct sockaddr_storage ss;
+	struct iovec iov = {&b, 1};
+	struct msghdr m = {0};
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	m.msg_control = ctl;
+	m.msg_controllen = sizeof ctl;
+	m.msg_flags = -1;
+	if (named) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
+	ssize_t r = recvmsg(s, &m, 0);
+	snprintf(what, wn, "%s: recvmsg %zd, msg_controllen %zu, msg_flags %#x, FIRSTHDR %p", named ? "udp" : "unix",
+	         r, (size_t)m.msg_controllen, (unsigned)m.msg_flags, (void *)CMSG_FIRSTHDR(&m));
+	return r == 1 && b == 'z' && m.msg_controllen == 0 && !(m.msg_flags & MSG_CTRUNC) && !CMSG_FIRSTHDR(&m);
+}
+
+static int row_recvmsg_controllen(void)
+{
+	char w1[128], w2[128];
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { WHY("socketpair: %s", strerror(errno)); return 0; }
+	send(sv[0], "z", 1, 0);
+	int ok1 = recv_ctl_check(sv[1], 0, w1, sizeof w1);
+	close(sv[0]); close(sv[1]);
+	struct sockaddr_in a = {0};
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
+	socklen_t len = sizeof a;
+	bind(u1, (struct sockaddr *)&a, sizeof a);
+	getsockname(u1, (struct sockaddr *)&a, &len);
+	sendto(u2, "z", 1, 0, (struct sockaddr *)&a, len);
+	int ok2 = recv_ctl_check(u1, 1, w2, sizeof w2);
+	close(u1); close(u2);
+	WHY("%s; %s (want 1, 0, no MSG_CTRUNC, NULL)", w1, w2);
+	return ok1 && ok2;
+}
+
+/* ==== firebox#B16 L7: O_PATH ==============================================
+ * An O_PATH descriptor names an object without opening it (open(2)): no
+ * access mode, no permission check on the object, no FIFO or device open, a
+ * symlink itself under O_NOFOLLOW. It works for fstat, fchdir, dup, F_GETFD/
+ * F_SETFD/F_GETFL, close, and as a dirfd; every operation on the object's data
+ * or metadata fails EBADF. An ordinary open with its rights stripped is the
+ * false success these rows catch. */
+
+/* The operations Linux refuses on an O_PATH fd, each expected to fail EBADF;
+ * returns a bitmask of the ones that did something else. */
+static unsigned opath_refusals(int fd, int is_dir, char *out, size_t on)
+{
+	static const char *names[] = {"read", "write", "fchmod", "fchown", "fsync", "lseek", "ftruncate",
+	                              "futimens", "F_SETFL", "ioctl", "fadvise"};
+	int bad[11];
+	char b;
+	errno = 0; bad[0] = !(read(fd, &b, 1) == -1 && errno == EBADF);
+	errno = 0; bad[1] = !(write(fd, "x", 1) == -1 && errno == EBADF);
+	/* fchmod and fchown are the two musl reroutes through /proc/self/fd/N
+	 * (src/stat/fchmod.c, src/unistd/fchown.c), so on musl they succeed and
+	 * act where the kernel and glibc say EBADF. Either is Linux; success
+	 * without the effect is not. */
+	struct stat s0, s1;
+	fstat(fd, &s0);
+	errno = 0;
+	int rm = fchmod(fd, (s0.st_mode & 07777) ^ 0100);
+	fstat(fd, &s1);
+	bad[2] = rm == -1 ? errno != EBADF : (rm != 0 || s1.st_mode == s0.st_mode);
+	if (rm == 0) fchmod(fd, s0.st_mode & 07777);
+	errno = 0;
+	int ro = fchown(fd, s0.st_uid, s0.st_gid);
+	bad[3] = !(ro == 0 || (ro == -1 && errno == EBADF));
+	errno = 0; bad[4] = !(fsync(fd) == -1 && errno == EBADF);
+	errno = 0; bad[5] = !(lseek(fd, 0, SEEK_SET) == -1 && errno == EBADF);
+	errno = 0; bad[6] = is_dir ? 0 : !(ftruncate(fd, 0) == -1 && errno == EBADF);
+	errno = 0; bad[7] = !(futimens(fd, NULL) == -1 && errno == EBADF);
+	errno = 0; bad[8] = !(fcntl(fd, F_SETFL, O_NONBLOCK) == -1 && errno == EBADF);
+	int nread;
+	errno = 0; bad[9] = !(ioctl(fd, FIONREAD, &nread) == -1 && errno == EBADF);
+	bad[10] = posix_fadvise(fd, 0, 0, POSIX_FADV_NORMAL) != EBADF;
+	unsigned mask = 0;
+	size_t k = 0;
+	out[0] = 0;
+	for (int i = 0; i < 11; i++)
+		if (bad[i]) { mask |= 1u << i; k += snprintf(out + k, k < on ? on - k : 0, " %s", names[i]); }
+	return mask;
+}
+
+static int row_opath_dir(const char *dir)
+{
+	char d[512], x[512], cwd[512], ref[160];
+	snprintf(d, sizeof d, "%s/opd", dir);
+	snprintf(x, sizeof x, "%s/opd/x", dir);
+	mkdir(d, 0755);
+	close(open(x, O_CREAT | O_WRONLY, 0644));
+	int fd = open(d, O_PATH | O_DIRECTORY);
+	if (fd < 0) { WHY("open(O_PATH|O_DIRECTORY): %s", strerror(errno)); return 0; }
+	struct stat st, st2, sx;
+	int fst = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
+	int empty = fstatat(fd, "", &st2, AT_EMPTY_PATH) == 0 && st2.st_ino == st.st_ino;
+	int xf = openat(fd, "x", O_RDONLY);
+	int dirfd_ok = xf >= 0 && fstatat(fd, "x", &sx, 0) == 0 && S_ISREG(sx.st_mode);
+	close(xf);
+	int fchd = getcwd(cwd, sizeof cwd) && fchdir(fd) == 0 && access("x", F_OK) == 0;
+	chdir(cwd);
+	int fl = fcntl(fd, F_GETFL);
+	int getfl = fl != -1 && (fl & O_PATH) == O_PATH;
+	int fdf = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC;
+	unsigned refused = opath_refusals(fd, 1, ref, sizeof ref);
+	close(fd);
+	WHY("fstat %d AT_EMPTY_PATH %d dirfd %d fchdir %d F_GETFL %#x F_SETFD %d; not EBADF:%s", fst, empty,
+	    dirfd_ok, fchd, (unsigned)fl, fdf, refused ? ref : " -");
+	return fst && empty && dirfd_ok && fchd && getfl && fdf && !refused;
+}
+
+/* A regular file: the access mode, O_CREAT and O_TRUNC are ignored (nothing
+ * is created or truncated), and the data is unreachable. */
+static int row_opath_file(const char *dir)
+{
+	char f[512], g[512], ref[160];
+	snprintf(f, sizeof f, "%s/opf", dir);
+	snprintf(g, sizeof g, "%s/opf_missing", dir);
+	int w = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0640);
+	write(w, "abc", 3);
+	close(w);
+	unlink(g);
+	int fd = open(f, O_PATH | O_RDWR | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0) { WHY("open(O_PATH|O_RDWR|O_CREAT|O_TRUNC): %s", strerror(errno)); return 0; }
+	struct stat st;
+	int fst = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 3 && (st.st_mode & 0777) == 0640;
+	errno = 0;
+	int m = open(g, O_PATH | O_CREAT, 0644);
+	int me = errno;
+	int created = access(g, F_OK) == 0;
+	int fl = fcntl(fd, F_GETFL);
+	unsigned refused = opath_refusals(fd, 0, ref, sizeof ref);
+	errno = 0;
+	void *p = mmap(NULL, 3, PROT_READ, MAP_SHARED, fd, 0);
+	int mmap_ok = p == MAP_FAILED && errno == EBADF;
+	if (p != MAP_FAILED) munmap(p, 3);
+	fstat(fd, &st);
+	close(fd);
+	if (m >= 0) close(m);
+	WHY("fstat size %lld mode %o; O_CREAT of a missing name %d/%s created %d; F_GETFL %#x; mmap EBADF %d; "
+	    "size after %lld; not EBADF:%s", (long long)st.st_size, (unsigned)(st.st_mode & 0777), m, strerror(me),
+	    created, (unsigned)fl, mmap_ok, (long long)st.st_size, refused ? ref : " -");
+	return fst && m == -1 && me == ENOENT && !created && fl != -1 && (fl & O_PATH) == O_PATH && mmap_ok &&
+	       st.st_size == 3 && !refused;
+}
+
+/* O_PATH|O_NOFOLLOW on a symlink is a descriptor for the link itself
+ * (fstat says S_IFLNK, readlinkat(fd, "") reads it); without O_NOFOLLOW it
+ * names the target. */
+static int row_opath_symlink(const char *dir)
+{
+	char t[512], l[512], buf[64];
+	snprintf(t, sizeof t, "%s/opf", dir);
+	snprintf(l, sizeof l, "%s/opl", dir);
+	unlink(l);
+	if (symlink("opf", l) != 0) { WHY("symlink: %s", strerror(errno)); return 0; }
+	int fd = open(l, O_PATH | O_NOFOLLOW);
+	if (fd < 0) { WHY("open(link, O_PATH|O_NOFOLLOW): %s", strerror(errno)); return 0; }
+	struct stat st, sa, sf;
+	int lnk = fstat(fd, &st) == 0 && S_ISLNK(st.st_mode);
+	int lnk2 = fstatat(fd, "", &sa, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(sa.st_mode);
+	ssize_t n = readlinkat(fd, "", buf, sizeof buf - 1);
+	if (n >= 0) buf[n] = 0;
+	int ff = open(l, O_PATH);
+	int follow = ff >= 0 && fstat(ff, &sf) == 0 && S_ISREG(sf.st_mode);
+	close(fd);
+	if (ff >= 0) close(ff);
+	WHY("fstat S_ISLNK %d, fstatat(\"\") S_ISLNK %d, readlinkat(fd, \"\") %zd '%s', followed open regular %d", lnk,
+	    lnk2, n, n >= 0 ? buf : "", follow);
+	return lnk && lnk2 && n == 3 && !memcmp(buf, "opf", 3) && follow;
+}
+
+/* A FIFO opened O_PATH is not opened: no wait for a writer. */
+static int row_opath_fifo(const char *dir)
+{
+	char f[512];
+	snprintf(f, sizeof f, "%s/opfifo", dir);
+	unlink(f);
+	if (mkfifo(f, 0644) != 0) { WHY("mkfifo: %s", strerror(errno)); return 0; }
+	int fd = open(f, O_PATH);
+	int e = errno;
+	struct stat st;
+	int fifo = fd >= 0 && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode);
+	char b;
+	errno = 0;
+	int rd = fd >= 0 && read(fd, &b, 1) == -1 && errno == EBADF;
+	if (fd >= 0) close(fd);
+	WHY("open %d (%s), fstat S_ISFIFO %d, read EBADF %d", fd, fd < 0 ? strerror(e) : "-", fifo, rd);
+	return fifo && rd;
+}
+
+/* The child side of row_opath_identity: argv = fd dev ino. */
+static int opath_child(char **argv)
+{
+	int fd = atoi(argv[0]);
+	struct stat st;
+	if (fstat(fd, &st) != 0) return 10;
+	if ((unsigned long long)st.st_dev != strtoull(argv[1], 0, 10) ||
+	    (unsigned long long)st.st_ino != strtoull(argv[2], 0, 10)) return 11;
+	int fl = fcntl(fd, F_GETFL);
+	if (fl == -1 || (fl & O_PATH) != O_PATH) return 12;
+	char b;
+	errno = 0;
+	if (!(read(fd, &b, 1) == -1 && errno == EBADF)) return 13;
+	return 0;
+}
+
+/* The descriptor stays a path descriptor for the same object through dup,
+ * fork and exec. fork is per artifact: where it is honestly refused
+ * (ENOSYS/ENOTSUP, a program not linked fork-capable) that leg is reported
+ * as not run, never as passed. */
+static int row_opath_identity(const char *dir, const char *self)
+{
+	char f[512], fds[16], dev[32], ino[32];
+	snprintf(f, sizeof f, "%s/opid", dir);
+	close(open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+	int fd = open(f, O_PATH);
+	if (fd < 0) { WHY("open(O_PATH): %s", strerror(errno)); return 0; }
+	struct stat st, sd;
+	fstat(fd, &st);
+	int d = dup(fd);
+	int fl = d >= 0 ? fcntl(d, F_GETFL) : -1;
+	int dup_ok = d >= 0 && fstat(d, &sd) == 0 && sd.st_ino == st.st_ino && fl != -1 && (fl & O_PATH) == O_PATH;
+	if (d >= 0) close(d);
+	snprintf(fds, sizeof fds, "%d", fd);
+	snprintf(dev, sizeof dev, "%llu", (unsigned long long)st.st_dev);
+	snprintf(ino, sizeof ino, "%llu", (unsigned long long)st.st_ino);
+	int code[2] = {-1, -1}, fork_refused = 0;
+	for (int i = 0; i < 2; i++) {
+		char *a[] = {(char *)self, "--opath-child", fds, dev, ino, 0};
+		pid_t p = i ? vfork() : fork();
+		if (p == 0) {
+			if (i) { execv(self, a); _exit(127); }
+			_exit(opath_child(a + 2));
+		}
+		int s = 0;
+		if (p > 0 && waitpid(p, &s, 0) == p && WIFEXITED(s)) code[i] = WEXITSTATUS(s);
+		else if (p < 0 && i == 0 && (errno == ENOSYS || errno == ENOTSUP)) fork_refused = 1;
+		else if (p < 0) code[i] = -1000 - errno;
+	}
+	close(fd);
+	WHY("dup %d, fork child %d%s, exec child %d (want 0)", dup_ok, code[0],
+	    fork_refused ? " (fork refused: leg not run)" : "", code[1]);
+	return dup_ok && (fork_refused || code[0] == 0) && code[1] == 0;
+}
+
+/* The corrected linkat oracle (#B16 r3), AT_EMPTY_PATH form. Hard links to
+ * directories are refused, so a directory cannot be the positive control:
+ * on a directory O_PATH fd it fails EPERM. On a regular file its capability
+ * rule has moved across kernels (CAP_DAC_READ_SEARCH, then the opener's own
+ * credentials), so the expected result is the one the pinned Docker Debian
+ * 37e6c80085f8 gives on its kernel (7.0.14), measured: a link to the same
+ * inode. */
+static int row_opath_linkat(const char *dir)
+{
+	char f[512], d[512], nf[512], nd[512];
+	snprintf(f, sizeof f, "%s/opf", dir);
+	snprintf(d, sizeof d, "%s/opd", dir);
+	snprintf(nf, sizeof nf, "%s/op_elink", dir);
+	snprintf(nd, sizeof nd, "%s/op_dlink", dir);
+	unlink(nf);
+	int fd = open(f, O_PATH), dd = open(d, O_PATH | O_DIRECTORY);
+	if (fd < 0 || dd < 0) { WHY("open(O_PATH): %s", strerror(errno)); return 0; }
+	struct stat sf, sn;
+	fstat(fd, &sf);
+	errno = 0;
+	int r1 = linkat(fd, "", AT_FDCWD, nf, AT_EMPTY_PATH), e1 = errno;
+	int same = r1 == 0 && stat(nf, &sn) == 0 && sn.st_ino == sf.st_ino && S_ISREG(sn.st_mode);
+	errno = 0;
+	int r2 = linkat(dd, "", AT_FDCWD, nd, AT_EMPTY_PATH), e2 = errno;
+	errno = 0;
+	int r3 = linkat(fd, "", AT_FDCWD, nd, 0), e3 = errno;
+	close(fd); close(dd);
+	WHY("file %d (%s) same inode %d; directory %d (%s), want EPERM; empty path without the flag %d (%s), want ENOENT",
+	    r1, strerror(e1), same, r2, strerror(e2), r3, strerror(e3));
+	return same && r2 == -1 && e2 == EPERM && r3 == -1 && e3 == ENOENT;
+}
+
+/* The same oracle's /proc form, the open(2) idiom that needs no capability:
+ * linkat(AT_FDCWD, "/proc/self/fd/N", ..., AT_SYMLINK_FOLLOW) links a regular
+ * file opened O_PATH and fails EPERM on a directory; and /proc/self/fd/N
+ * names the object after a rename. */
+static int row_opath_proc_fd(const char *dir)
+{
+	char f[512], g[512], d[512], nf[512], nd[512], pp[64], pd[64], tgt[600];
+	snprintf(f, sizeof f, "%s/opf", dir);
+	snprintf(g, sizeof g, "%s/opf_renamed", dir);
+	snprintf(d, sizeof d, "%s/opd", dir);
+	snprintf(nf, sizeof nf, "%s/op_plink", dir);
+	snprintf(nd, sizeof nd, "%s/op_pdlink", dir);
+	unlink(nf);
+	int fd = open(f, O_PATH), dd = open(d, O_PATH | O_DIRECTORY);
+	if (fd < 0 || dd < 0) { WHY("open(O_PATH): %s", strerror(errno)); return 0; }
+	snprintf(pp, sizeof pp, "/proc/self/fd/%d", fd);
+	snprintf(pd, sizeof pd, "/proc/self/fd/%d", dd);
+	struct stat sf, sn;
+	fstat(fd, &sf);
+	errno = 0;
+	int r1 = linkat(AT_FDCWD, pp, AT_FDCWD, nf, AT_SYMLINK_FOLLOW), e1 = errno;
+	int same = r1 == 0 && stat(nf, &sn) == 0 && sn.st_ino == sf.st_ino && S_ISREG(sn.st_mode);
+	errno = 0;
+	int r2 = linkat(AT_FDCWD, pd, AT_FDCWD, nd, AT_SYMLINK_FOLLOW), e2 = errno;
+	rename(f, g);
+	ssize_t n = readlink(pp, tgt, sizeof tgt - 1);
+	int e3 = errno;
+	if (n >= 0) tgt[n] = 0;
+	rename(g, f);
+	size_t gl = strlen("/opf_renamed");
+	int named = n >= (ssize_t)gl && !strcmp(tgt + n - gl, "/opf_renamed");
+	close(fd); close(dd);
+	WHY("file %d (%s) same inode %d; directory %d (%s), want EPERM; after rename -> '%s'", r1, strerror(e1), same, r2,
+	    strerror(e2), n >= 0 ? tgt : strerror(e3));
+	return same && r2 == -1 && e2 == EPERM && named;
+}
+
 static void on_alarm(int sig) { (void)sig; }
 
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
+	if (argc > 4 && !strcmp(argv[1], "--opath-child")) return opath_child(argv + 2);
 	struct sigaction sa = {0};
 	sa.sa_handler = on_alarm; /* no SA_RESTART: the blocked call returns EINTR */
 	sigaction(SIGALRM, &sa, NULL);
@@ -414,6 +924,20 @@ int main(int argc, char **argv)
 	ROW("eventfd_nonblock_cloexec", row_eventfd_flags());
 	ROW("mknodat_at_fdcwd", row_mknodat_cwd(dir));
 	ROW("vfork_exit_exec", row_vfork(argv[0]));
+	ROW("cmsg_layout", row_cmsg_layout());
+	ROW("scm_rights_stream", row_scm_rights(dir, SOCK_STREAM));
+	ROW("scm_rights_dgram", row_scm_rights(dir, SOCK_DGRAM));
+	ROW("cmsg_short_and_bad", row_cmsg_short_and_bad());
+	ROW("recvmsg_controllen", row_recvmsg_controllen());
+	ROW("msghdr_iov", row_msghdr_iov());
+	ROW("o_path_dir", row_opath_dir(dir));
+	ROW("o_path_file", row_opath_file(dir));
+	ROW("o_path_symlink", row_opath_symlink(dir));
+	ROW("o_path_fifo", row_opath_fifo(dir));
+	ROW("o_path_identity", row_opath_identity(dir, argv[0]));
+	ROW("o_path_linkat_empty_path", row_opath_linkat(dir));
+	/* #E65: the runtime serves no /proc/self/fd. */
+	XROW("o_path_proc_fd", "#E65", row_opath_proc_fd(dir));
 	printf("# %d failed\n", failures);
 	return failures;
 }
