@@ -415,7 +415,7 @@ $(FBX_O)/%.o: $(FBX_TOP)/%.s
 
 # The command start file (_start -> __main_void -> main), as the legacy shelf's.
 FBX_CRT_OBJ = $(FBX_O)/libc-bottom-half/crt/crt1-command.o
-$(FBX_CRT_OBJ): FBX_INC = $(FBX_INC_BOTTOM)
+$(FBX_CRT_OBJ): FBX_INC = $(FBX_INC_BOTTOM) -D__FBX_LINUX_STATIC_CRT
 lib/fbx/crt1.o: $(FBX_CRT_OBJ)
 	@mkdir -p $(@D)
 	cp $< $@
