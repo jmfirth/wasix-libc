@@ -120,6 +120,19 @@ void __wasm_longjmp(void *env, int val);
 // src/thread/clone.c, is inside `#if defined(__wasilibc_unmodified_upstream)`
 // and compiles to an empty `clone.o` here. Consumers are the only callers, so
 // the SJLJ capture above holds for every buffer that reaches this function.
+#ifdef __linux__
+/* The linux family's vfork() macro (musl-linux include/unistd.h) takes the
+ * free buffer from here rather than naming the thread-locals itself. */
+struct __jmp_buf_tag *__vfork_jmpbuf(void) {
+  return __vfork_jump[__vfork_jump_free_index];
+}
+
+/* Reached only where the macro is not: a function pointer, (vfork)(), a TU
+ * built without wasm EH. Its frame cannot be returned into, so it is fork,
+ * which POSIX permits and musl's own generic vfork is. */
+pid_t(vfork)(void) { return fork(); }
+#endif
+
 _Noreturn void __vfork_restore() {
   // Longjmp back to the vfork call site in the parent
   __wasm_longjmp(__vfork_jump[1 - __vfork_jump_free_index], 1);

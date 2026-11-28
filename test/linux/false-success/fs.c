@@ -13,7 +13,7 @@
  * Output: one `ok <row>` or `not ok <row>: <detail>` line per row (TAP-like);
  * the exit status is the number of failed rows.
  *
- * Build (Linux): cc -o fs fs.c -ldl
+ * Build (Linux): cc -o fs fs.c -ldl   (run it by absolute path: vfork re-execs argv[0])
  *   cc -shared -fPIC -o libfs_a.so fs_liba.c   (and fs_libb.c, fs_libc.c)
  */
 #define _GNU_SOURCE
@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -356,10 +357,36 @@ static int row_mknodat_cwd(const char *dir)
 	return r == 0 && s == 0 && S_ISFIFO(st.st_mode);
 }
 
+/* vfork returns twice: the child's _exit or exec must bring the parent back
+ * to this frame with its locals intact and the child's status reaped. On
+ * wasm a vfork whose capture is not in the caller's frame traps instead. */
+static int row_vfork(const char *self)
+{
+	volatile int canary = 0x5eed;
+	int code[2] = {-1, -1};
+	for (int i = 0; i < 2; i++) {
+		pid_t p = vfork();
+		if (p == 0) {
+			if (i) {
+				char *a[] = {(char *)self, "--vfork-child", 0};
+				execv(self, a);
+			}
+			_exit(7);
+		}
+		if (p < 0) { WHY("vfork: %s", strerror(errno)); return 0; }
+		int st = 0;
+		if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) { WHY("wait status %#x", st); return 0; }
+		code[i] = WEXITSTATUS(st);
+	}
+	WHY("_exit child %d (want 7), exec child %d (want 9), canary %#x", code[0], code[1], canary);
+	return code[0] == 7 && code[1] == 9 && canary == 0x5eed;
+}
+
 static void on_alarm(int sig) { (void)sig; }
 
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
 	struct sigaction sa = {0};
 	sa.sa_handler = on_alarm; /* no SA_RESTART: the blocked call returns EINTR */
 	sigaction(SIGALRM, &sa, NULL);
@@ -386,6 +413,7 @@ int main(int argc, char **argv)
 	ROW("posix_fadvise", row_fadvise(dir));
 	ROW("eventfd_nonblock_cloexec", row_eventfd_flags());
 	ROW("mknodat_at_fdcwd", row_mknodat_cwd(dir));
+	ROW("vfork_exit_exec", row_vfork(argv[0]));
 	printf("# %d failed\n", failures);
 	return failures;
 }

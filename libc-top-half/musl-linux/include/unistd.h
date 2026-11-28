@@ -163,6 +163,24 @@ unsigned ualarm(unsigned, unsigned);
 int brk(void *);
 void *sbrk(intptr_t);
 pid_t vfork(void);
+#ifdef __wasm_exception_handling__
+/* firebox#B16 L4b, firebox#SGG: vfork() returns twice, and on wasm the
+ * capture must sit in the CALLER's frame: the child's exec or _exit unwinds
+ * to the setjmp landing pad clang emits only in the translation unit that
+ * calls setjmp. MEASURED 2026-11-28 (statically linked, linux provider): an
+ * out-of-line vfork dies "uncaught exception" on both _exit and exec, as
+ * the throw finds vfork's frame already returned; the macro passes both.
+ *
+ * The free jmp_buf comes from a libc call, not libc's TLS: wasm TLS is
+ * local-exec only, so a main cannot name a thread-local another module
+ * defines, and legacy's __vfork_jump[__vfork_jump_free_index] does not link
+ * in a dynamic main. The out-of-line vfork stays declared and defined (it
+ * is fork) for a function pointer, (vfork)(), and autoconf's link probe. */
+struct __jmp_buf_tag *__vfork_jmpbuf(void);
+pid_t __vfork_internal(int);
+int setjmp(struct __jmp_buf_tag *) __attribute__((__returns_twice__));
+#define vfork() __vfork_internal(setjmp(__vfork_jmpbuf()))
+#endif
 int vhangup(void);
 int chroot(const char *);
 int getpagesize(void);
