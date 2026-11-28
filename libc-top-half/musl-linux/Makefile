@@ -400,6 +400,12 @@ $(FBX_WIRE_OBJ): $(srcdir)/src/fbx/fbx_wire.c $(FBX_WIRE_TYPES_H) $(srcdir)/src/
 	@mkdir -p $(@D)
 	$(CC) $(FBX_CFLAGS) -I$(FBX_O)/gen $(FBX_INC_BOTTOM) -c $< -o $@
 
+# firebox#B16 L5f: this family's own sources (syscall() and the Linux calls
+# behind it), which have no legacy counterpart; fbx_wire.c has its rule above.
+FBX_LINUX_SRCS = $(filter-out %/fbx_wire.c,$(sort $(wildcard $(abspath $(srcdir))/src/fbx/*.c)))
+FBX_LINUX_OBJS = $(call fbx_objs,$(FBX_LINUX_SRCS))
+$(FBX_LINUX_OBJS): FBX_INC = $(FBX_INC_TOP)
+
 $(FBX_TOP_OBJS): FBX_INC = $(FBX_INC_TOP)
 $(FBX_BOTTOM_OBJS): FBX_INC = $(FBX_INC_BOTTOM)
 $(FBX_DLMALLOC_OBJS): FBX_INC = $(FBX_INC_BOTTOM) -I$(FBX_TOP)/dlmalloc/include
@@ -422,7 +428,7 @@ lib/fbx/crt1.o: $(FBX_CRT_OBJ)
 
 # $(sort) also dedupes: the shared manifest names a few sources both
 # explicitly and through a directory wildcard (__stack_chk_fail.c, thrd_sleep.c).
-FBX_LIBC_OBJS = $(sort $(FBX_DLMALLOC_OBJS) $(FBX_BOTTOM_OBJS) $(FBX_TOP_OBJS) $(FBX_WIRE_OBJ))
+FBX_LIBC_OBJS = $(sort $(FBX_DLMALLOC_OBJS) $(FBX_BOTTOM_OBJS) $(FBX_TOP_OBJS) $(FBX_LINUX_OBJS) $(FBX_WIRE_OBJ))
 fbx-objs: $(FBX_LIBC_OBJS)
 
 FBX_TAG_OBJ = $(FBX_O)/fbx/c_longjmp.o
