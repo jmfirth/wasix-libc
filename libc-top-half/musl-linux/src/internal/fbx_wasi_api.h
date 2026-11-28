@@ -44,7 +44,20 @@
 #pragma push_macro("linux")
 #undef unix
 #undef linux
+/* firebox#B16 L4b: __wasi_process_handles_t has members named stdin, stdout and
+ * stderr, which <stdio.h> defines as macros. A provider TU that included
+ * <stdio.h> first broke at the header's own offsetof asserts, so the three
+ * names are set aside here too and the include order stops mattering. */
+#pragma push_macro("stdin")
+#pragma push_macro("stdout")
+#pragma push_macro("stderr")
+#undef stdin
+#undef stdout
+#undef stderr
 #include "../../../../libc-bottom-half/headers/public/wasi/api.h"
+#pragma pop_macro("stderr")
+#pragma pop_macro("stdout")
+#pragma pop_macro("stdin")
 #pragma pop_macro("linux")
 #pragma pop_macro("unix")
 
