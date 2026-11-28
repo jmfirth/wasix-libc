@@ -30,6 +30,15 @@ uintmax_t wcstoumax(const wchar_t *__restrict, wchar_t **__restrict, int);
 #define __PRIPTR ""
 #endif
 
+#ifdef __wasm32__
+/* firebox#B16 F: wasm32 intptr_t is `long` (the WebAssembly basic C ABI; see
+ * _Addr in arch/wasm32/bits/alltypes.h.in), so its conversion is "l" although
+ * it is 32 bits wide. Without this, PRIdPTR is "d" and every
+ * printf("%" PRIdPTR, (intptr_t)x) is a -Wformat error under -Werror. */
+#undef __PRIPTR
+#define __PRIPTR "l"
+#endif
+
 #define PRId8  "d"
 #define PRId16 "d"
 #define PRId32 "d"

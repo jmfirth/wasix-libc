@@ -1,4 +1,12 @@
-#define _Addr int
+/* firebox#B16 F: `long`, not riscv32's `int`. Same width (ILP32), different
+ * type identity. The WebAssembly basic C ABI (tool-conventions BasicCABI.md),
+ * which every wasm32 clang target implements, makes size_t `unsigned long` and
+ * ptrdiff_t/intptr_t `long`. With `int` here, musl's size_t would disagree with
+ * the compiler's __SIZE_TYPE__: `typedef` conflicts against the compiler's
+ * <stddef.h>, and C++ rejects `operator new(size_t)` (mangling j vs m). Every
+ * VALUE stays riscv32's; bits/stdint.h and <inttypes.h> carry the matching
+ * `long` spellings. */
+#define _Addr long
 #define _Int64 long long
 #define _Reg int
 
