@@ -27,11 +27,9 @@ LINUX_TARGET_FLAGS = --target=wasm32-unknown-linux-musl
 endif
 
 RESOURCE_DIR := $(shell $(CC) -print-resource-dir)
-# -Uunix -Ulinux: in GNU modes the linux triple predefines `unix` and `linux`
-# as 1, and the generated <wasi/api_wasix.h> has a union member named `unix`
-# (__wasi_addr_t). musl itself builds -std=c99, where they are not defined;
-# the wasix sources need GNU mode, so the two names are undefined instead.
-LINUX_CFLAGS = -Uunix -Ulinux $(LINUX_TARGET_FLAGS) -nostdinc -isystem $(RESOURCE_DIR)/include -isystem $(LINUX_INCLUDE) \
+# The imports are reached only through src/internal/fbx_wasi_api.h (L4a), which
+# also sets aside the `unix`/`linux` macros and the __wasi__ guard for the include.
+LINUX_CFLAGS = $(LINUX_TARGET_FLAGS) -nostdinc -isystem $(RESOURCE_DIR)/include -isystem $(LINUX_INCLUDE) \
 	-pthread -matomics -mbulk-memory -O2 -DNDEBUG -fno-trapping-math \
 	-Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare
 
@@ -52,27 +50,15 @@ $(WIRE_TYPES_H): $(WASIX_API_H) Makefile-linux
 	  done; echo; } > $@.tmp
 	mv $@.tmp $@
 
-# <wasi/api.h> is internal to the linux family: staged here, never installed.
-# Its generated guard still #errors without __wasi__; until L4a's internal
-# header lands, the linux build defines it for libc's own translation units
-# (no frozen header and no libc source branches on __wasi__).
-WASI_INCLUDE = $(LINUX_OBJDIR)/wasi-include
-WASI_API_CFLAGS ?= -D__wasi__=1
-$(WASI_INCLUDE)/wasi/api.h: $(wildcard libc-bottom-half/headers/public/wasi/*.h)
-	@mkdir -p $(@D)
-	cp libc-bottom-half/headers/public/wasi/*.h $(@D)/
-
-# The translation layer. -I order: the generated list, the census, then the
-# shared <common/...> headers. <wasi/...> is -isystem, as the legacy build sees
-# it: api_wasix.h redefines api_wasi.h's preview1 signal numbers (CHLD 16 ->
-# 17) and the WASIX value, the one the host decodes, is the later one.
+# The translation layer. -I order: the generated list, the census and
+# fbx_wasi_api.h, then the shared <common/...> headers.
 FBX_WIRE_OBJ = $(LINUX_OBJDIR)/fbx/fbx_wire.o
 fbx-wire: $(FBX_WIRE_OBJ)
 $(FBX_WIRE_OBJ): libc-top-half/musl-linux/src/fbx/fbx_wire.c $(WIRE_TYPES_H) \
 		libc-top-half/musl-linux/src/internal/fbx_wire_census.h \
-		libc-bottom-half/cloudlibc/src/common/fbx_wire.h $(WASI_INCLUDE)/wasi/api.h
+		libc-bottom-half/cloudlibc/src/common/fbx_wire.h
 	@mkdir -p $(@D)
-	$(CC) $(LINUX_CFLAGS) $(WASI_API_CFLAGS) -I$(LINUX_OBJDIR)/gen -Ilibc-top-half/musl-linux/src/internal \
-		-Ilibc-bottom-half/cloudlibc/src -isystem $(WASI_INCLUDE) -c $< -o $@
+	$(CC) $(LINUX_CFLAGS) -I$(LINUX_OBJDIR)/gen -Ilibc-top-half/musl-linux/src/internal \
+		-Ilibc-bottom-half/cloudlibc/src -c $< -o $@
 
 .PHONY: wire-types fbx-wire

@@ -19,9 +19,11 @@
 #ifndef COMMON_FBX_WIRE_H
 #define COMMON_FBX_WIRE_H
 
-#include <wasi/api.h>
-
 #ifdef __linux__
+
+// L4a: the linux family reaches the imports only through its internal header.
+#include "fbx_wasi_api.h"
+
 
 int __fbx_wire_af_to(int af, __wasi_address_family_t *out);
 int __fbx_wire_af_from(unsigned wire);
@@ -36,6 +38,8 @@ int __fbx_wire_clockid_extra(int clock_id, __wasi_clockid_t *out);
 int __fbx_wire_errno_from(unsigned wire);
 
 #else
+
+#include <wasi/api.h>
 
 static inline int __fbx_wire_af_to(int af, __wasi_address_family_t *out) {
   *out = (__wasi_address_family_t)af;

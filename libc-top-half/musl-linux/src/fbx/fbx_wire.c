@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <wasi/api.h>
+#include "fbx_wasi_api.h"
 #include <common/fbx_wire.h>
 
 #include "fbx_wire_types.h"  /* generated from api_wasix.h by Makefile-linux */
