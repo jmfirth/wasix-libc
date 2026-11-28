@@ -271,3 +271,187 @@ distclean: clean
 	rm -f config.mak
 
 .PHONY: all clean install install-libs install-headers install-tools install-uapi
+
+# ---------------------------------------------------------------------------
+# firebox#B16 L4b: the linux-family provider, libc.musl-wasm{32,64}.so.1 and
+# libc.a (design B). The sources are the ones the legacy sysroots build --
+# the shared musl manifest, libc-bottom-half and dlmalloc of the enclosing
+# wasix-libc tree -- compiled against this directory's frozen headers, with
+# the wire translation layer (src/fbx) between libc values and the imports.
+# musl's own `all` above is not used: its globs are for musl's src/ layout.
+#
+#   make -C <builddir> -f libc-top-half/musl-linux/Makefile srcdir=<this dir> \
+#     ARCH=wasm32|wasm64 CC=<clang 22> FBX_HEADERS=<install-headers tree> \
+#     FBX_LD=<wasm-ld 22> FBX_BUILTINS=<libclang_rt.builtins-wasmNN.a> fbx-provider
+#
+# FBX_HEADERS is this Makefile's own install-headers output for ARCH (on a
+# case-sensitive volume; see install-uapi).
+ifneq ($(ARCH),)
+FBX_TOP := $(abspath $(srcdir)/../..)
+FBX_O = obj/fbx
+FBX_HEADERS ?= $(DESTDIR)$(includedir)
+FBX_AR ?= $(dir $(CC))llvm-ar
+FBX_LD ?= wasm-ld
+FBX_RESOURCE_DIR := $(shell $(CC) -print-resource-dir)
+FBX_SONAME = libc.musl-$(ARCH).so.1
+
+# Both widths build as wasmNN-unknown-unknown plus the identity macros the
+# linux triple predefines (until L1's triple). Not wasm32-unknown-linux-musl:
+# its only other differences are __wali__ (an identity this libc is not) and
+# default PIE, and L4a measured it lowering setjmp with no landing pad.
+FBX_TARGET = --target=$(ARCH)-unknown-unknown -D__linux__=1 -D__linux=1 -D__gnu_linux__=1 -D__unix__=1 -D__unix=1
+
+# The ehpic shape of the legacy provider: PIC, threads, wasm exceptions in
+# the standard (exnref) encoding. __FBX_THREAD_LOCAL is the legacy headers'
+# #323 TLS switch for the non-TLS static variant; this family has none.
+FBX_CFLAGS = $(FBX_TARGET) -nostdinc -isystem $(FBX_RESOURCE_DIR)/include -isystem $(FBX_HEADERS) \
+	-O2 -DNDEBUG -fno-trapping-math -fPIC -pthread -mthread-model posix -ftls-model=local-exec \
+	-matomics -mbulk-memory -mmutable-globals -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
+	-D__WASILIBC_BUILDING_LIBC -D__FBX_THREAD_LOCAL=_Thread_local \
+	-include $(FBX_TOP)/libc-bottom-half/headers/public/__macro_PAGESIZE.h \
+	-Wall -Wextra -Werror -Wno-error=deprecated -Wno-incompatible-function-pointer-types \
+	-Wno-null-pointer-arithmetic -Wno-unused-parameter -Wno-sign-compare -Wno-unused-variable \
+	-Wno-unused-function -Wno-ignored-attributes -Wno-missing-braces -Wno-ignored-pragmas \
+	-Wno-unused-but-set-variable -Wno-unknown-warning-option
+
+# Include order. src/fbx-include first: it gives the legacy sources' <wasi/...>
+# and legacy header-fragment names their linux-family meaning, internally
+# (libc-bottom-half/headers/public is never on the path; L4a). Then musl's
+# internal layout, as musl orders it, with the legacy tree's src/internal
+# (the shared implementation) between src/include and this tree's internal.
+FBX_INC_COMMON = -I$(srcdir)/src/fbx-include -I$(srcdir)/arch/$(ARCH) -I$(srcdir)/arch/generic \
+	-I$(srcdir)/src/include -I$(FBX_TOP)/libc-top-half/musl/src/internal -I$(srcdir)/src/internal \
+	-I$(FBX_TOP)/libc-bottom-half/cloudlibc/src
+FBX_INC_TOP = $(FBX_INC_COMMON) -I$(FBX_TOP)/libc-top-half/headers/private -D_XOPEN_SOURCE=700 \
+	-Wno-parentheses -Wno-shift-op-parentheses -Wno-bitwise-op-parentheses \
+	-Wno-logical-op-parentheses -Wno-string-plus-int -Wno-dangling-else -Wno-unknown-pragmas
+# The bottom half was written against the legacy headers, which expose
+# everything; _GNU_SOURCE is the musl equivalent. Defined empty, so the files
+# that say `#define _GNU_SOURCE` themselves redefine it identically.
+FBX_INC_BOTTOM = $(FBX_INC_COMMON) -I$(FBX_TOP)/libc-bottom-half/cloudlibc/src/include -D_GNU_SOURCE=
+
+# PAGESIZE: libc's own TUs see the page size the legacy fragment fixes (4 KiB,
+# the unit mmap and sysconf(_SC_PAGESIZE) report), so musl's internal
+# PAGE_SIZE is that constant; the installed riscv <limits.h> has no PAGESIZE,
+# and programs ask sysconf, as on riscv Linux.
+
+# The source sets, from the same lists the legacy sysroots use.
+LIBC_TOP_HALF_MUSL_SRC_DIR = $(FBX_TOP)/libc-top-half/musl/src
+THREAD_MODEL = posix
+TARGET_ARCH = $(ARCH)
+LIBC_TOP_HALF_LDSO_SOURCES = ldso/dladdr.c ldso/dlclose.c ldso/dlerror.c ldso/dlinfo.c \
+	ldso/dlopen.c ldso/dlsym.c ldso/dlsym_fdmask.c
+include $(FBX_TOP)/Makefile.musl-sources.mk
+# musl's <math.h> classifies through __fpclassify{,f,l} and __signbit{,f,l}
+# (out of line for the 128-bit long double); the legacy headers use builtins,
+# so the shared manifest leaves these six out and this family puts them back.
+FBX_MATH_CLASSIFY_SRCS = $(addprefix $(FBX_TOP)/libc-top-half/musl/src/math/,__fpclassify.c __fpclassifyf.c \
+	__fpclassifyl.c __signbit.c __signbitf.c __signbitl.c)
+FBX_TOP_SRCS = $(LIBC_TOP_HALF_MUSL_SOURCES) $(FBX_MATH_CLASSIFY_SRCS) \
+	$(sort $(wildcard $(FBX_TOP)/libc-top-half/sources/*.[cs]))
+# chdir.c last, for the same lld weak-reference reason as the legacy Makefile.
+# select_legacy.c is the legacy family's pre-#B16 fd_set ABI shim; this family
+# has only musl's fd_set. The three FBX_SHADOWED sources define a symbol musl's
+# top half also defines; the legacy libc.a keeps musl's copy only because its
+# chunked `ar crs` replaces a member of the same basename (MEASURED: 1195
+# objects, 1192 members; _Exit, abort, gettimeofday are musl's). Here that
+# choice is explicit, so a new duplicate is a link error, not a silent pick.
+# sources/__errno_location.c returns &errno, which under musl's <errno.h> is
+# the function itself; errno.c defines __errno_location for this family.
+FBX_SHADOWED = %/cloudlibc/src/libc/stdlib/_Exit.c %/cloudlibc/src/libc/sys/time/gettimeofday.c \
+	%/libc-bottom-half/sources/abort.c %/libc-bottom-half/sources/__errno_location.c
+FBX_BOTTOM_SRCS = $(filter-out %/chdir.c %/select_legacy.c $(FBX_SHADOWED),$(sort $(shell find $(FBX_TOP)/libc-bottom-half/cloudlibc/src \
+	$(FBX_TOP)/libc-bottom-half/sources -name '*.c'))) $(FBX_TOP)/libc-bottom-half/sources/chdir.c
+# mmap and friends are libc on Linux (the legacy shelf splits them into
+# libwasi-emulated-mman and whole-archives it into its libc.so anyway).
+FBX_MMAN_SRCS = $(filter-out %/shm_open.c,$(sort $(shell find $(FBX_TOP)/libc-bottom-half/mman -name '*.c')))
+FBX_DLMALLOC_SRCS = $(FBX_TOP)/dlmalloc/src/dlmalloc.c
+
+fbx_objs = $(patsubst $(FBX_TOP)/%,$(FBX_O)/%.o,$(basename $(1)))
+FBX_TOP_OBJS = $(call fbx_objs,$(FBX_TOP_SRCS))
+FBX_BOTTOM_OBJS = $(call fbx_objs,$(FBX_BOTTOM_SRCS) $(FBX_MMAN_SRCS))
+FBX_DLMALLOC_OBJS = $(call fbx_objs,$(FBX_DLMALLOC_SRCS))
+FBX_BULK_OBJS = $(filter %/string/memcpy.o %/string/memmove.o %/string/memset.o,$(FBX_TOP_OBJS))
+
+# The generated wire-type list (the census's denominator). Method: every
+# `typedef <t> __wasi_<x>_t;` in api_wasix.h -- including the "Hidden type"
+# copies it keeps in comments for the types api_wasi.h owns -- for which the
+# header has a `#define __WASI_<X>_` constant. That is the count
+# probes/r4/wire-enum-types.txt records (41 at the pinned header).
+FBX_WASIX_API_H ?= $(FBX_TOP)/libc-bottom-half/headers/public/wasi/api_wasix.h
+FBX_WIRE_TYPES_H = $(FBX_O)/gen/fbx_wire_types.h
+fbx-wire-types: $(FBX_WIRE_TYPES_H)
+$(FBX_WIRE_TYPES_H): $(FBX_WASIX_API_H)
+	@mkdir -p $(@D)
+	{ echo '/* generated by musl-linux/Makefile from api_wasix.h; do not edit */'; \
+	  echo '#define FBX_WIRE_TYPES(T) \'; \
+	  for t in $$(grep -o 'typedef [a-z0-9_]* __wasi_[a-z0-9_]*_t;' $(FBX_WASIX_API_H) \
+	              | awk '{print $$3}' | tr -d ';' | LC_ALL=C sort -u); do \
+	    n=$${t#__wasi_}; n=$${n%_t}; u=$$(echo $$n | tr a-z A-Z); \
+	    if grep -q "^#define __WASI_$${u}_" $(FBX_WASIX_API_H); then echo "	T($$n) \\"; fi; \
+	  done; echo; } > $@.tmp
+	mv $@.tmp $@
+
+# The translation layer (its static asserts are the census completeness check).
+FBX_WIRE_OBJ = $(FBX_O)/fbx/fbx_wire.o
+fbx-wire: $(FBX_WIRE_OBJ)
+$(FBX_WIRE_OBJ): $(srcdir)/src/fbx/fbx_wire.c $(FBX_WIRE_TYPES_H) $(srcdir)/src/internal/fbx_wire_census.h \
+		$(FBX_TOP)/libc-bottom-half/cloudlibc/src/common/fbx_wire.h
+	@mkdir -p $(@D)
+	$(CC) $(FBX_CFLAGS) -I$(FBX_O)/gen $(FBX_INC_BOTTOM) -c $< -o $@
+
+$(FBX_TOP_OBJS): FBX_INC = $(FBX_INC_TOP)
+$(FBX_BOTTOM_OBJS): FBX_INC = $(FBX_INC_BOTTOM)
+$(FBX_DLMALLOC_OBJS): FBX_INC = $(FBX_INC_BOTTOM) -I$(FBX_TOP)/dlmalloc/include
+$(FBX_BULK_OBJS): FBX_INC += -DBULK_MEMORY_THRESHOLD=32
+
+$(FBX_O)/%.o: $(FBX_TOP)/%.c
+	@mkdir -p $(@D)
+	$(CC) $(FBX_CFLAGS) $(FBX_INC) -MD -MP -c $< -o $@
+$(FBX_O)/%.o: $(FBX_TOP)/%.s
+	@mkdir -p $(@D)
+	$(CC) $(FBX_TARGET) -pthread -matomics -mbulk-memory -c $< -o $@
+-include $(wildcard $(FBX_O)/*/*.d $(FBX_O)/*/*/*.d $(FBX_O)/*/*/*/*.d $(FBX_O)/*/*/*/*/*.d $(FBX_O)/*/*/*/*/*/*.d)
+
+# The command start file (_start -> __main_void -> main), as the legacy shelf's.
+FBX_CRT_OBJ = $(FBX_O)/libc-bottom-half/crt/crt1-command.o
+$(FBX_CRT_OBJ): FBX_INC = $(FBX_INC_BOTTOM)
+lib/fbx/crt1.o: $(FBX_CRT_OBJ)
+	@mkdir -p $(@D)
+	cp $< $@
+
+# $(sort) also dedupes: the shared manifest names a few sources both
+# explicitly and through a directory wildcard (__stack_chk_fail.c, thrd_sleep.c).
+FBX_LIBC_OBJS = $(sort $(FBX_DLMALLOC_OBJS) $(FBX_BOTTOM_OBJS) $(FBX_TOP_OBJS) $(FBX_WIRE_OBJ))
+fbx-objs: $(FBX_LIBC_OBJS)
+
+FBX_TAG_OBJ = $(FBX_O)/fbx/c_longjmp.o
+$(FBX_TAG_OBJ): $(srcdir)/src/fbx/c_longjmp.S
+	@mkdir -p $(@D)
+	$(CC) $(FBX_TARGET) -fwasm-exceptions -c $< -o $@
+
+lib/fbx/libc.a: $(FBX_LIBC_OBJS) $(FBX_TAG_OBJ)
+	@mkdir -p $(@D)
+	rm -f $@
+	$(FBX_AR) crs $@ $(sort $^)
+
+# The shared provider: every libc object (not the tag) and compiler-rt's builtins, every
+# defined symbol exported (a thin main resolves any libc symbol at load),
+# undefined ones imported dynamically. --shared-memory with atomics: this
+# module has TLS, and lld miscompiles a TLS module without it (legacy #2EK).
+# The memory maximum is the legacy providers' (4 GiB / 8 GiB). wasm dylink.0
+# has no soname; the file NAME is the family identity the loader (L4c) keys on.
+lib/fbx/$(FBX_SONAME): $(FBX_LIBC_OBJS)
+	$(FBX_LD) --experimental-pic -shared $(if $(filter wasm64,$(ARCH)),-mwasm64) \
+		--shared-memory --import-memory --max-memory=$(if $(filter wasm64,$(ARCH)),8589934592,4294967296) \
+		--extra-features=atomics --extra-features=bulk-memory --extra-features=mutable-globals \
+		$(FBX_LIBC_OBJS) --whole-archive $(FBX_BUILTINS) --no-whole-archive \
+		--export-all --unresolved-symbols=import-dynamic \
+		--export=__tls_base --export=__tls_size --export=__tls_align --export=__wasm_init_tls \
+		--export-if-defined=__wasm_apply_tls_relocs --export-if-defined=__wasm_apply_data_relocs \
+		-o $@
+
+fbx-provider: lib/fbx/libc.a lib/fbx/$(FBX_SONAME) lib/fbx/crt1.o
+
+.PHONY: fbx-wire-types fbx-wire fbx-objs fbx-provider
+endif
