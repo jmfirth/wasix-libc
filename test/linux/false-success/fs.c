@@ -52,6 +52,19 @@ static char detail[256];
 		else { failures++; printf("not ok %s: %s\n", name, detail); }          \
 		fflush(stdout);                                                        \
 	} while (0)
+/* A row that is red for a filed reason outside libc: it runs and prints, but
+ * as a TAP TODO it does not count as a failure (an unexpected pass shows as
+ * `ok ... # TODO`). */
+#define XROW(name, ticket, cond)                                               \
+	do {                                                                       \
+		detail[0] = 0;                                                         \
+		alarm(5);                                                              \
+		int row_ok_ = (cond);                                                  \
+		alarm(0);                                                              \
+		if (row_ok_) printf("ok %s # TODO %s\n", name, ticket);                \
+		else printf("not ok %s # TODO %s: %s\n", name, ticket, detail);        \
+		fflush(stdout);                                                        \
+	} while (0)
 #define WHY(...) snprintf(detail, sizeof detail, __VA_ARGS__)
 
 static int sockopt_int(int fd, int opt)
@@ -364,7 +377,8 @@ int main(int argc, char **argv)
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
 	ROW("dlopen_now_global", row_dlopen_global(libdir));
-	ROW("dlopen_noload", row_dlopen_noload(libdir));
+	/* #7BW: the host ignores RTLD_NOLOAD/NODELETE; libc sends the wire bit. */
+	XROW("dlopen_noload", "#7BW", row_dlopen_noload(libdir));
 	ROW("linkat_symlink_follow", row_linkat_follow(dir));
 	ROW("lseek_data_hole", row_seek_data_hole(dir));
 	ROW("clock_monotonic_boottime", row_clocks());
