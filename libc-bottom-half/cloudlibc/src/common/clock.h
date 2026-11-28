@@ -8,6 +8,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <wasi/api.h>
+#ifdef __linux__
+#include <common/fbx_wire.h>
+#endif
 
 // WASIX named CPU clocks use Linux's scheduler-clock encoding. Only the
 // time/resolution APIs accept these ids. The four fixed clocks still use the
@@ -93,6 +96,12 @@ static inline bool __wasilibc_clockid_from_any_checked(uintptr_t raw,
     *out = (__wasi_clockid_t)raw;
     return true;
   }
+#ifdef __linux__
+  // firebox#B16 L4b (census row clockid TO, XLATE): Linux clocks that are
+  // one of the wire's clocks under another name (COARSE, MONOTONIC_RAW).
+  if (raw <= 0x7fffffff && __fbx_wire_clockid_extra((int)raw, out))
+    return true;
+#endif
   // firebox#YWV: all FOUR objects, not just the two. The integer branch above
   // already accepts 2 (PROCESS_CPUTIME) and 3 (THREAD_CPUTIME) and forwards
   // them to the host, so admitting only two ADDRESSES here would make the

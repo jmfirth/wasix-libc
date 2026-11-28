@@ -1,6 +1,7 @@
 #include "dlfcn.h"
 #include "dynlink.h"
 #include "wasi/api.h"
+#include <common/fbx_wire.h>
 #include "string.h"
 #include "stdlib.h"
 
@@ -12,7 +13,9 @@ void *dlopen(const char *file, int mode)
 
 	char *ld_library_path = getenv("LD_LIBRARY_PATH");
 
-	int err = __wasi_dlopen(file, mode, (uint8_t *)err_buf, sizeof(err_buf), ld_library_path, &ret);
+	/* firebox#B16 L4b: `mode` is RTLD_* bits; the import takes wire dl_flags
+	 * (census row dl_flags TO). Linux RTLD_GLOBAL is 256, the wire's 4. */
+	int err = __wasi_dlopen(file, __fbx_wire_dlflags_to(mode), (uint8_t *)err_buf, sizeof(err_buf), ld_library_path, &ret);
 
 	if (err != 0)
 	{

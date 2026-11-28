@@ -27,7 +27,12 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     // resolves the preopen and applies the mode; for a real dirfd, apply the
     // mode against the already-relative path via the create-mode core.
     mode_t mode = 0;
+#ifdef __linux__
+    // F's FBX_VA_FLAGGED: Linux reads the mode for O_TMPFILE too.
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+#else
     if (flags & O_CREAT) {
+#endif
         va_list ap;
         va_start(ap, flags);
         mode = va_arg(ap, mode_t);

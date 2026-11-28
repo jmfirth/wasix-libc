@@ -10,6 +10,10 @@
 #include <memory.h>
 #include <termios.h>
 #include <wasi/libc.h>
+#ifdef __linux__
+#include <stdint.h>
+#include "fbx_variadic.h"
+#endif
 
 int ioctl(int fildes, int request, ...) {
   switch (request) {
@@ -148,6 +152,24 @@ int ioctl(int fildes, int request, ...) {
       va_start(ap, request);
       void *argp = va_arg(ap, void *);
       va_end(ap);
+#ifdef __linux__
+      // firebox#B16 F/L4b: the argument's type belongs to the request
+      // (fbx_variadic.h FBX_VA_IOCTL). A by-value int request (TIOCSIG,
+      // TIOCGPTPEER, ...) wrote 4 bytes, so on wasm64 only the low half of
+      // the pointer-width read is the caller's; a NONE request wrote nothing.
+      switch (request) {
+#define FBX_IOCTL_ROW(req, kind, type) FBX_IOCTL_##kind(req)
+#define FBX_IOCTL_I32(req) case req: argp = (void *)(uintptr_t)(unsigned)(uintptr_t)argp; break;
+#define FBX_IOCTL_NONE(req) case req: argp = NULL; break;
+#define FBX_IOCTL_PTR(req)
+        FBX_VA_IOCTL(FBX_IOCTL_ROW)
+#undef FBX_IOCTL_ROW
+#undef FBX_IOCTL_I32
+#undef FBX_IOCTL_NONE
+#undef FBX_IOCTL_PTR
+        default: break;
+      }
+#endif
 
       // The ioctl's integer return value (Linux ioctls return >= 0 on
       // success; getters/setters return 0). The host writes it here.

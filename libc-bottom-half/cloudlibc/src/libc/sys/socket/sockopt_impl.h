@@ -28,6 +28,7 @@
 #include <string.h>
 #include <wasi/api.h>
 #include <wasi/libc.h>
+#include <common/fbx_wire.h>
 
 // How an option's value is laid out in the caller's buffer.
 enum sockopt_kind {
@@ -74,7 +75,10 @@ static const struct sockopt_row sockopt_table[] = {
     {SOL_SOCKET, SO_ACCEPTCONN, __WASI_SOCK_OPTION_LISTENING, SOCKOPT_FLAG, SOCKOPT_RO},
     {SOL_SOCKET, SO_PROTOCOL, __WASI_SOCK_OPTION_PROTO, SOCKOPT_INT, SOCKOPT_RO},
     {SOL_SOCKET, SO_DOMAIN, __WASI_SOCK_OPTION_DOMAIN, SOCKOPT_INT, SOCKOPT_RO},
+#ifndef __linux__
     // WASIX's own SOL_SOCKET spellings of options Linux keeps at other levels.
+    // They exist only in the legacy headers; the linux family reaches the same
+    // wire options through their Linux levels below (census row sock_option).
     {SOL_SOCKET, SO_NODELAY, __WASI_SOCK_OPTION_NO_DELAY, SOCKOPT_FLAG, SOCKOPT_RW},
     {SOL_SOCKET, SO_ONLYV6, __WASI_SOCK_OPTION_ONLY_V6, SOCKOPT_FLAG, SOCKOPT_RW},
     {SOL_SOCKET, SO_MCASTLOOPV4, __WASI_SOCK_OPTION_MULTICAST_LOOP_V4, SOCKOPT_FLAG, SOCKOPT_RW},
@@ -83,6 +87,7 @@ static const struct sockopt_row sockopt_table[] = {
     {SOL_SOCKET, SO_MCASTTTLV4, __WASI_SOCK_OPTION_MULTICAST_TTL_V4, SOCKOPT_INT, SOCKOPT_RW},
     {SOL_SOCKET, SO_CONNTIMEO, __WASI_SOCK_OPTION_CONNECT_TIMEOUT, SOCKOPT_TIMEVAL, SOCKOPT_RW},
     {SOL_SOCKET, SO_ACCPTIMEO, __WASI_SOCK_OPTION_ACCEPT_TIMEOUT, SOCKOPT_TIMEVAL, SOCKOPT_RW},
+#endif
 
     {IPPROTO_TCP, TCP_NODELAY, __WASI_SOCK_OPTION_NO_DELAY, SOCKOPT_FLAG, SOCKOPT_RW},
     {IPPROTO_TCP, TCP_KEEPIDLE, __WASI_SOCK_OPTION_KEEP_IDLE, SOCKOPT_INT, SOCKOPT_RW},
@@ -151,16 +156,18 @@ static inline int sockopt_classify(int fd, struct sockopt_fd *out) {
   if (error == __WASI_ERRNO_NOTSOCK) return ENOTSOCK;
   if (error == __WASI_ERRNO_BADF) return EBADF;
   out->legacy = error != 0;
-  out->family = error == 0 ? (int)answer : -1;
+  // firebox#B16 L4b: the runtime answers wire numbers (census rows
+  // address_family FROM, sock_type FROM). Identity in the legacy build.
+  out->family = error == 0 ? __fbx_wire_af_from((unsigned)answer) : -1;
   if (out->legacy) {
     // The family of the socket's own address, which every runtime reports.
     __wasi_addr_port_t local;
-    if (__wasi_sock_addr_local(fd, &local) == 0) out->family = (int)local.tag;
+    if (__wasi_sock_addr_local(fd, &local) == 0) out->family = __fbx_wire_af_from(local.tag);
   }
   if (out->type < 0) {
     error = __wasi_sock_get_opt_size(fd, __WASI_SOCK_OPTION_TYPE, &answer);
     if (error == __WASI_ERRNO_NOTSOCK) return ENOTSOCK;
-    if (error == 0) out->type = (int)answer;
+    if (error == 0) out->type = __fbx_wire_socktype_from((unsigned)answer);
   }
   if (out->type < 0 && out->legacy && (out->family == AF_INET || out->family == AF_INET6)) {
     // Such a runtime leaves two internet sockets unnamed, a listening TCP

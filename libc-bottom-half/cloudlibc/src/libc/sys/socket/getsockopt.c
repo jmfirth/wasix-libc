@@ -49,6 +49,11 @@ int getsockopt(int socket, int level, int option_name, void *restrict option_val
       __wasi_errno_t wasi = __wasi_sock_get_opt_size(socket, row->option, &size);
       if (wasi != 0) return fail(__wasilibc_errno_from_wasi(wasi));
       int value = (int)(int64_t)size;
+#ifdef __linux__
+      // SO_DOMAIN answers a wire family; Linux says AF_INET is 2 (census row
+      // address_family FROM). The legacy AF_* are the wire numbers.
+      if (row->option == __WASI_SOCK_OPTION_DOMAIN) value = __fbx_wire_af_from((unsigned)size);
+#endif
       return give(option_value, option_len, &value, sizeof value);
     }
 

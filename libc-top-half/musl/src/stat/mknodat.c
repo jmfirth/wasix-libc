@@ -11,6 +11,7 @@ int mknodat(int fd, const char *path, mode_t mode, dev_t dev)
 #else
 #include <string.h>
 #include <wasi/api.h>
+#include <common/fbx_wire.h> /* AT_FDCWD: census raw row at_fdcwd */
 /* mknodat: route S_IFIFO to the WASIX runtime via __wasix_path_mknod
  * (firebox #28). Other node types (S_IFBLK, S_IFCHR, S_IFREG) are not
  * supported by the runtime; we surface that as ENOTSUP so callers can
@@ -28,7 +29,7 @@ int mknodat(int fd, const char *path, mode_t mode, dev_t dev)
 		return -1;
 	}
 	__wasi_errno_t err = __wasix_path_mknod(
-		(__wasi_fd_t) fd,
+		(__wasi_fd_t) __fbx_wire_dirfd_to(fd),
 		path,
 		strlen(path),
 		(uint32_t)(mode & 07777),

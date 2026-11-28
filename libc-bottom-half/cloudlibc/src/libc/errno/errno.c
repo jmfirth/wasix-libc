@@ -7,6 +7,7 @@
 #include <wasi/libc.h>
 #include <errno.h>
 #include <threads.h>
+#include <common/fbx_wire.h>
 
 
 // firebox#87F: the assertions, aimed at the translation.
@@ -34,6 +35,7 @@
 //
 // This covers all 80 rows, including ESHUTDOWN and EPENDING, which the
 // hand-written identity block above happens to omit.
+#ifndef __linux__
 static_assert(__FBX_E_FROM_WASI(__WASI_ERRNO_2BIG)           == E2BIG, "Map mismatch");
 static_assert(__FBX_E_FROM_WASI(__WASI_ERRNO_ACCES)          == EACCES, "Map mismatch");
 static_assert(__FBX_E_FROM_WASI(__WASI_ERRNO_ADDRINUSE)      == EADDRINUSE, "Map mismatch");
@@ -121,6 +123,7 @@ static_assert(__FBX_E_FROM_WASI(__WASI_ERRNO_PENDING)        == EPENDING, "Map m
 static_assert(__FBX_E_FROM_WASI(__WASI_ERRNO_SUCCESS) == 0, "Success is not an errno");
 static_assert(__FBX_E_FROM_WASI(__FBX_ERRNO_WASI_MAX + 1) == EUNKNOWN, "Out of range must be EUNKNOWN");
 static_assert(__FBX_E_FROM_WASI(0xFFFF) == EUNKNOWN, "Out of range must be EUNKNOWN");
+#endif
 
 // firebox#323: gate errno's TLS lowering. The static wasix-libc variant
 // (target wasm32-wasi) is built into a sysroot whose consumers (zeroperl,
@@ -138,7 +141,14 @@ static_assert(__FBX_E_FROM_WASI(0xFFFF) == EUNKNOWN, "Out of range must be EUNKN
 // TLS lowering at the libc side so both sides agree on a plain global.
 // The threaded variant (wasm32-wasi-threads) leaves this off — its
 // consumers DO compile with `-pthread` and correctly expect TLS errno.
-#ifdef __FIREBOX_NO_TLS_ERRNO__
+#if defined(__linux__)
+// firebox#B16 L4b: the linux family's <errno.h> is musl's, where `errno` is
+// (*__errno_location()), so the per-thread slot is reached through the
+// function, as on Linux. That also retires the #323 split-brain for this
+// family: no consumer ever names the TLS symbol.
+static _Thread_local int __fbx_errno_slot;
+int *__errno_location(void) { return &__fbx_errno_slot; }
+#elif defined(__FIREBOX_NO_TLS_ERRNO__)
 int errno = 0;
 #else
 thread_local int errno = 0;
@@ -167,6 +177,16 @@ const int __ENOMEM = ENOMEM;
 // uapi, 1..133, with the four host-only codes placed above 133 but still well
 // under 256), and the whole table is one wasm data segment either way.
 #define __FBX_ERRNO_TABLE_ROW(_unused, __w, __e) [__w] = (unsigned char)(__e),
+#ifdef __linux__
+// firebox#B16 L4b: the linux family's map is the census's FBX_MAP_errno
+// (libc-top-half/musl-linux/src/internal/fbx_wire_census.h): the same named
+// rows, plus Linux answers for the four WASI codes Linux has no name for
+// (ENOTCAPABLE/EMEMVIOLATION/EUNKNOWN/EPENDING must never reach a linux
+// program). The legacy table below is the legacy headers' __FBX_ERRNO_MAP.
+int __wasilibc_errno_from_wasi(__wasi_errno_t code) {
+  return __fbx_wire_errno_from(code);
+}
+#else
 static const unsigned char __fbx_errno_from_wasi_table[__FBX_ERRNO_WASI_MAX + 1] = {
     // Not a map row: SUCCESS has no E* name. Translating it yields 0, which
     // is what __FBX_E_FROM_WASI does too -- see the note on that macro.
@@ -184,3 +204,4 @@ int __wasilibc_errno_from_wasi(__wasi_errno_t code) {
     return EUNKNOWN;
   return (int)__fbx_errno_from_wasi_table[code];
 }
+#endif

@@ -112,6 +112,7 @@ struct dpc_ctx {
 #ifndef __wasilibc_unmodified_upstream
 
 #include <wasi/api.h>
+#include <common/fbx_wire.h>
 static int name_from_dns_search(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family) {
   __wasi_size_t naddrs = 0;
   __wasi_addr_ip_t *addrs;
@@ -136,7 +137,7 @@ static int name_from_dns_search(struct address buf[static MAXADDRS], char canon[
 
   for (int i = 0; (i < (int) naddrs) && (i < MAXADDRS); i++) {
     buf[i] = (struct address){
-      .family = addrs[i].tag,
+      .family = __fbx_wire_af_from(addrs[i].tag), /* census: address_family FROM */
       .scopeid = 0,
       .sortkey = 0,
     };

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <wasi/libc.h>
+#include <common/fbx_wire.h>
 
 int socket(int domain, int ty, int protocol) {
   int fd;
@@ -34,7 +35,23 @@ int socket(int domain, int ty, int protocol) {
       break;
     }
   }
+#ifdef __linux__
+  // firebox#B16 L4b: family and type are libc values; the import takes
+  // wire values (census rows address_family/sock_type TO). The legacy
+  // AF_*/SOCK_* are the wire numbers and pass straight through.
+  __wasi_address_family_t wire_af;
+  __wasi_sock_type_t wire_type;
+  int guest_error = __fbx_wire_af_to(domain, &wire_af);
+  if (guest_error == 0)
+    guest_error = __fbx_wire_socktype_to(ty, &wire_type);
+  if (guest_error != 0) {
+    errno = guest_error;
+    return -1;
+  }
+  __wasi_errno_t error = __wasi_sock_open(wire_af, wire_type, protocol, &fd);
+#else
   __wasi_errno_t error = __wasi_sock_open(domain, ty, protocol, &fd);
+#endif
   if (error != 0) {
     errno = __wasilibc_errno_from_wasi(error);
     return -1;

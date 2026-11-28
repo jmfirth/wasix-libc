@@ -66,7 +66,12 @@ int open(const char *path, int oflag, ...) {
     // Capture the varargs mode (meaningful only when the open may create) and
     // pass it to the runtime, which applies it in the create (firebox#DNG/#J04).
     mode_t mode = 0;
+#ifdef __linux__
+    // F's FBX_VA_FLAGGED: Linux reads the mode for O_TMPFILE too.
+    if ((oflag & O_CREAT) || (oflag & O_TMPFILE) == O_TMPFILE) {
+#else
     if (oflag & O_CREAT) {
+#endif
         va_list ap;
         va_start(ap, oflag);
         mode = va_arg(ap, mode_t);
