@@ -214,7 +214,43 @@ $(DESTDIR)$(LDSO_PATHNAME): $(DESTDIR)$(libdir)/libc.so
 
 install-libs: $(ALL_LIBS:lib/%=$(DESTDIR)$(libdir)/%) $(if $(SHARED_LIBS),$(DESTDIR)$(LDSO_PATHNAME),)
 
-install-headers: $(ALL_INCLUDES:include/%=$(DESTDIR)$(includedir)/%)
+install-headers: $(ALL_INCLUDES:include/%=$(DESTDIR)$(includedir)/%) install-uapi
+
+# firebox#B16 L4a: the full Linux 7.0 uapi (linux/, asm-generic/, asm/ in the
+# riscv shape, drm/, scsi/, sound/, ...) installs with the libc headers, as a
+# distro's linux-headers sits beside musl-dev. musl's own <sys/kd.h>,
+# <sys/soundcard.h> and <sys/vt.h> are `#include <linux/...>`. One tree serves
+# both widths: riscv's asm/ keys on __BITS_PER_LONG (__SIZEOF_POINTER__) and
+# __LP64__, e.g. asm/unistd.h picks unistd_32.h or unistd_64.h.
+#
+# The tar is upstream `make headers_install` output and nothing else:
+#   linux-7.0.tar.xz, sha256 bb7f6d80b387c757b7d14bb93028fcb90f793c5c0d367736ee815a100b3891f0
+#     (https://cdn.kernel.org/pub/linux/kernel/v7.x/)
+#   make ARCH=riscv INSTALL_HDR_PATH=hdr headers_install
+#   cd hdr && tar cf linux-7.0-riscv.tar --sort=name --owner=0 --group=0 \
+#     --numeric-owner --mtime=@0 include
+# GNU tar 1.35 reproduces sha256
+# 108ff6ec5e01ce286242d709209ba7df69f791b1b5e37c718648e3798e883695.
+#
+# A tar, not a checked-in tree: 8 pairs of uapi headers differ only in case
+# (linux/netfilter/xt_CONNMARK.h and xt_connmark.h hold different structs), so
+# a case-insensitive checkout or destination silently keeps one of each. The
+# install therefore refuses a destination where any member's exact name is
+# missing afterwards, rather than shipping a sysroot that is wrong without
+# saying so.
+UAPI_TAR = $(srcdir)/uapi/linux-7.0-riscv.tar
+
+obj/uapi.members: $(UAPI_TAR) | obj/include
+	tar -tf $< | sed -n 's|^include/\(.*[^/]\)$$|\1|p' | LC_ALL=C sort > $@
+
+install-uapi: obj/uapi.members
+	mkdir -p $(DESTDIR)$(includedir)
+	tar -xmf $(UAPI_TAR) -C $(DESTDIR)$(includedir) --strip-components=1
+	cd $(DESTDIR)$(includedir) && find . -type f | sed 's|^\./||' | LC_ALL=C sort \
+		| LC_ALL=C comm -23 $(CURDIR)/obj/uapi.members - > $(CURDIR)/obj/uapi.missing
+	@if test -s obj/uapi.missing; then \
+		echo "install-uapi: $(DESTDIR)$(includedir) lost these uapi headers (a case-insensitive filesystem?):" >&2; \
+		cat obj/uapi.missing >&2; exit 1; fi
 
 install-tools: $(ALL_TOOLS:obj/%=$(DESTDIR)$(bindir)/%)
 
@@ -234,4 +270,4 @@ clean:
 distclean: clean
 	rm -f config.mak
 
-.PHONY: all clean install install-libs install-headers install-tools
+.PHONY: all clean install install-libs install-headers install-tools install-uapi

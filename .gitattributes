@@ -3,3 +3,6 @@
 # were checked out on.
 * text eol=lf
 *.a binary
+# firebox#B16 L4a: the linux uapi ships as a tar of exact upstream bytes; eol
+# conversion would change its digest.
+*.tar binary
