@@ -100,5 +100,11 @@ ssize_t recvmsg(int socket, struct msghdr *restrict msg, int flags) {
     errno = __wasilibc_errno_from_wasi(error);
     return -1;
   }
+#ifdef __linux__
+  // firebox#B16 L7 — Linux writes back how much control data it stored. No
+  // import delivers any, so that is none: a length left as the caller set it
+  // would send CMSG_FIRSTHDR walking the caller's own buffer.
+  msg->msg_controllen = 0;
+#endif
   return ro_datalen;
 }
