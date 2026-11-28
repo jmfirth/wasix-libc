@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <wasi/libc.h>
 #include <wasi/libc-nocwd.h>
+#ifdef __linux__
+#include <errno.h>
+#endif
 
 // If the platform doesn't define O_TMPFILE, we don't need to worry about it.
 #ifndef O_TMPFILE
@@ -98,6 +101,23 @@ int faccessat(int dirfd, const char *pathname, int mode, int flags) {
 }
 
 int fstatat(int dirfd, const char *__restrict pathname, struct stat *__restrict statbuf, int flags) {
+#ifdef __linux__
+    // firebox#B16 L7 — AT_EMPTY_PATH with an empty pathname is fstat of
+    // dirfd itself (an O_PATH descriptor included; of the cwd for AT_FDCWD).
+    // With a non-empty pathname the flag changes nothing.
+    if ((flags & AT_EMPTY_PATH) != 0) {
+        if (pathname[0] == '\0') {
+            if ((flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) != 0) {
+                errno = EINVAL;
+                return -1;
+            }
+            if (dirfd == AT_FDCWD)
+                return __wasilibc_stat(".", statbuf, flags & AT_SYMLINK_NOFOLLOW);
+            return fstat(dirfd, statbuf);
+        }
+        flags &= ~AT_EMPTY_PATH;
+    }
+#endif
     if (dirfd == AT_FDCWD || pathname[0] == '/') {
         return __wasilibc_stat(pathname, statbuf, flags);
     }

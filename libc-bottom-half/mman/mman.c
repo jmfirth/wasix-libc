@@ -1616,6 +1616,15 @@ static int wasix_mmap_check_file_preconditions(int prot, int flags, int fd,
         errno = __wasilibc_errno_from_wasi((int)error);
         return -1;
     }
+#ifdef __linux__
+    // firebox#B16 L7 — an fd with no access mode at all is O_PATH, and Linux
+    // mmap is EBADF on it (fdget), not EACCES or
+    // ENODEV: Linux looks the descriptor up before anything else.
+    if ((fds.fs_rights_base & (__WASI_RIGHTS_FD_READ | __WASI_RIGHTS_FD_WRITE)) == 0) {
+        errno = EBADF;
+        return -1;
+    }
+#endif
 
     // firebox#9VY-23: POSIX mmap(2) [ENODEV] — "The fildes argument refers to a
     // file whose type is not supported by mmap()" (mmap/23-1). Only a regular

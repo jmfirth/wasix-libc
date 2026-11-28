@@ -24,6 +24,18 @@
 // it the runtime creates at 0666 & ~umask (what fopen/tmpfile get).
 static int openat_impl(int fd, const char *path, int oflag, int has_mode,
                        mode_t mode) {
+#ifdef __linux__
+  // firebox#B16 L7 — O_PATH (musl's O_SEARCH and O_EXEC) beats everything
+  // else, as in Linux's build_open_how: only O_DIRECTORY, O_NOFOLLOW and
+  // O_CLOEXEC survive, so O_RDWR|O_PATH is not EINVAL and O_CREAT|O_PATH
+  // creates nothing. It reaches the host as the access-less open below (no
+  // read, write or readdir right), which the host answers with a path
+  // descriptor that opens nothing.
+  if ((oflag & O_PATH) != 0) {
+    oflag &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    has_mode = 0;
+  }
+#endif
   // Compute rights corresponding with the access modes provided.
   // Attempt to obtain all rights, except the ones that contradict the
   // access mode provided to openat().
