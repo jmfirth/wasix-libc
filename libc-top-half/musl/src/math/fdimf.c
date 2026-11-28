@@ -1,5 +1,6 @@
 #include <math.h>
 #include <fenv.h>	/* firebox #RNS: software fenv — raise the x-y subtraction's flags on wasm */
+#include "fbx_feraise.h"
 
 float fdimf(float x, float y)
 {
@@ -14,16 +15,16 @@ float fdimf(float x, float y)
 		   below rounds to float and captures the exact rounding error. */
 		if (isinf(d)) {
 			if (isfinite(x) && isfinite(y))
-				feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);
 		} else {
 			float my = -y;
 			float ap = d - my;
 			float bp = d - ap;
 			float err = (x - ap) + (my - bp);
 			if (err != 0) {
-				feraiseexcept(FE_INEXACT);
+				FBX_FERAISE(FE_INEXACT);
 				if (d != 0 && fabsf(d) < 0x1p-126f)
-					feraiseexcept(FE_UNDERFLOW);
+					FBX_FERAISE(FE_UNDERFLOW);
 			}
 		}
 		return d;

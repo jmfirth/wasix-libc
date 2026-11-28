@@ -56,7 +56,7 @@ double sin(double x)
 	if (ix <= 0x3fe921fb) {
 		if (ix < 0x3e500000) {  /* |x| < 2**-26 */
 			/* raise inexact if x != 0 and underflow if subnormal*/
-			{ if (ix < 0x00100000 && x != 0.0) feraiseexcept(FE_UNDERFLOW | FE_INEXACT); }  /* #7CD */
+			{ if (ix < 0x00100000 && x != 0.0) FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT); }  /* #7CD */
 			return x;
 		}
 		return __sin(x, 0.0, 0);
@@ -64,7 +64,7 @@ double sin(double x)
 
 	/* sin(Inf or NaN) is NaN */
 	if (ix >= 0x7ff00000)
-		{ if (!isnan(x)) feraiseexcept(FE_INVALID); return x - x; }  /* #7CD */
+		{ if (!isnan(x)) FBX_FERAISE(FE_INVALID); return x - x; }  /* #7CD */
 
 	/* argument reduction needed */
 	n = __rem_pio2(x, y);

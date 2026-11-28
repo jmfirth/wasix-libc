@@ -24,7 +24,7 @@ float __expo2f(float x)
 	 * overflows to infinity (wasm has no HW flags) so coshf()/sinhf() report it. */
 	float r = expf(x - kln2) * scale * scale;
 	if (isinf(r) && !isinf(x))
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);
 	return r;
 #endif
 }

@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <fenv.h>	/* firebox #RNS: software fenv — raise range-error flags explicitly on wasm */
+#include "fbx_feraise.h"
 
 float scalbnf(float x, int n)
 {
@@ -40,7 +41,7 @@ float scalbnf(float x, int n)
 	if (isinf(x)) {
 		int ex0 = (ux.i >> 23) & 0xff;
 		if (ex0 != 0xff && (ux.i & 0x7fffffffU) != 0)
-			feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+			FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);
 	} else if (x != 0 && fabsf(x) < 0x1p-126f) {
 		int ex0 = (ux.i >> 23) & 0xff;
 		uint32_t sig = ux.i & 0x7fffff;
@@ -60,7 +61,7 @@ float scalbnf(float x, int n)
 		else
 			inexact = (sig & (((uint32_t)1 << s) - 1)) != 0;
 		if (inexact)
-			feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+			FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 	}
 	return x;
 }

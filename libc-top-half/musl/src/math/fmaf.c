@@ -26,6 +26,7 @@
  */
 
 #include <fenv.h>
+#include "fbx_feraise.h"
 #include <math.h>
 #include <stdint.h>
 
@@ -48,11 +49,11 @@ float fmaf(float x, float y, float z)
 	   (+-inf)+(-+inf). A quiet-NaN operand alone does NOT raise INVALID. See
 	   fma.c for the true-infinity rationale. */
 	if ((x == 0 && isinf(y)) || (isinf(x) && y == 0)) {
-		feraiseexcept(FE_INVALID);
+		FBX_FERAISE(FE_INVALID);
 	} else if (isinf(z) && (isinf(x) || isinf(y)) && !isnan(x) && !isnan(y)
 	           && x != 0 && y != 0
 	           && (signbit(x) ^ signbit(y)) != signbit(z)) {
-		feraiseexcept(FE_INVALID);
+		FBX_FERAISE(FE_INVALID);
 	}
 
 	xy = (double)x * y;
@@ -89,7 +90,7 @@ float fmaf(float x, float y, float z)
 			   error-free test (the negation of the `exact` clause on line 65):
 			   result==xy+z exactly iff (result-xy==z && result-z==xy). */
 			if ((double)fr != result || result - xy != z || result - z != xy)
-				feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 		} else if (e < 0x3ff-149 && result != 0) {
 			/* firebox #9EB: below the smallest float subnormal (2^-149) a nonzero
 			   result narrows to +-0 (total flush) and wasm's f32.demote raises no
@@ -98,7 +99,7 @@ float fmaf(float x, float y, float z)
 			   inexact; the sign is already correct (result carries it and the
 			   narrowing preserves it), so only the flag is owed. Same class as the
 			   fma.c z==0 total-underflow path. */
-			feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+			FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 		}
 #endif
 		z = result;

@@ -1,5 +1,6 @@
 #include <math.h>
 #include <fenv.h>	/* firebox #RNS: software fenv — raise the x-y subtraction's flags on wasm */
+#include "fbx_feraise.h"
 
 double fdim(double x, double y)
 {
@@ -17,16 +18,16 @@ double fdim(double x, double y)
 		   rounding, and a non-zero subnormal inexact result also underflows. */
 		if (isinf(d)) {
 			if (isfinite(x) && isfinite(y))
-				feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);
 		} else {
 			double my = -y;
 			double ap = d - my;
 			double bp = d - ap;
 			double err = (x - ap) + (my - bp);
 			if (err != 0) {
-				feraiseexcept(FE_INEXACT);
+				FBX_FERAISE(FE_INEXACT);
 				if (d != 0 && fabs(d) < 0x1p-1022)
-					feraiseexcept(FE_UNDERFLOW);
+					FBX_FERAISE(FE_UNDERFLOW);
 			}
 		}
 		return d;

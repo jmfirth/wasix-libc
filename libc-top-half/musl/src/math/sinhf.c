@@ -23,7 +23,7 @@ float sinhf(float x)
 				   inexact underflow; wasm has no HW fp status word, and the
 				   `return x` copy raises nothing, so flag it explicitly. */
 				if (w != 0 && w < 0x00800000)
-					feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+					FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 				return x;
 			}
 			return h*(2*t - t*t/(t+1));

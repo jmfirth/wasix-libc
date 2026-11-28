@@ -116,16 +116,16 @@ double tgamma(double x)
 	/* special cases */
 	if (ix >= 0x7ff00000)
 		/* tgamma(nan)=nan, tgamma(inf)=inf, tgamma(-inf)=nan with invalid */
-		{ if (x < 0 && isinf(x)) feraiseexcept(FE_INVALID); return x + INFINITY; }  /* #7CD */
+		{ if (x < 0 && isinf(x)) FBX_FERAISE(FE_INVALID); return x + INFINITY; }  /* #7CD */
 	if (ix < (0x3ff-54)<<20)
 		/* |x| < 2^-54: tgamma(x) ~ 1/x, +-0 raises div-by-zero */
-		{ if (x == 0) feraiseexcept(FE_DIVBYZERO); return 1/x; }  /* #7CD */
+		{ if (x == 0) FBX_FERAISE(FE_DIVBYZERO); return 1/x; }  /* #7CD */
 
 	/* integer arguments */
 	/* raise inexact when non-integer */
 	if (x == floor(x)) {
 		if (sign)
-			{ feraiseexcept(FE_INVALID); return 0/0.0; }  /* #7CD */
+			{ FBX_FERAISE(FE_INVALID); return 0/0.0; }  /* #7CD */
 		if (x <= sizeof fact/sizeof *fact)
 			return fact[(int)x - 1];
 	}
@@ -140,7 +140,7 @@ double tgamma(double x)
 			 * tiny nonzero true value: raise UNDERFLOW|INEXACT explicitly
 			 * to match native (libc-test tgamma wants INEXACT|UNDERFLOW). */
 			FORCE_EVAL((float)(0x1p-126/x));
-			feraiseexcept(FE_UNDERFLOW | FE_INEXACT);  /* #4DN */
+			FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);  /* #4DN */
 			if (floor(x) * 0.5 == floor(x * 0.5))
 				return 0;
 			return -0.0;
@@ -148,7 +148,7 @@ double tgamma(double x)
 		/* firebox #4DN — the multiply below overflows to +inf; wasm
 		 * f64.mul does not auto-raise, so raise OVERFLOW|INEXACT
 		 * explicitly (libc-test tgamma wants INEXACT|OVERFLOW). */
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);  /* #4DN */
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);  /* #4DN */
 		x *= 0x1p1023;
 		return x;
 	}
@@ -187,9 +187,9 @@ double tgamma(double x)
 	 * non-integer argument, so a subnormal-or-zero magnitude here is always
 	 * an inexact underflow (libc-test tgamma wants INEXACT|UNDERFLOW). */
 	if (isinf(y))
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);  /* #4DN */
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);  /* #4DN */
 	else if (fabs(y) < 0x1p-1022)  /* subnormal or flushed-to-0 → underflow */
-		feraiseexcept(FE_UNDERFLOW | FE_INEXACT);  /* #4DN */
+		FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);  /* #4DN */
 	return y;
 }
 

@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #include <math.h>
 #include <fenv.h>	/* firebox #RNS: software fenv — raise FE_INVALID for invalid scalb ops on wasm */
+#include "fbx_feraise.h"
 
 double scalb(double x, double fn)
 {
@@ -28,7 +29,7 @@ double scalb(double x, double fn)
 		/* firebox #RNS: 0*inf (fn=+inf,x=0) or inf/inf (fn=-inf,x=inf) is an
 		   invalid operation -> nan; wasm's silent mul/div don't flag it. */
 		if (isnan(r))
-			feraiseexcept(FE_INVALID);
+			FBX_FERAISE(FE_INVALID);
 		return r;
 	}
 	if (rint(fn) != fn) {
@@ -40,7 +41,7 @@ double scalb(double x, double fn)
 		   explicitly (the 0.0/0.0 nan below is silent on wasm too). Supersedes
 		   the #RNS comment that leaned on rint's side effect; see class lesson
 		   math-fix-dead-when-filtered-out-verify-llvm-nm (caller-side variant). */
-		feraiseexcept(FE_INVALID | FE_INEXACT);
+		FBX_FERAISE(FE_INVALID | FE_INEXACT);
 		return (fn-fn)/(fn-fn);
 	}
 	if ( fn > 65000.0) return scalbn(x, 65000);

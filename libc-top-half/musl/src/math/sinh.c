@@ -29,7 +29,7 @@ double sinh(double x)
 				   `return x` copy (nor the expm1 above) raises nothing, so
 				   flag it explicitly. Mirror of the sinhf #C36 fix. */
 				if (absx != 0 && absx < 0x1p-1022)
-					feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+					FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 				return x;
 			}
 			return h*(2*t - t*t/(t+1));

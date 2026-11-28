@@ -8,6 +8,6 @@ double __math_invalid(double x)
 	 * or infinite x yields 0/0 or inf-inf which signals INVALID, but an already-
 	 * quiet-NaN x propagates quietly and must NOT raise (e.g. sqrt(NaN)). */
 	if (!isnan(x))
-		feraiseexcept(FE_INVALID);
+		FBX_FERAISE(FE_INVALID);
 	return (x - x) / (x - x);
 }

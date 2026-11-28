@@ -22,9 +22,9 @@ float nextafterf(float x, float y)
 	e = ux.i & 0x7f800000;
 	/* raise overflow if ux.f is infinite and x is finite */
 	if (e == 0x7f800000)
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);	/* #7CD: was gutted FORCE_EVAL */
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);	/* #7CD: was gutted FORCE_EVAL */
 	/* raise underflow if ux.f is subnormal or zero */
 	if (e == 0)
-		feraiseexcept(FE_UNDERFLOW | FE_INEXACT);	/* #7CD: was gutted FORCE_EVAL */
+		FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);	/* #7CD: was gutted FORCE_EVAL */
 	return ux.f;
 }

@@ -17,7 +17,7 @@ double acosh(double x)
 	   here, covering ALL branches (the prior #7CD raise reached only |x|<2, so
 	   e.g. acosh(-inf)/acosh(-5) never flagged). */
 	if (x < 1)
-		feraiseexcept(FE_INVALID);
+		FBX_FERAISE(FE_INVALID);
 
 	if (e < 0x3ff + 1)
 		/* |x| < 2, up to 2ulp error in [1,1.125] */

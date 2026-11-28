@@ -4,6 +4,7 @@
 
 #include <math.h>
 #include <fenv.h>
+#include "fbx_feraise.h"
 
 float fabsf(float x) {
     return __builtin_fabsf(x);
@@ -39,9 +40,9 @@ float sqrtf(float x) {
        smallest float subnormal 2^-149) -> false-negative, e.g. it missed
        sqrtf(0x1p-149). A widened product cannot underflow. */
     if (x < 0)
-        feraiseexcept(FE_INVALID);
+        FBX_FERAISE(FE_INVALID);
     else if (isfinite(x) && x > 0 && (double)y * (double)y != (double)x)
-        feraiseexcept(FE_INEXACT);
+        FBX_FERAISE(FE_INEXACT);
     return y;
 }
 
@@ -56,9 +57,9 @@ double sqrt(double x) {
        underflow blind spot. The compiler-rt soft-quad multiply (__multf3) does
        not touch the software fenv word. */
     if (x < 0)
-        feraiseexcept(FE_INVALID);
+        FBX_FERAISE(FE_INVALID);
     else if (isfinite(x) && x > 0 && (long double)y * (long double)y != (long double)x)
-        feraiseexcept(FE_INEXACT);
+        FBX_FERAISE(FE_INEXACT);
     return y;
 }
 
@@ -111,7 +112,7 @@ float rintf(float x) {
        math-fix-dead-when-filtered-out-verify-llvm-nm). isfinite() guards inf
        (y==x) and nan (isfinite(nan) is false), so neither signals. */
     if (isfinite(x) && y != x)
-        feraiseexcept(FE_INEXACT);
+        FBX_FERAISE(FE_INEXACT);
     return y;
 }
 
@@ -119,6 +120,6 @@ double rint(double x) {
     double y = __builtin_rint(x);
     /* firebox #FPH: see rintf — raise FE_INEXACT iff rounding changed x. */
     if (isfinite(x) && y != x)
-        feraiseexcept(FE_INEXACT);
+        FBX_FERAISE(FE_INEXACT);
     return y;
 }

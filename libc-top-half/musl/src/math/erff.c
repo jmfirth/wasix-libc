@@ -184,7 +184,7 @@ float erfcf(float x)
 		   raise it explicitly (erfc is transcendental → never exact here). */
 		float er = erfc2(ix,x);
 		if (er != 0 && __builtin_fabsf(er) < 0x1p-126f)
-			feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+			FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 		return er;
 	}
 	return sign ? 2 - 0x1p-120f : 0x1p-120f*0x1p-120f;

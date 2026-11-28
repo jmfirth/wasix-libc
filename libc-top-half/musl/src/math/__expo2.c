@@ -25,7 +25,7 @@ double __expo2(double x)
 	 * so cosh()/sinh() report overflow. */
 	double r = exp(x - kln2) * scale * scale;
 	if (isinf(r) && !isinf(x))
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);
 	return r;
 #endif
 }

@@ -191,7 +191,7 @@ double __lgamma_r(double x, int *signgamp)
 		x = -x;
 		t = sin_pi(x);
 		if (t == 0.0) /* -integer */
-			{ feraiseexcept(FE_DIVBYZERO); return 1.0/(x-x); }  /* #7CD */
+			{ FBX_FERAISE(FE_DIVBYZERO); return 1.0/(x-x); }  /* #7CD */
 		if (t > 0.0)
 			*signgamp = -1;
 		else
@@ -285,7 +285,7 @@ double __lgamma_r(double x, int *signgamp)
 	 * finite-argument overflow: raise OVERFLOW|INEXACT to match native
 	 * (libc-test lgamma wants INEXACT|OVERFLOW). */
 	if (isinf(r))
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);  /* #4DN */
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);  /* #4DN */
 	return r;
 }
 

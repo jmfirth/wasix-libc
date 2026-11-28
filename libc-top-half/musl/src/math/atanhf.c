@@ -16,9 +16,9 @@ float atanhf(float x)
 	   ±inf → NaN (INVALID); a NaN input propagates quietly (no flag). */
 	if (u.i >= 0x3f800000) {
 		if (u.i == 0x3f800000)
-			feraiseexcept(FE_DIVBYZERO);   /* |x| == 1.0 */
+			FBX_FERAISE(FE_DIVBYZERO);   /* |x| == 1.0 */
 		else if (u.i <= 0x7f800000)
-			feraiseexcept(FE_INVALID);     /* 1<|x|<inf or |x|==inf (not NaN) */
+			FBX_FERAISE(FE_INVALID);     /* 1<|x|<inf or |x|==inf (not NaN) */
 	}
 
 	if (u.i < 0x3f800000 - (1<<23)) {
@@ -26,7 +26,7 @@ float atanhf(float x)
 			/* firebox #C36: sub-normal |x| → atanhf(x) ~= x is an inexact
 			   underflow (replaces the FORCE_EVAL, a no-op on wasm). */
 			if (u.i != 0 && u.i < (1<<23))
-				feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 		} else {
 			/* |x| < 0.5, up to 1.7ulp error */
 			y = 0.5f*log1pf(2*y + 2*y*y/(1-y));

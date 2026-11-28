@@ -32,7 +32,7 @@ float tanhf(float x)
 		t = -t/(t+2);
 	} else {
 		/* |x| is subnormal */
-		{ if (x != 0.0f) feraiseexcept(FE_UNDERFLOW | FE_INEXACT); }  /* #7CD */
+		{ if (x != 0.0f) FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT); }  /* #7CD */
 		t = x;
 	}
 	return sign ? -t : t;

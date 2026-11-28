@@ -40,7 +40,7 @@ static inline double specialcase(double_t tmp, uint64_t sbits, uint64_t ki, int 
 		sbits -= 1ull << 52;
 		scale = asdouble(sbits);
 		y = 2 * (scale + scale * tmp);
-		if (isinf(y)) feraiseexcept(FE_OVERFLOW | FE_INEXACT);  /* #7CD */
+		if (isinf(y)) FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);  /* #7CD */
 		return eval_as_double(y);
 	}
 	/* k < 0, need special care in the subnormal range.  */
@@ -63,7 +63,7 @@ static inline double specialcase(double_t tmp, uint64_t sbits, uint64_t ki, int 
 		/* firebox #C36: the sub-normal result is inexact (→ UNDERFLOW) exactly
 		   when x is not an integer (replaces the no-op FORCE_EVAL on wasm). */
 		if (x_inexact)
-			feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+			FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 	}
 	y = 0x1p-1022 * y;
 	return eval_as_double(y);

@@ -19,9 +19,9 @@ double atanh(double x)
 	if (e >= 0x3ff) {
 		uint64_t m = u.i & 0xfffffffffffffULL;
 		if (e == 0x3ff && m == 0)
-			feraiseexcept(FE_DIVBYZERO);   /* |x| == 1.0 */
+			FBX_FERAISE(FE_DIVBYZERO);   /* |x| == 1.0 */
 		else if (e != 0x7ff || m == 0)
-			feraiseexcept(FE_INVALID);     /* 1<|x|<inf or |x|==inf (not NaN) */
+			FBX_FERAISE(FE_INVALID);     /* 1<|x|<inf or |x|==inf (not NaN) */
 	}
 
 	if (e < 0x3ff - 1) {
@@ -29,7 +29,7 @@ double atanh(double x)
 			/* firebox #C36: sub-normal |x| → atanh(x) ~= x is an inexact
 			   underflow (replaces the FORCE_EVAL, a no-op on wasm). */
 			if (e == 0 && y != 0)
-				feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 		} else {
 			/* |x| < 0.5, up to 1.7ulp error */
 			y = 0.5*log1p(2*y + 2*y*y/(1-y));

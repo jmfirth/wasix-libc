@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <float.h>
 #include <fenv.h>	/* firebox #C36: software fenv — raise range-error flags explicitly on wasm */
+#include "fbx_feraise.h"
 
 #if FLT_EVAL_METHOD > 1U && LDBL_MANT_DIG == 64
 #define SPLIT (0x1p32 + 1)
@@ -70,8 +71,8 @@ double hypot(double x, double y)
 	   genuine overflow and a sub-normal result is a genuine inexact underflow. */
 	double r = z*sqrt(ly+lx+hy+hx);
 	if (isinf(r))
-		feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+		FBX_FERAISE(FE_OVERFLOW | FE_INEXACT);
 	else if (r != 0 && fabs(r) < 0x1p-1022)
-		feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+		FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 	return r;
 }

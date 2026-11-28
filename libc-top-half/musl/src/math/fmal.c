@@ -198,11 +198,11 @@ long double fmal(long double x, long double y, long double z)
 	 */
 	if (spread < -LDBL_MANT_DIG) {
 #ifdef FE_INEXACT
-		feraiseexcept(FE_INEXACT);
+		FBX_FERAISE(FE_INEXACT);
 #endif
 #ifdef FE_UNDERFLOW
 		if (!isnormal(z))
-			feraiseexcept(FE_UNDERFLOW);
+			FBX_FERAISE(FE_UNDERFLOW);
 #endif
 		switch (oround) {
 		default: /* FE_TONEAREST */
@@ -281,9 +281,9 @@ long double fmal(long double x, long double y, long double z)
 		ret = scalbnl(r.hi + adj, spread);
 #if defined(FE_INEXACT) && defined(FE_UNDERFLOW)
 		if (ilogbl(ret) < -16382 && fetestexcept(FE_INEXACT))
-			feraiseexcept(FE_UNDERFLOW);
+			FBX_FERAISE(FE_UNDERFLOW);
 		else if (e)
-			feraiseexcept(FE_INEXACT);
+			FBX_FERAISE(FE_INEXACT);
 #endif
 		return ret;
 	}

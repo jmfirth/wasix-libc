@@ -2,6 +2,7 @@
 #include <float.h>
 #include <math.h>
 #include <fenv.h>	/* firebox #RNS: software fenv — raise FE_INVALID for invalid fma ops on wasm */
+#include "fbx_feraise.h"
 #include "atomic.h"
 
 #define ASUINT64(x) ((union {double f; uint64_t i;}){x}).i
@@ -52,11 +53,11 @@ double fma(double x, double y, double z)
 	   like 1e300*1e300 overflows the double x*y to inf but is finite inside fma,
 	   so 1e300*1e300 + (-inf) = -inf is NOT invalid. */
 	if ((x == 0 && isinf(y)) || (isinf(x) && y == 0)) {
-		feraiseexcept(FE_INVALID);
+		FBX_FERAISE(FE_INVALID);
 	} else if (isinf(z) && (isinf(x) || isinf(y)) && !isnan(x) && !isnan(y)
 	           && x != 0 && y != 0
 	           && (signbit(x) ^ signbit(y)) != signbit(z)) {
-		feraiseexcept(FE_INVALID);
+		FBX_FERAISE(FE_INVALID);
 	}
 
 	/* normalize so top 10bits and last bit are 0 */
@@ -76,7 +77,7 @@ double fma(double x, double y, double z)
 			   (fma(-0x1p-1000,0x1p-100,0) must be -0 with INEXACT|UNDERFLOW, not +0). */
 			double r = x*y;
 			if (r == 0) {
-				feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 				return (signbit(x) ^ signbit(y)) ? -0.0 : 0.0;
 			}
 			return r + z;
@@ -195,7 +196,7 @@ double fma(double x, double y, double z)
 				   (tiny*tiny)*(r-r) relies on tiny*tiny underflow-trapping on a
 				   real FPU; it is INERT on wasm's silent f64 mul. Raise
 				   UNDERFLOW|INEXACT explicitly. */
-				feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 			}
 		} else {
 			/* only round once when scaled */
@@ -204,7 +205,7 @@ double fma(double x, double y, double z)
 			   rhi<<(64-d) != 0 means bits were rounded away -> inexact
 			   subnormal -> UNDERFLOW|INEXACT (wasm silent ops raise nothing). */
 			if (rhi << 64-d)
-				feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 			i = ( rhi>>d | !!(rhi<<64-d) ) << d;
 			if (sign)
 				i = -i;

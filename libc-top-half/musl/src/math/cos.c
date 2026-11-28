@@ -63,7 +63,7 @@ double cos(double x)
 
 	/* cos(Inf or NaN) is NaN */
 	if (ix >= 0x7ff00000)
-		{ if (!isnan(x)) feraiseexcept(FE_INVALID); return x-x; }  /* #7CD */
+		{ if (!isnan(x)) FBX_FERAISE(FE_INVALID); return x-x; }  /* #7CD */
 
 	/* argument reduction */
 	n = __rem_pio2(x, y);
