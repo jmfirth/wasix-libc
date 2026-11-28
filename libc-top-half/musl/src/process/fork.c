@@ -5,6 +5,7 @@
 #include "pthread_impl.h"
 #include "fork_impl.h"
 #include "stdio_impl.h"
+#include "fbx_fork.h"
 
 static volatile int *const dummy_lockptr = 0;
 

@@ -175,7 +175,7 @@ const char *__strftime_fmt_1(char (*s)[100], size_t *l, int f, const struct tm *
 			*l = 0;
 			return "";
 		}
-#ifdef __wasilibc_unmodified_upstream // wasi-libc's __tm_gmtoff is an int
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // wasi-libc's __tm_gmtoff is an int; musl's is long
 		*l = snprintf(*s, sizeof *s, "%+.4ld",
 #else
 		*l = snprintf(*s, sizeof *s, "%+.4d",

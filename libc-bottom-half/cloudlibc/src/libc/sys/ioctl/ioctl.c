@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include <sys/ioctl.h>
+#include <_/cdefs.h> /* __arraycount */
 
 #include <wasi/api.h>
 #include <errno.h>

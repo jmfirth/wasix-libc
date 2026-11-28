@@ -36,13 +36,24 @@ static inline void to_public_stat(const __wasi_filestat_t *in,
    * memory, which we don't currently support.
    */
   /* nlink_t is 64-bit on wasm32, following the x32 ABI. */
+#ifdef __linux__
+  /* firebox#B16 L4b: riscv's st_nlink is 32 bits at both widths, as is the
+   * kernel's own kstat nlink, so a Linux link count never exceeds it; a host
+   * count that would is saturated rather than wrapped. */
+  static_assert(sizeof(out->st_nlink) >= 4, "Size shortfall");
+#else
   static_assert(sizeof(in->nlink) <= sizeof(out->st_nlink), "Size shortfall");
+#endif
   static_assert(sizeof(in->size) == sizeof(out->st_size), "Size mismatch");
 
   *out = (struct stat){
       .st_dev = in->dev,
       .st_ino = in->ino,
+#ifdef __linux__
+      .st_nlink = in->nlink > (nlink_t)-1 ? (nlink_t)-1 : (nlink_t)in->nlink,
+#else
       .st_nlink = in->nlink,
+#endif
       .st_size = in->size,
       .st_atim = timestamp_to_timespec(in->atim),
       .st_mtim = timestamp_to_timespec(in->mtim),

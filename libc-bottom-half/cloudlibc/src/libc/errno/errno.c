@@ -148,6 +148,10 @@ static_assert(__FBX_E_FROM_WASI(0xFFFF) == EUNKNOWN, "Out of range must be EUNKN
 // family: no consumer ever names the TLS symbol.
 static _Thread_local int __fbx_errno_slot;
 int *__errno_location(void) { return &__fbx_errno_slot; }
+// musl's internal <errno.h> reaches errno through this hidden alias, as musl's
+// own src/errno/__errno_location.c provides it.
+extern __typeof(__errno_location) ___errno_location
+    __attribute__((__weak__, __alias__("__errno_location")));
 #elif defined(__FIREBOX_NO_TLS_ERRNO__)
 int errno = 0;
 #else

@@ -1,3 +1,8 @@
+#ifdef __linux__
+/* firebox#B16 L4b: getentropy is a BSD/GNU name in musl's headers, and the linux
+ * provider builds musl's way (-D_XOPEN_SOURCE=700), so this file asks. */
+#define _BSD_SOURCE
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>

@@ -13,6 +13,7 @@
 #include "lock.h"
 #include "pthread_impl.h"
 #include "aio_impl.h"
+#include "fbx_fork.h"
 
 /* firebox#CBP — _Fork() is DEFINED in EH builds too; see the rationale header
  * in fork.c. Upstream 0008d18 hid this TU behind
@@ -195,3 +196,12 @@ pid_t _Fork(int copy_mem)
 	__restore_sigs(&set);
 	return __syscall_ret(ret);
 }
+
+#ifdef __linux__
+#undef _Fork
+/* Linux's _Fork: fork without running atfork handlers, the child a full copy. */
+pid_t _Fork(void)
+{
+	return __fbx_Fork(1);
+}
+#endif

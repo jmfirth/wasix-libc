@@ -53,6 +53,13 @@ static __inline unsigned char __wasilibc_filetype_to_dt(__wasi_filetype_t ft) {
 
 #define DIRENT_DEFAULT_BUFFER_SIZE 4096
 
+#ifdef __linux__
+// firebox#B16 L4b: musl's <dirent.h> says `typedef struct __dirstream DIR`.
+// The cloudlibc extensions the legacy <dirent.h> declares are internal here.
+#define _DIR __dirstream
+int fdclosedir(DIR *);
+int __wasilibc_iftodt(int);
+#endif
 struct _DIR {
   // Directory file descriptor and cookie.
   int fd;

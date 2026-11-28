@@ -12,7 +12,11 @@
 #include "sched_impl.h"
 #include <stdatomic.h>
 #include <wasi/api.h>
+#ifdef __linux__
+#include <signal.h>
+#else
 #include <bits/signal.h>
+#endif
 #endif
 
 #include <stdalign.h>

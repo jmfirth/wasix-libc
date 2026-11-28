@@ -9,6 +9,14 @@
 #include <errno.h>
 #include "pthread_impl.h"
 #endif
+#ifdef __linux__
+/* firebox#B16 L4b: musl has no W_EXITCODE/W_STOPCODE; this is the Linux wait
+ * status encoding they name (exit code in bits 8-15, a stop as 0x7f), and the
+ * WASIX-only EUNKNOWN is EIO per the census errno map. */
+#define W_EXITCODE(ret, sig) ((ret) << 8 | (sig))
+#define W_STOPCODE(sig) ((sig) << 8 | 0x7f)
+#define EUNKNOWN EIO
+#endif
 
 pid_t waitpid(pid_t pid, int *status, int options)
 {

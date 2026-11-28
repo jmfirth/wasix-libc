@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include <dirent.h>
+#include "dirent_impl.h"
 #include <unistd.h>
 
 int closedir(DIR *dirp) {

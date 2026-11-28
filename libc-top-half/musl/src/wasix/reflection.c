@@ -2,6 +2,11 @@
 #include <wasix/reflection.h>
 #include <wasi/libc.h>
 
+#ifdef __linux__
+/* firebox#B16 L4b: the census errno map's MEMVIOLATION -> EFAULT. */
+#define EMEMVIOLATION EFAULT
+#endif
+
 int wasix_reflect_signature(wasix_function_pointer_t function_id,
                             wasix_value_type_t *argument_types,
                             uint16_t argument_types_len,

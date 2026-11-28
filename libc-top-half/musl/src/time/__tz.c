@@ -425,7 +425,12 @@ static void __tzset()
 
 weak_alias(__tzset, tzset);
 
+#ifdef __linux__
+/* firebox#B16 L4b: musl's long __tm_gmtoff; the same UTC-only body. */
+void __secs_to_zone(long long t, int local, int *isdst, long *offset, long *oppoff, const char **zonename)
+#else
 void __secs_to_zone(long long t, int local, int *isdst, int *offset, long *oppoff, const char **zonename)
+#endif
 {
 	// Minimalist implementation for now.
 	*isdst = 0;

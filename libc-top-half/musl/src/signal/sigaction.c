@@ -2630,8 +2630,15 @@ int __libc_sigaction(int sig, const struct sigaction *restrict sa, struct sigact
 			}
 		}
 		ksa.handler = sa->sa_handler;
+		/* firebox#B16 L4b: musl 1.2.6's guard. riscv64 has no SA_RESTORER, so
+		 * the linux family's wasm64 headers do not define it; the legacy
+		 * headers define it at both widths. */
+#ifdef SA_RESTORER
 		ksa.flags = sa->sa_flags | SA_RESTORER;
 		ksa.restorer = (sa->sa_flags & SA_SIGINFO) ? __restore_rt : __restore;
+#else
+		ksa.flags = sa->sa_flags;
+#endif
 		memcpy(&ksa.mask, &sa->sa_mask, _NSIG/8);
 	}
 #ifdef __wasilibc_unmodified_upstream

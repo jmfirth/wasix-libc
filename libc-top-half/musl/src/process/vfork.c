@@ -28,6 +28,8 @@ pid_t vfork(void) {
 #elif defined(__wasm_exception_handling__)
 
 #include <errno.h>
+#include <setjmp.h>
+#include "fbx_fork.h"
 
 // The jump buffers used by setjmp/longjmp to restore the parent context
 // __vfork_jump_free_index points to the index of a buffer that can be

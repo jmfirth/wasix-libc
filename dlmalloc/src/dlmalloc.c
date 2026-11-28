@@ -61,10 +61,15 @@ static _Noreturn void dlmalloc_abort(void) {
 
 // Declare errno values used by dlmalloc. We define them like this to avoid
 // putting specific errno values in the ABI.
+#ifndef __linux__
 extern const int __ENOMEM;
 #define ENOMEM __ENOMEM
 extern const int __EINVAL;
 #define EINVAL __EINVAL
+#else
+// firebox#B16 L4b: the linux family's errno values ARE its ABI (musl's).
+#include <errno.h>
+#endif
 
 // Define USE_DL_PREFIX so that we leave dlmalloc's names prefixed with 'dl'.
 // We define them as "static", and we wrap them with public names below. This
