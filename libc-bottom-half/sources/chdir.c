@@ -105,6 +105,20 @@ static void cwd_mark_unsynced(void)
     __wasilibc_cwd_unlock();
 }
 
+// firebox#J13: the parent's resume from a vfork. The child shares this
+// memory, so a chdir() in the child refilled the mirror with the CHILD's
+// directory, and the parent resumed resolving every relative pathname there
+// (MEASURED: `stat("mark")` failed and readdir(".") listed the child's
+// directory, both families; CPython's subprocess.run(cwd=...) uses vfork).
+// The runtime keeps a cwd per process, and the parent's never moved, so the
+// mirror is simply marked unsynced: the parent's next relative resolution asks
+// the runtime again. Called by process/vfork.c.
+__attribute__((__visibility__("hidden")))
+void __wasilibc_cwd_vfork_end(void)
+{
+    cwd_mark_unsynced();
+}
+
 // Moves the libc mirror ONLY; the runtime's cwd is untouched. Kept for callers
 // of this exported name. chdir() below no longer goes through it.
 int chdir_legacy(const char *path)

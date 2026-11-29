@@ -74,6 +74,25 @@ static volatile int rlimit_lock[1];
 static struct rlimit rlimits[RLIM_NLIMITS];
 static unsigned rlimit_set_mask;
 
+// firebox#J13: a vfork child's rlimits are the CHILD's. Linux copies them into
+// the child (vfork shares memory, not the rlimits), but here they live in this
+// table, which a vfork child shares, so a child's setrlimit() before exec used
+// to become the parent's (MEASURED, both families). The fix is copy-on-write,
+// keyed on the thread, as for the signal dispositions (signal/sigaction.c,
+// __fbx_sig_undo): process/vfork.c hands this file a zeroed record before the
+// host swaps in the child, which runs on the same thread; the child's first
+// change to a resource saves the parent's value, and the parent's resume puts
+// back exactly the resources the child changed. Another thread of the parent
+// has no record, so its setrlimit() during the window stays the parent's.
+// (NOFILE and MSGQUEUE are host state, kept per process by the host, and
+// never pass through here.)
+struct rlimit_vfork_undo {
+	unsigned dirty;
+	unsigned set_mask;
+	struct rlimit lim[RLIM_NLIMITS];
+};
+static __FBX_THREAD_LOCAL struct rlimit_vfork_undo *rlimit_undo;
+
 // The sbrk ceiling in effect before any rlimit was applied — normally
 // UINTPTR_MAX, but an embedder (blink's wasm64 linear-mapping mode,
 // firebox#796/#853) may have lowered __wasilibc_sbrk_max first. Captured once,
@@ -195,11 +214,47 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 		errno = EPERM;
 		return -1;
 	}
+	struct rlimit_vfork_undo *undo = rlimit_undo;
+	if (undo && !(undo->dirty & (1u << resource))) {
+		undo->dirty |= 1u << resource;
+		undo->set_mask |= rlimit_set_mask & (1u << resource);
+		undo->lim[resource] = rlimits[resource];
+	}
 	rlimits[resource] = *rlim;
 	rlimit_set_mask |= (1u << resource);
 	if (resource == RLIMIT_DATA || resource == RLIMIT_AS)
 		apply_memory_rlimits();
 	return 0;
+}
+
+// firebox#J13: the vfork bracket (see rlimit_undo above). vfork.c owns the
+// record's storage: it asks the size, calls begin() in the parent with the
+// zeroed block, and on the parent's resume end() restores the parent's limits
+// and hands the block back for vfork.c to free.
+hidden size_t __fbx_rlimit_vfork_size(void)
+{
+	return sizeof(struct rlimit_vfork_undo);
+}
+
+hidden void __fbx_rlimit_vfork_begin(void *block)
+{
+	rlimit_undo = block;
+}
+
+hidden void __fbx_rlimit_vfork_end(void)
+{
+	struct rlimit_vfork_undo *undo = rlimit_undo;
+	if (!undo) return;
+	rlimit_undo = 0;
+	RLIMIT_LOCK();
+	for (int r = 0; r < RLIM_NLIMITS; r++) {
+		if (!(undo->dirty & (1u << r))) continue;
+		rlimits[r] = undo->lim[r];
+		rlimit_set_mask = (rlimit_set_mask & ~(1u << r)) | (undo->set_mask & (1u << r));
+	}
+	if (undo->dirty & ((1u << RLIMIT_DATA) | (1u << RLIMIT_AS)))
+		apply_memory_rlimits();
+	UNLOCK(rlimit_lock);
 }
 #endif
 

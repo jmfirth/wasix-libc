@@ -236,11 +236,59 @@ volatile int __eintr_handler_lock[1];
  * - No code outside this helper may assign __eintr_handler_callbacks[sig] or
  *   __eintr_handler_callbacks[sig].handler.
  */
+/* firebox#J13 — a vfork child's dispositions are the CHILD's.
+ *
+ * Linux's vfork is clone(CLONE_VM|CLONE_VFORK): the child borrows the parent's
+ * memory but gets its OWN copy of the signal handlers (no CLONE_SIGHAND), so a
+ * child that resets SIGPIPE to SIG_DFL before exec -- CPython's
+ * _posixsubprocess does exactly that for restore_signals -- leaves the
+ * parent's SIG_IGN alone. Here the dispositions live in this file's memory,
+ * which a vfork child shares, so every write the child made used to be the
+ * parent's on resume (MEASURED: SIGPIPE SIG_IGN and a SIGUSR1 handler both read
+ * back SIG_DFL in the parent, both families).
+ *
+ * The fix is copy-on-write, keyed on the thread: vfork() (process/vfork.c)
+ * calls __fbx_sig_vfork_begin() in the parent before the host swaps in the
+ * child, and the child runs on that same thread, so this thread's undo record
+ * is non-null exactly while it is the vfork child. The first time the child
+ * replaces a signal's action, the parent's action, flags and handler type are
+ * saved; __fbx_sig_vfork_end(), on the parent's resume, puts back exactly the
+ * signals the child touched. A sibling thread of the parent is not the child,
+ * has no record, and its sigaction() during the window stays the parent's, as
+ * it would on Linux. The callback registration and the terminating-signal
+ * declaration below are per-process too, and are put back the same way. */
+static volatile unsigned char __fbx_handler_shape[_NSIG];
+struct __fbx_sig_vfork_undo {
+	unsigned long dirty[(_NSIG+8*sizeof(long)-1)/(8*sizeof(long))];
+	struct k_sigaction action[_NSIG];
+	uint32_t flags[_NSIG];
+	unsigned char shape[_NSIG];
+	int callback_registered;
+	int terminating_sig;
+	/* The vforking thread's mask: the child runs on this thread's struct
+	 * pthread, and its sigprocmask() is its own on Linux too. */
+	unsigned long blocked[_NSIG/(8*sizeof(long))];
+};
+static __FBX_THREAD_LOCAL struct __fbx_sig_vfork_undo *__fbx_sig_undo;
+
 static void __fbx_replace_action_locked(int sig, const struct k_sigaction *ksa,
 	unsigned long user_flags)
 {
 	unsigned long *word = __fbx_handler_set+(sig-1)/(8*sizeof(long));
 	unsigned long bit = 1UL<<(sig-1)%(8*sizeof(long));
+
+	/* firebox#J13: the vfork child's first change to `sig` saves the
+	 * parent's action (see __fbx_sig_undo above). */
+	struct __fbx_sig_vfork_undo *undo = __fbx_sig_undo;
+	if (undo) {
+		unsigned long *d = undo->dirty+(sig-1)/(8*sizeof(long));
+		if (!(*d & bit)) {
+			*d |= bit;
+			undo->action[sig] = __eintr_handler_callbacks[sig];
+			undo->flags[sig] = __fbx_sa_flags[sig];
+			undo->shape[sig] = __fbx_handler_shape[sig];
+		}
+	}
 
 	/* firebox#HBE — SEQLOCK WRITE SIDE. The host reads these three separate
 	 * objects WITHOUT __eintr_handler_lock (it cannot take a guest lock), so
@@ -400,7 +448,9 @@ __FBX_THREAD_LOCAL int __fbx_inline_delivery_depth;
  * _Exit; a non-zero value means "this process is dying of that signal" and it
  * has no later reader to mislead. A reset would open a window where the
  * polyfill has run and the field reads 0 — the exact false success this
- * removes. */
+ * removes. The one exception is a vfork child's _Exit, which returns into the
+ * PARENT: __fbx_sig_vfork_end puts back the parent's value (firebox#J13), and
+ * the parent never ran the polyfill, so no such window opens. */
 volatile int __fbx_terminating_sig;
 
 /* Record the OUTERMOST default action. See __fbx_terminating_sig above for why
@@ -1726,8 +1776,9 @@ enum {
 	__FBX_SHAPE_2,               /* void (int, siginfo_t *)            */
 	__FBX_SHAPE_3,               /* void (int, siginfo_t *, void *)    */
 };
-/* Written under __eintr_handler_lock together with the action it describes. */
-static volatile unsigned char __fbx_handler_shape[_NSIG];
+/* Written under __eintr_handler_lock together with the action it describes.
+ * Defined (with the firebox#J13 vfork undo record) above
+ * __fbx_replace_action_locked, which saves it for a vfork child. */
 
 static void __fbx_shape_probe(int sig, siginfo_t *si, void *uc)
 {
@@ -2576,6 +2627,60 @@ int __wasm_raise_self(int sig) {
 __attribute__((export_name("__wasm_signal_blocked")))
 void __wasm_signal_blocked(int sig) {
 	(void)sig;
+}
+#endif
+
+#ifndef __wasilibc_unmodified_upstream
+/* firebox#J13 — the vfork bracket around a child's dispositions (see
+ * __fbx_sig_undo). vfork.c owns the record's storage, so this file, which
+ * every program links, does not pull in malloc: it asks the size, hands
+ * begin() the zeroed block in the parent before the host swaps in the child,
+ * and on the parent's resume end() puts the parent's state back and returns
+ * the block for vfork.c to free. A vfork that never started (the host refused
+ * it) calls end() too; the child changed nothing, so nothing is rewritten. */
+hidden size_t __fbx_sig_vfork_size(void)
+{
+	return sizeof(struct __fbx_sig_vfork_undo);
+}
+
+hidden void __fbx_sig_vfork_begin(void *block)
+{
+	struct __fbx_sig_vfork_undo *u = block;
+	u->callback_registered = __eintr_callback_registered;
+	u->terminating_sig = __fbx_terminating_sig;
+	struct pthread *self = __pthread_self();
+	if (self) memcpy(u->blocked, self->blocked_sigmask, sizeof u->blocked);
+	__fbx_sig_undo = u;
+}
+
+hidden void *__fbx_sig_vfork_end(void)
+{
+	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
+	if (!u) return 0;
+	/* Off before the rewrite, so the rewrite is not itself recorded. */
+	__fbx_sig_undo = 0;
+	unsigned long lock_mask[_NSIG/(8*sizeof(long))];
+	__block_all_sigs(lock_mask);
+	LOCK(__eintr_handler_lock);
+	for (int sig = 1; sig < _NSIG; sig++) {
+		unsigned long bit = 1UL<<(sig-1)%(8*sizeof(long));
+		if (!(u->dirty[(sig-1)/(8*sizeof(long))] & bit)) continue;
+		struct k_sigaction ksa = u->action[sig];
+		__fbx_replace_action_locked(sig, &ksa, u->flags[sig]);
+		__fbx_handler_shape[sig] = u->shape[sig];
+	}
+	UNLOCK(__eintr_handler_lock);
+	/* The child registered the dispatcher with ITS host process; a parent
+	 * that had not asks again at its next sigaction(). */
+	if (!u->callback_registered)
+		a_store(&__eintr_callback_registered, 0);
+	/* A child that died of a default action (abort() included) declared it
+	 * here; that was the child's death, not the parent's. */
+	a_store(&__fbx_terminating_sig, u->terminating_sig);
+	/* The parent's mask, not the child's that lock_mask captured. A signal
+	 * this unblocks is delivered at the parent's next drain point. */
+	__wasm_restore_handler_mask(u->blocked);
+	return u;
 }
 #endif
 
