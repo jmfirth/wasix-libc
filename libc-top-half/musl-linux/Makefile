@@ -475,7 +475,22 @@ lib/fbx/libc.a: $(FBX_LIBC_OBJS) $(FBX_TAG_OBJ)
 # module has TLS, and lld miscompiles a TLS module without it (legacy #2EK).
 # The memory maximum is the legacy providers' (4 GiB / 8 GiB). wasm dylink.0
 # has no soname; the file NAME is the family identity the loader (L4c) keys on.
-lib/fbx/$(FBX_SONAME): $(FBX_LIBC_OBJS)
+#
+# firebox#TZZ: the provider is fork-capable, as every module the muslfirebox
+# driver links is. fork(), vfork() and every syscall that may sleep unwind the
+# whole stack with Asyncify, and libc's frames are on it (fork itself, and
+# __wasilibc_start_main beneath main), so the provider gets the pass the
+# driver runs after each link, from the same tool: the legacy family's
+# asyncified provider is the same one `--asyncify` over the plain bytes. The
+# -O2 after it is the driver's: unoptimized, the provider is 2.15 times the
+# plain one; with it 1.36 times (MEASURED, wasm32, 935688 -> 1274148 bytes).
+# FBX_TRANSFORM must be Firebox's Binaryen (packages/fbx-transform): a stock
+# wasm-opt aborts on this provider's exnref try_table.
+# The plain link is named as the provider is (in its own directory), since
+# wasm-ld records the output's file name in the module.
+FBX_TRANSFORM ?= fbx-transform
+lib/fbx/plain/$(FBX_SONAME): $(FBX_LIBC_OBJS)
+	@mkdir -p $(@D)
 	$(FBX_LD) --experimental-pic -shared $(if $(filter wasm64,$(ARCH)),-mwasm64) \
 		--shared-memory --import-memory --max-memory=$(if $(filter wasm64,$(ARCH)),8589934592,4294967296) \
 		--extra-features=atomics --extra-features=bulk-memory --extra-features=mutable-globals \
@@ -484,6 +499,10 @@ lib/fbx/$(FBX_SONAME): $(FBX_LIBC_OBJS)
 		--export=__tls_base --export=__tls_size --export=__tls_align --export=__wasm_init_tls \
 		--export-if-defined=__wasm_apply_tls_relocs --export-if-defined=__wasm_apply_data_relocs \
 		-o $@
+lib/fbx/$(FBX_SONAME): lib/fbx/plain/$(FBX_SONAME)
+	$(FBX_TRANSFORM) $< --asyncify '--no-inline=*' -O2 -g \
+		$(if $(filter wasm64,$(ARCH)),--enable-memory64) -o $@.tmp
+	mv $@.tmp $@
 
 fbx-provider: lib/fbx/libc.a lib/fbx/$(FBX_SONAME) lib/fbx/crt1.o
 
