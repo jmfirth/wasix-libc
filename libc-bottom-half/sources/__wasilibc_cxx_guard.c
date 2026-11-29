@@ -67,7 +67,18 @@ void __wasilibc_cxx_uncaught(void *payload) {
     abort();
 }
 
-#if defined(__wasm_exception_handling__) && !defined(__wasm64__)
+// firebox#B16 L12: Firebox Linux wasm64 (wasm64-unknown-linux-muslfirebox)
+// builds its C++ runtime WITH exceptions, so it needs the guard too; FBX_P is
+// the pointer type the signatures below take. Legacy wasm64 shelves keep the
+// plain call: their C++ runtime has no exceptions, and a dynamic provider there
+// would import a pointer-typed host tag the host does not mint (firebox#NAT).
+#if defined(__wasm_exception_handling__) && (!defined(__wasm64__) || defined(__linux__))
+
+#ifdef __wasm64__
+#define FBX_P "i64"
+#else
+#define FBX_P "i32"
+#endif
 
 // void __wasilibc_cxx_guarded_call(void (*fn)(void *), void *arg)
 //
@@ -88,18 +99,18 @@ void __wasilibc_cxx_uncaught(void *payload) {
 // `-D__WASILIBC_LEGACY_EH__` (Makefile-eh, EXNREF_EH=no).
 __asm__(
     "\t.tabletype __indirect_function_table, funcref\n"
-    "\t.globaltype __stack_pointer, i32\n"
-    "\t.tagtype __cpp_exception i32\n"
+    "\t.globaltype __stack_pointer, " FBX_P "\n"
+    "\t.tagtype __cpp_exception " FBX_P "\n"
 #ifndef __PIC__
     "\t.weak __cpp_exception\n"
 #endif
-    "\t.functype __wasilibc_cxx_uncaught (i32) -> ()\n"
+    "\t.functype __wasilibc_cxx_uncaught (" FBX_P ") -> ()\n"
     "\t.section .text.__wasilibc_cxx_guarded_call,\"\",@\n"
     "\t.globl __wasilibc_cxx_guarded_call\n"
     "\t.type __wasilibc_cxx_guarded_call,@function\n"
     "__wasilibc_cxx_guarded_call:\n"
-    "\t.functype __wasilibc_cxx_guarded_call (i32, i32) -> ()\n"
-    "\t.local i32\n"
+    "\t.functype __wasilibc_cxx_guarded_call (" FBX_P ", " FBX_P ") -> ()\n"
+    "\t.local " FBX_P "\n"
     // The frames a throw unwinds never run their epilogues, so the stack
     // pointer they moved is restored from here on the catch path.
     "\tglobal.get __stack_pointer\n"
@@ -108,18 +119,18 @@ __asm__(
     "\ttry\n"
     "\tlocal.get 1\n"
     "\tlocal.get 0\n"
-    "\tcall_indirect __indirect_function_table, (i32) -> ()\n"
+    "\tcall_indirect __indirect_function_table, (" FBX_P ") -> ()\n"
     "\tcatch __cpp_exception\n"
     "\tlocal.get 2\n"
     "\tglobal.set __stack_pointer\n"
     "\tcall __wasilibc_cxx_uncaught\n"
     "\tend_try\n"
 #else
-    "\tblock i32\n"
+    "\tblock " FBX_P "\n"
     "\ttry_table (catch __cpp_exception 0)\n"
     "\tlocal.get 1\n"
     "\tlocal.get 0\n"
-    "\tcall_indirect __indirect_function_table, (i32) -> ()\n"
+    "\tcall_indirect __indirect_function_table, (" FBX_P ") -> ()\n"
     "\treturn\n"
     "\tend_try_table\n"
     "\tunreachable\n"
@@ -132,10 +143,12 @@ __asm__(
     "\tend_function\n"
     "\t.text\n");
 
+#undef FBX_P
+
 #else
 
-// No wasm EH on this shelf (or wasm64, whose C++ runtime is built without
-// exceptions): nothing can throw `__cpp_exception`, so the guard is a plain
+// No wasm EH on this shelf (or legacy wasm64, whose C++ runtime is built
+// without exceptions): nothing can throw `__cpp_exception`, so the guard is a plain
 // call.
 void __wasilibc_cxx_guarded_call(void (*fn)(void *), void *arg) {
     fn(arg);
