@@ -313,9 +313,17 @@ FBX_TARGET = --target=$(ARCH)-unknown-linux-muslfirebox -Ulinux -Uunix
 # The ehpic shape of the legacy provider: PIC, threads, wasm exceptions in
 # the standard (exnref) encoding. __FBX_THREAD_LOCAL is the legacy headers'
 # #323 TLS switch for the non-TLS static variant; this family has none.
+# -wasm-enable-sjlj=false: the muslfirebox driver lowers setjmp onto wasm EH
+# by default (firebox#B16 L10), and libc is the one program that must not have
+# it, since it IMPLEMENTS setjmp: the backend refuses `_setjmp`, an alias of
+# setjmp, under the lowering ("Indirect use of setjmp is not supported").
+# -fvisibility=hidden: the hidden default L12 relied on (FBX_TARGET above) is
+# no longer the driver's for this triple, which defaults to Linux's default
+# visibility (firebox#B16 L10); libc states it, as it states its other flags.
 FBX_CFLAGS = $(FBX_TARGET) -nostdinc -isystem $(FBX_RESOURCE_DIR)/include -isystem $(FBX_HEADERS) \
 	-O2 -DNDEBUG -fno-trapping-math -fPIC -pthread -mthread-model posix -ftls-model=local-exec \
 	-matomics -mbulk-memory -mmutable-globals -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
+	-mllvm -wasm-enable-sjlj=false -fvisibility=hidden \
 	-D__WASILIBC_BUILDING_LIBC -D__FBX_THREAD_LOCAL=_Thread_local \
 	-include $(FBX_TOP)/libc-bottom-half/headers/public/__macro_PAGESIZE.h \
 	-Wall -Wextra -Werror -Wno-error=deprecated -Wno-incompatible-function-pointer-types \
@@ -440,8 +448,9 @@ lib/fbx/crt1.o: $(FBX_CRT_OBJ)
 FBX_LIBC_OBJS = $(sort $(FBX_DLMALLOC_OBJS) $(FBX_BOTTOM_OBJS) $(FBX_TOP_OBJS) $(FBX_LINUX_OBJS) $(FBX_WIRE_OBJ))
 fbx-objs: $(FBX_LIBC_OBJS)
 
-FBX_TAG_OBJ = $(FBX_O)/fbx/c_longjmp.o
-$(FBX_TAG_OBJ): $(srcdir)/src/fbx/c_longjmp.S
+# The process-wide exception tags, for the static libc.a only (see each .S).
+FBX_TAG_OBJ = $(FBX_O)/fbx/c_longjmp.o $(FBX_O)/fbx/cpp_exception.o
+$(FBX_O)/fbx/%.o: $(srcdir)/src/fbx/%.S
 	@mkdir -p $(@D)
 	$(CC) $(FBX_TARGET) -fwasm-exceptions -c $< -o $@
 
@@ -536,6 +545,17 @@ $(FBX_SYS_EMPTY):
 	rm -f $@
 	$(FBX_AR) rc $@
 
+# What the loader supplies to every process, as ld.so supplies its own
+# symbols: the __c_longjmp and __cpp_exception tags (the provider imports them
+# from env too). A wasm-ld stub library naming them, which the muslfirebox
+# driver puts on a PIE's link line (firebox#B16 L10): wasm-ld binds no tag
+# through a shared library, so without it a PIE using setjmp or C++ EH fails
+# `undefined symbol: __c_longjmp`, and only these names become imports.
+FBX_SYS_STUB = $(FBX_SYS_LIB)/firebox-loader.stub
+$(FBX_SYS_STUB):
+	@mkdir -p $(@D)
+	printf '#STUB\n__c_longjmp\n__cpp_exception\n' > $@
+
 # musl's install-headers rules, aimed at the sysroot (install-uapi excepted).
 FBX_SYS_HEADERS = $(ALL_INCLUDES:include/%=$(FBX_SYS_INC)/%)
 $(FBX_SYS_INC)/bits/%: $(srcdir)/arch/$(ARCH)/bits/%
@@ -547,7 +567,7 @@ $(FBX_SYS_INC)/bits/%: obj/include/bits/%
 $(FBX_SYS_INC)/%: $(srcdir)/include/%
 	$(INSTALL) -D -m 644 $< $@
 
-fbx-sysroot: $(FBX_SYS_COPIES) $(FBX_SYS_LIB)/$(FBX_SONAME) $(FBX_SYS_EMPTY) $(FBX_SYS_HEADERS)
+fbx-sysroot: $(FBX_SYS_COPIES) $(FBX_SYS_LIB)/$(FBX_SONAME) $(FBX_SYS_EMPTY) $(FBX_SYS_STUB) $(FBX_SYS_HEADERS)
 
 .PHONY: fbx-wire-types fbx-wire fbx-objs fbx-provider fbx-sysroot
 endif
