@@ -295,11 +295,20 @@ FBX_LD ?= wasm-ld
 FBX_RESOURCE_DIR := $(shell $(CC) -print-resource-dir)
 FBX_SONAME = libc.musl-$(ARCH).so.1
 
-# Both widths build as wasmNN-unknown-unknown plus the identity macros the
-# linux triple predefines (until L1's triple). Not wasm32-unknown-linux-musl:
-# its only other differences are __wali__ (an identity this libc is not) and
-# default PIE, and L4a measured it lowering setjmp with no landing pad.
-FBX_TARGET = --target=$(ARCH)-unknown-unknown -D__linux__=1 -D__linux=1 -D__gnu_linux__=1 -D__unix__=1 -D__unix=1
+# Both widths build for L1's triple, wasmNN-unknown-linux-muslfirebox, which
+# predefines the linux identity macros itself. It is not only identity: the
+# #W2A variadic ABI (8-byte slots on wasm64) is keyed on this exact triple, so
+# a libc built as wasm64-unknown-unknown reads every variadic int of a
+# printf/open/ioctl/fcntl caller from the wrong slot (firebox#B16 L12 measured
+# printf("%d/%d", 5, 7) print "5/0"). The wasm driver's hidden visibility
+# default stays, as it was under unknown-unknown: the provider's interface is
+# its --export-all, and default visibility would make every internal call and
+# data reference preemptible (L12 measured that crash in __lockfile).
+# -Ulinux -Uunix: the GNU-mode spellings outside the reserved namespace, which
+# cloudlibc uses as identifiers (`u.unix`); musl itself builds -std=c99.
+# Not wasm32-unknown-linux-musl: that is WALI (__wali__, an identity this libc
+# is not), and L4a measured it lowering setjmp with no landing pad.
+FBX_TARGET = --target=$(ARCH)-unknown-linux-muslfirebox -Ulinux -Uunix
 
 # The ehpic shape of the legacy provider: PIC, threads, wasm exceptions in
 # the standard (exnref) encoding. __FBX_THREAD_LOCAL is the legacy headers'
