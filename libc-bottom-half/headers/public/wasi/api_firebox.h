@@ -369,6 +369,16 @@ __wasi_errno_t __wasix_if_list_fetch(struct __wasix_if_rec **out, size_t *count)
 #define __WASIX_SYSTEM_INFO_WORDS 12
 __wasi_errno_t __wasix_system_info(uint64_t *out);
 
+/* firebox#7VA — the one statfs(2) import, behind statfs, fstatfs, statvfs and
+ * fstatvfs in both families: the facts for the filesystem holding the file
+ * `path` names relative to the directory `fd` (symlinks followed), or, for an
+ * EMPTY path (path_len 0), the file `fd` itself, as AT_EMPTY_PATH does. `out`
+ * is uint64_t[11] = {f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files,
+ * f_ffree, f_fsid (both halves, low first), f_namelen, f_frsize, f_flags},
+ * Linux values throughout. ENOSYS when the runtime has no source.
+ * Host: lib/wasix/src/syscalls/wasix/fs_stats.rs. */
+__wasi_errno_t __wasix_path_statfs(__wasi_fd_t fd, const char *path, size_t path_len, uint64_t *out);
+
 /* firebox#25D — the host kernel's CLOCK_REALTIME discipline as a read-only
  * adjtimex(modes = 0) reports it. out = int64_t[20]:
  *   { state (TIME_OK..TIME_ERROR), status (STA_*, STA_NANO verbatim),
