@@ -38,11 +38,8 @@ MUSL_OMIT_HEADERS += \
     "sys/user.h" \
     "sys/kd.h" "sys/vt.h" "sys/soundcard.h" \
     "sys/shm.h" "sys/msg.h" "sys/ptrace.h" \
-    "sys/statfs.h" \
     "bits/kd.h" "bits/vt.h" "bits/soundcard.h" \
     "bits/shm.h" "bits/msg.h" "bits/ptrace.h" \
-    "bits/statfs.h" \
-    "sys/vfs.h" \
     "sys/syslog.h" \
     "ucontext.h" "sys/ucontext.h" \
     "utmp.h" "utmpx.h" \
@@ -75,6 +72,9 @@ MUSL_OMIT_HEADERS += \
     "netinet/if_ether.h" \
     "netinet/ether.h" \
     "sys/sysmacros.h"
+# firebox#7VA — sys/statfs.h, sys/vfs.h and bits/statfs.h are NO LONGER
+# omitted: statfs/fstatfs are provided over the path_statfs import
+# (cloudlibc sys/stat/statvfs.c), and statvfs/fstatvfs are derived from them.
 # firebox#5DB — aio.h is NO LONGER omitted: POSIX AIO is now provided (musl's
 # thread-backed src/aio/*.c, enabled above). The header ships so aio_read/
 # aio_write/aio_error/aio_return/aio_suspend/aio_cancel/aio_fsync/lio_listio +
