@@ -12,6 +12,13 @@ extern void __wasm_call_ctors(void);
 extern int __main_void(void);
 extern void __wasilibc_start_main(void (*call_ctors)(void), int (*main_void)(void));
 
+#ifdef __FBX_LINUX_STATIC_CRT
+// Static mains lack a provider NEEDED entry. The host reads this export for
+// identity, including when the main was linked directly with wasm-ld.
+__attribute__((export_name("__fbx_linux_static")))
+void __fbx_linux_static(void) {}
+#endif
+
 __attribute__((export_name("_start")))
 void _start(void) {
     __wasilibc_start_main(__wasm_call_ctors, __main_void);

@@ -1,5 +1,15 @@
 #include <sys/utsname.h>
-#ifdef __wasilibc_unmodified_upstream // Implement uname with placeholders
+#if defined(__linux__)
+#include <errno.h>
+#include "common/fbx_wire.h"
+#if defined(__wasm64__)
+#define WASIX_MODULE "wasix_64v1"
+#else
+#define WASIX_MODULE "wasix_32v1"
+#endif
+__attribute__((import_module(WASIX_MODULE), import_name("uname")))
+extern int __wasix_uname(struct utsname *);
+#elif defined(__wasilibc_unmodified_upstream)
 #include "syscall.h"
 #else
 #include <string.h>
@@ -7,7 +17,13 @@
 
 int uname(struct utsname *uts)
 {
-#ifdef __wasilibc_unmodified_upstream // Implement uname with placeholders
+#if defined(__linux__)
+	int error = __wasix_uname(uts);
+	if (error == 0) return 0;
+	// The import writes the fixed-width Linux utsname. Translate its WASI errno.
+	errno = __fbx_wire_errno_from(error);
+	return -1;
+#elif defined(__wasilibc_unmodified_upstream)
 	return syscall(SYS_uname, uts);
 #else
 	// Just fill in the fields with placeholder values.
