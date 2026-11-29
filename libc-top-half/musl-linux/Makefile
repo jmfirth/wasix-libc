@@ -364,8 +364,18 @@ include $(FBX_TOP)/Makefile.musl-sources.mk
 # so the shared manifest leaves these six out and this family puts them back.
 FBX_MATH_CLASSIFY_SRCS = $(addprefix $(FBX_TOP)/libc-top-half/musl/src/math/,__fpclassify.c __fpclassifyf.c \
 	__fpclassifyl.c __signbit.c __signbitf.c __signbitl.c)
-FBX_TOP_SRCS = $(LIBC_TOP_HALF_MUSL_SOURCES) $(FBX_MATH_CLASSIFY_SRCS) \
-	$(sort $(wildcard $(FBX_TOP)/libc-top-half/sources/*.[cs]))
+# firebox#B16 L5 (#R5H): the Linux-only surface the legacy manifest never
+# carried, in musl 1.2.6's layout under this directory. Files copied from
+# musl v1.2.6 unchanged compile in as they are; the rest are this family's
+# implementations over the existing imports, or honest failures (each file
+# says which and why; test/linux/linux-only/functions.tsv classifies all of
+# them). A source here that replaces one of the shared manifest's is named in
+# FBX_L5_REPLACED, so the two never both link.
+FBX_L5_DIRS = dirent ipc legacy linux malloc misc network process stat stdio stdlib thread unistd
+FBX_L5_SRCS = $(sort $(wildcard $(addprefix $(abspath $(srcdir))/src/,$(addsuffix /*.c,$(FBX_L5_DIRS)))))
+FBX_L5_REPLACED = %/libc-top-half/musl/src/thread/pthread_setname_np.c
+FBX_TOP_SRCS = $(filter-out $(FBX_L5_REPLACED),$(LIBC_TOP_HALF_MUSL_SOURCES)) $(FBX_MATH_CLASSIFY_SRCS) \
+	$(sort $(wildcard $(FBX_TOP)/libc-top-half/sources/*.[cs])) $(FBX_L5_SRCS)
 # chdir.c last, for the same lld weak-reference reason as the legacy Makefile.
 # select_legacy.c is the legacy family's pre-#B16 fd_set ABI shim; this family
 # has only musl's fd_set. The three FBX_SHADOWED sources define a symbol musl's

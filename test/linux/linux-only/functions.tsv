@@ -1,0 +1,151 @@
+# firebox#B16 L5 (#R5H): every function of S0's 143 (declared by musl 1.2.6, absent from the linux provider) plus backtrace.
+# class: 1 compiles in from musl as is (including "absent", where musl itself defines nothing on an arch without the syscall);
+#        2 backed by existing WASIX imports; 3 honest failure, as Linux reports the unsupported case; 4 needs a new host capability
+#        (an honest failure until it exists); L5f: syscall() slice, not classified here.
+# Measured columns are lo.c's rows as case=outcome (- is the bare call): Alpine abbc135a7d39 and Debian 37e6c80085f8 (docker run,
+# default caps and seccomp, root), and firebox run at wasm32 dynamic (thin main + libc.musl-wasm32.so.1) and wasm64 static (libc.a; #NAT).
+function	class	mechanism	source	alpine	debian	firebox-wasm32-dyn	firebox-wasm64-static
+_flush_cache	1	absent: musl defines it only where SYS_cacheflush exists (mips); wasm has no icache to flush, as Alpine aarch64 has no symbol	musl src/linux/cache.c	-=absent	-=absent	-=absent	-=absent
+cachectl	1	absent: musl defines it only where SYS_cachectl exists (mips)	musl src/linux/cache.c	-=absent	-=absent	-=absent	-=absent
+cacheflush	1	absent: as _flush_cache	musl src/linux/cache.c	-=absent	-=absent	-=absent	-=absent
+ioperm	1	absent: x86-only port I/O; musl defines it only where SYS_ioperm exists, as on Alpine aarch64	musl src/linux/ioperm.c	-=absent	-=absent	-=absent	-=absent
+iopl	1	absent: as ioperm	musl src/linux/iopl.c	-=absent	-=absent	-=absent	-=absent
+getcontext	1	absent: musl declares the ucontext functions and defines none (Alpine links fail the same way)	-	-=absent	-=present	-=absent	-=absent
+makecontext	1	absent: as getcontext	-	-=absent	-=present	-=absent	-=absent
+setcontext	1	absent: as getcontext	-	-=absent	-=present	-=absent	-=absent
+swapcontext	1	absent: as getcontext	-	-=absent	-=present	-=absent	-=absent
+ether_aton	1	musl 1.2.6 verbatim	src/network/ether.c	-=ok	-=ok	-=ok	-=ok
+ether_aton_r	1	musl 1.2.6 verbatim	src/network/ether.c	-=ok	-=ok	-=ok	-=ok
+ether_ntoa	1	musl 1.2.6 verbatim (uppercase, zero-padded; glibc differs)	src/network/ether.c	-=0A:0B:0C:0D:0E:0F	-=a:b:c:d:e:f	-=0A:0B:0C:0D:0E:0F	-=0A:0B:0C:0D:0E:0F
+ether_ntoa_r	1	musl 1.2.6 verbatim	src/network/ether.c	-=0A:0B:0C:0D:0E:0F	-=a:b:c:d:e:f	-=0A:0B:0C:0D:0E:0F	-=0A:0B:0C:0D:0E:0F
+ether_line	1	musl 1.2.6 verbatim (musl's own -1; glibc parses)	src/network/ether.c	-=ret=-1	-=ret=0	-=ret=-1	-=ret=-1
+ether_ntohost	1	musl 1.2.6 verbatim (-1, no /etc/ethers database)	src/network/ether.c	-=ret=-1	-=ret=-1	-=ret=-1	-=ret=-1
+ether_hostton	1	musl 1.2.6 verbatim (-1)	src/network/ether.c	-=ret=-1	-=ret=-1	-=ret=-1	-=ret=-1
+inet_lnaof	1	musl 1.2.6 verbatim	src/network/inet_legacy.c	-=ret=0x2010a	-=ret=0x10203	-=ret=0x2010a	-=ret=0x2010a
+inet_makeaddr	1	musl 1.2.6 verbatim	src/network/inet_legacy.c	-=ret=0x302010a	-=ret=0xa010203	-=ret=0x302010a	-=ret=0x302010a
+inet_netof	1	musl 1.2.6 verbatim	src/network/inet_legacy.c	-=ret=0x3	-=ret=0xa	-=ret=0x3	-=ret=0x3
+inet_network	1	musl 1.2.6 verbatim	src/network/inet_legacy.c	-=ret=0xa010002	-=ret=0xa0102	-=ret=0xa010002	-=ret=0xa010002
+ftw	1	musl 1.2.6 logic over nftw; the callback goes through a 4-argument trampoline, because musl's cast to nftw's type traps in wasm (indirect call type mismatch, MEASURED)	src/legacy/ftw.c	-=ok	-=ok	-=ok	-=ok
+qsort_r	1	musl 1.2.6 qsort.c verbatim (as qsort_r.c: the legacy qsort.c keeps qsort)	src/stdlib/qsort_r.c	-=ok	-=ok	-=ok	-=ok
+get_current_dir_name	1	musl 1.2.6 verbatim	src/misc/get_current_dir_name.c	-=ok	-=ok	-=ok	-=ok
+getdtablesize	1	musl 1.2.6 verbatim (getrlimit RLIMIT_NOFILE, host fd table)	src/legacy/getdtablesize.c	-=ok	-=ok	-=ok	-=ok
+eaccess	1	musl 1.2.6 verbatim (faccessat AT_EACCESS)	src/legacy/euidaccess.c	-=ok	-=ok	-=ok	-=ok
+euidaccess	1	musl 1.2.6 verbatim	src/legacy/euidaccess.c	missing=ENOENT	missing=ENOENT	missing=ENOENT	missing=ENOENT
+getusershell	1	musl 1.2.6 verbatim (/etc/shells)	src/legacy/getusershell.c	-=ok	-=ok	-=ok	-=ok
+setusershell	1	musl 1.2.6 verbatim	src/legacy/getusershell.c	-=ok	-=ok	-=ok	-=ok
+endusershell	1	musl 1.2.6 verbatim	src/legacy/getusershell.c	-=ok	-=ok	-=ok	-=ok
+endutent	1	musl 1.2.6 verbatim: musl keeps no utmp database	src/legacy/utmpx.c	-=ok	-=ok	-=ok	-=ok
+endutxent	1	musl 1.2.6 verbatim	src/legacy/utmpx.c	-=ok	-=ok	-=ok	-=ok
+getutent	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+getutid	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+getutline	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+getutxent	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+getutxid	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+getutxline	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+pututline	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+pututxline	1	musl 1.2.6 verbatim (NULL)	src/legacy/utmpx.c	-=null	-=null	-=null	-=null
+setutent	1	musl 1.2.6 verbatim	src/legacy/utmpx.c	-=ok	-=ok	-=ok	-=ok
+setutxent	1	musl 1.2.6 verbatim	src/legacy/utmpx.c	-=ok	-=ok	-=ok	-=ok
+updwtmp	1	musl 1.2.6 verbatim (writes nothing)	src/legacy/utmpx.c	-=nofile	-=nofile	-=nofile	-=nofile
+updwtmpx	1	musl 1.2.6 verbatim (writes nothing)	src/legacy/utmpx.c	-=nofile	-=nofile	-=nofile	-=nofile
+utmpname	1	musl 1.2.6 verbatim (-1 ENOTSUP)	src/legacy/utmpx.c	-=EOPNOTSUPP	-=ret=0	-=EOPNOTSUPP	-=EOPNOTSUPP
+utmpxname	1	musl 1.2.6 verbatim (-1 ENOTSUP)	src/legacy/utmpx.c	-=EOPNOTSUPP	-=ret=0	-=EOPNOTSUPP	-=EOPNOTSUPP
+lockf	1	musl 1.2.6 verbatim over fcntl locks (fd_lock_range); conflict seen from a second process	src/misc/lockf.c	-=ok;conflict=EACCES;unlock=ok	-=ok;conflict=EACCES;unlock=ok	-=ok;conflict=EACCES;unlock=ok	-=ok;conflict=EACCES;unlock=ok
+memalign	1	musl 1.2.6 verbatim (aligned_alloc, dlmalloc)	src/malloc/memalign.c	-=ok	-=ok	-=ok	-=ok
+valloc	1	musl 1.2.6 verbatim (memalign(PAGE_SIZE))	src/legacy/valloc.c	-=ok	-=ok	-=ok	-=ok
+ulimit	1	musl 1.2.6 verbatim; on wasm32 UL_GETFSIZE of an unlimited RLIMIT_FSIZE wraps to -1 with errno 0, as musl does on every ILP32 arch (wasm64: ok)	src/legacy/ulimit.c	-=ok	-=ok	-=ret=-1(ilp32-musl)	-=ok
+nice	1	musl 1.2.6 verbatim over getpriority/setpriority (nice(0) ok; any change ENOSYS, see setpriority)	src/unistd/nice.c	zero=ret=0;-=ok	zero=ret=0;-=ok	zero=ret=0;-=ENOSYS	zero=ret=0;-=ENOSYS
+getloadavg	1	musl 1.2.6 verbatim over sysinfo (host load, #25D)	src/legacy/getloadavg.c	-=ok	-=ok	-=ok	-=ok
+futimes	1	musl 1.2.6 verbatim (futimens)	src/legacy/futimes.c	-=ok	-=ok	-=ok	-=ok
+lutimes	1	musl 1.2.6 verbatim (utimensat AT_SYMLINK_NOFOLLOW)	src/legacy/lutimes.c	-=ok	-=ok	-=ok	-=ok
+adjtime	1	musl 1.2.6 verbatim over adjtimex (read ok, set EPERM as Docker)	src/linux/adjtime.c	read=ok;set=EPERM	read=ok;set=EPERM	read=ok;set=EPERM	read=ok;set=EPERM
+stime	1	musl 1.2.6 verbatim over settimeofday (EPERM from the host clock_time_set, as Docker)	src/linux/stime.c	-=EPERM	-=absent	-=EPERM	-=EPERM
+settimeofday	1	musl 1.2.6 verbatim over clock_settime	src/linux/settimeofday.c	null=ret=0;-=EPERM	null=skip;-=EPERM	null=ret=0;-=EPERM	null=ret=0;-=EPERM
+brk	1	musl 1.2.6 verbatim (always ENOMEM)	src/linux/brk.c	-=ENOMEM	-=ret=0	-=ENOMEM	-=ENOMEM
+login_tty	1	musl 1.2.6 verbatim (setsid, TIOCSCTTY, dup2)	src/misc/login_tty.c	notty=ENOTTY	notty=ENOTTY	notty=ENOTTY	notty=ENOTTY
+openpty	1	musl 1.2.6 verbatim; ENOENT: the VFS has no /dev/ptmx (a host pty device is the class-4 remainder)	src/misc/openpty.c	-=ok	-=ok	-=ENOENT	-=ENOENT
+forkpty	1	musl 1.2.6 verbatim; ENOENT from openpty, as above	src/misc/forkpty.c	-=ok	-=ok	-=ENOENT	-=ENOENT
+posix_openpt	1	musl 1.2.6 verbatim; ENOENT (no /dev/ptmx), as above	src/misc/pty.c	-=ok	-=ok	-=ENOENT	-=ENOENT
+grantpt	1	musl 1.2.6 verbatim (returns 0)	src/misc/pty.c	-=ok;notpty=ret=0	-=ok;notpty=EINVAL	notpty=ret=0	notpty=ret=0
+unlockpt	1	musl 1.2.6 verbatim (ioctl TIOCSPTLCK)	src/misc/pty.c	-=ok;notpty=ENOTTY	-=ok;notpty=EINVAL	notpty=ENOTTY	notpty=ENOTTY
+ptsname	1	musl 1.2.6 verbatim	src/misc/ptsname.c	-=ok;notpty=ENOTTY	-=ok;notpty=ENOTTY	notpty=ENOTTY	notpty=ENOTTY
+ptsname_r	1	musl 1.2.6, with __syscall(SYS_ioctl) spelled ioctl() (no raw syscall layer)	src/misc/pty.c	-=ok;notpty=ENOTTY	-=ok;notpty=ENOTTY	notpty=ENOTTY	notpty=ENOTTY
+sockatmark	4	musl 1.2.6 verbatim (ioctl SIOCATMARK); the host fd_ioctl does not implement SIOCATMARK, so a socket answers ENOTTY where Linux answers 0 or 1: needs the host request	src/network/sockatmark.c	unix=ret=0;tcp=ret=0;file=ENOTTY	unix=ret=0;tcp=ret=0;file=ENOTTY	unix=ENOTTY;tcp=ENOTTY;file=ENOTTY	unix=ENOTTY;tcp=ENOTTY;file=ENOTTY
+issetugid	2	0: proc_exec always runs with the caller's credentials, so AT_SECURE cannot arise (musl reads libc.secure, absent from this tree's struct __libc)	src/misc/issetugid.c	-=ret=0	-=absent	-=ret=0	-=ret=0
+tempnam	2	musl 1.2.6 with the SYS_readlink probe spelled readlink() (path_readlink)	src/stdio/tempnam.c	-=ok	-=ok	-=ok	-=ok
+readdir_r	2	readdir() plus a field copy under one lock (cloudlibc DIR has no lock and no d_reclen)	src/dirent/readdir_r.c	-=ok	-=ok	-=ok	-=ok
+getdents	2	fd_readdir, cookie = the directory fd's host-kept seek position (MEASURED: stored, dup-shared); linux_dirent64 records	src/linux/getdents.c	-=ok	-=ok	-=ok	-=ok
+posix_getdents	2	as getdents; flags other than 0 are EOPNOTSUPP (musl 1.2.6, MEASURED)	src/linux/getdents.c	small=ok;flags=EOPNOTSUPP;tiny=ret>=0;notdir=ENOTDIR	-=absent	small=ok;flags=EOPNOTSUPP;tiny=ret>=0;notdir=ENOTDIR	small=ok;flags=EOPNOTSUPP;tiny=ret>=0;notdir=ENOTDIR
+fallocate	2	mode 0 is posix_fallocate (fd_allocate); every other mode EOPNOTSUPP (a filesystem without that mode); vfs_fallocate's checks	src/linux/fallocate.c	-=ok;keep_size=ok;badlen=EINVAL;pipe=ESPIPE;rdonly=EBADF	-=ok;keep_size=ok;badlen=EINVAL;pipe=ESPIPE;rdonly=EBADF	-=ok;keep_size=EOPNOTSUPP;badlen=EINVAL;pipe=ESPIPE;rdonly=EBADF	-=ok;keep_size=EOPNOTSUPP;badlen=EINVAL;pipe=ESPIPE;rdonly=EBADF
+readahead	2	posix_fadvise(WILLNEED) (fd_advise) behind Linux's EBADF/EINVAL checks; the effect is page cache only	src/linux/readahead.c	-=ret=0;pipe=EINVAL	-=ret=0;pipe=EINVAL	-=ret=0;pipe=EINVAL	-=ret=0;pipe=EINVAL
+sync_file_range	2	fdatasync (a superset of the range) behind Linux's checks; flags 0 is the no-op	src/linux/sync_file_range.c	-=ret=0;flags=EINVAL;pipe=ESPIPE	-=ret=0;flags=EINVAL;pipe=ESPIPE	-=ret=0;flags=EINVAL;pipe=ESPIPE	-=ret=0;flags=EINVAL;pipe=ESPIPE
+sync	2	fsync on every open descriptor (fd_sync); data written through already-closed descriptors is in the host page cache, a host-wide sync import is the class-4 remainder	src/unistd/sync.c	-=ok	-=ok	-=ok	-=ok
+syncfs	2	EBADF check, then sync()	src/unistd/sync.c	-=ret=0;badfd=EBADF	-=ret=0;badfd=EBADF	-=ret=0;badfd=EBADF	-=ret=0;badfd=EBADF
+splice	2	copy through libc memory over read/pread/write/pwrite with Linux's argument checks; a would-block destination is waited on so read bytes are not dropped; one chunk per call	src/linux/splice.c	pipe_to_file=ok;file_to_pipe=ok;nonblock_empty=EAGAIN;no_pipe=EINVAL;off_on_pipe=ESPIPE	pipe_to_file=ok;file_to_pipe=ok;nonblock_empty=EAGAIN;no_pipe=EINVAL;off_on_pipe=ESPIPE	pipe_to_file=ok;file_to_pipe=ok;nonblock_empty=EAGAIN;no_pipe=EINVAL;off_on_pipe=ESPIPE	pipe_to_file=ok;file_to_pipe=ok;nonblock_empty=EAGAIN;no_pipe=EINVAL;off_on_pipe=ESPIPE
+vmsplice	2	writev/readv on the pipe end it names	src/linux/splice.c	-=ok;not_pipe=EBADF	-=ok;not_pipe=EBADF	-=ok;not_pipe=EBADF	-=ok;not_pipe=EBADF
+preadv2	2	preadv/readv; RWF_HIPRI ignored; RWF_NOWAIT and unknown flags EOPNOTSUPP	src/linux/preadv2.c	-=ok;curpos=ok	-=ok;curpos=ok	-=ok;curpos=ok	-=ok;curpos=ok
+pwritev2	2	pwritev/writev; RWF_DSYNC/RWF_SYNC by fdatasync/fsync after; RWF_NOWAIT, RWF_APPEND, RWF_NOAPPEND and unknown flags EOPNOTSUPP	src/linux/preadv2.c	-=ok;dsync=ok;nowait=EOPNOTSUPP;badflag=EOPNOTSUPP	-=ok;dsync=ok;nowait=EOPNOTSUPP;badflag=EOPNOTSUPP	-=ok;dsync=ok;nowait=EOPNOTSUPP;badflag=EOPNOTSUPP	-=ok;dsync=ok;nowait=EOPNOTSUPP;badflag=EOPNOTSUPP
+renameat2	2	flags 0 is renameat; NOREPLACE/EXCHANGE/WHITEOUT are EINVAL (a filesystem without the flag) after the ENOENT/EEXIST checks	src/linux/renameat2.c	-=ok;noreplace_exists=EEXIST;noreplace=ok;badflags=EINVAL	-=ok;noreplace_exists=EEXIST;noreplace=ok;badflags=EINVAL	-=ok;noreplace_exists=EEXIST;noreplace=EINVAL;badflags=EINVAL	-=ok;noreplace_exists=EEXIST;noreplace=EINVAL;badflags=EINVAL
+waitid	2	waitpid (proc_join) for WEXITED/WSTOPPED/WNOHANG and P_PID/P_PGID/P_ALL; WNOWAIT, WCONTINUED and P_PIDFD are EINVAL	src/process/waitid.c	-=ok;wnohang=ok;wnowait=ok;nochild=ECHILD;nooptions=EINVAL	-=ok;wnohang=ok;wnowait=ok;nochild=ECHILD;nooptions=EINVAL	-=ok;wnohang=ok;wnowait=EINVAL;nochild=ECHILD;nooptions=EINVAL	-=ok;wnohang=ok;wnowait=EINVAL;nochild=ECHILD;nooptions=EINVAL
+getpriority	2	0 for any existing target (kill(who,0) / kill(-who,0)); ESRCH, EINVAL as Linux	src/misc/getpriority.c	-=ret=0;nosuch=ESRCH;badwhich=EINVAL	-=ret=0;nosuch=ESRCH;badwhich=EINVAL	-=ret=0;nosuch=ESRCH;badwhich=EINVAL	-=ret=0;nosuch=ESRCH;badwhich=EINVAL
+prlimit	2	the calling process: getrlimit then setrlimit; another existing pid ENOSYS (its limits live in that process)	src/linux/prlimit.c	get=ok;set=ok;inverted=EINVAL;nosuch=ESRCH;other=ok	get=ok;set=ok;inverted=EINVAL;nosuch=ESRCH;other=ok	get=ok;set=ok;inverted=EINVAL;nosuch=ESRCH;other=ENOSYS	get=ok;set=ok;inverted=EINVAL;nosuch=ESRCH;other=ENOSYS
+pthread_getname_np	2	the host's /proc/self/comm: no thread can be renamed, so every thread's name is the process's	src/thread/pthread_getname_np.c	-=ok;short=ERANGE;pthread_setname_np=ok;pthread_setname_np.long=ERANGE	-=ok;short=ERANGE;pthread_setname_np=ok;pthread_setname_np.long=ERANGE	-=ok;short=ERANGE;pthread_setname_np=EINVAL;pthread_setname_np.long=ERANGE	-=ok;short=ERANGE;pthread_setname_np=EINVAL;pthread_setname_np.long=ERANGE
+setfsuid	2	returns the euid and changes nothing: setfsuid's own failure report (the value read back is unchanged)	src/linux/setfsuid.c	-=changed	-=changed	-=unchanged	-=unchanged
+setfsgid	2	as setfsuid, with the egid	src/linux/setfsuid.c	-=changed	-=changed	-=unchanged	-=unchanged
+prctl	3	PR_GET_NAME (host comm), PR_SET_NAME to the current name, PR_GET_PDEATHSIG 0, PR_SET_PDEATHSIG 0; every other operation EINVAL, Linux's answer for an operation it lacks	src/linux/prctl.c	get_name=ok;get_pdeathsig=ret=0;set_pdeathsig0=ok;unknown=EINVAL;set_name=ok;set_pdeathsig=ok	get_name=ok;get_pdeathsig=ret=0;set_pdeathsig0=ok;unknown=EINVAL;set_name=ok;set_pdeathsig=ok	get_name=ok;get_pdeathsig=ret=0;set_pdeathsig0=ok;unknown=EINVAL;set_name=EINVAL;set_pdeathsig=EINVAL	get_name=ok;get_pdeathsig=ret=0;set_pdeathsig0=ok;unknown=EINVAL;set_name=EINVAL;set_pdeathsig=EINVAL
+personality	3	query and PER_LINUX return PER_LINUX; any other persona EINVAL (would have to survive execve)	src/linux/personality.c	query=ret=0;linux=ret=0;set=EPERM	query=ret=0;linux=ret=0;set=EPERM	query=ret=0;linux=ret=0;set=EINVAL	query=ret=0;linux=ret=0;set=EINVAL
+getxattr	3	EOPNOTSUPP after the lookup: Linux on a filesystem without xattr support (user.* on non-regular files ENODATA, trusted.* ENODATA)	src/linux/xattr.c	unset=ENODATA;missing=ENOENT;longname=ERANGE	unset=ENODATA;missing=ENOENT;longname=ERANGE	unset=EOPNOTSUPP;missing=ENOENT;longname=ERANGE	unset=EOPNOTSUPP;missing=ENOENT;longname=ERANGE
+lgetxattr	3	as getxattr, without following	src/linux/xattr.c	-=ENODATA	-=ENODATA	-=ENODATA	-=ENODATA
+fgetxattr	3	as getxattr, EBADF first	src/linux/xattr.c	-=ENODATA;badfd=EBADF	-=ENODATA;badfd=EBADF	-=EOPNOTSUPP;badfd=EBADF	-=EOPNOTSUPP;badfd=EBADF
+listxattr	3	0, the length of the empty list, after the lookup	src/linux/xattr.c	fresh=ret=0;missing=ENOENT	fresh=ret=0;missing=ENOENT	fresh=ret=0;missing=ENOENT	fresh=ret=0;missing=ENOENT
+llistxattr	3	as listxattr	src/linux/xattr.c	-=ret>=0	-=ret>=0	-=ret>=0	-=ret>=0
+flistxattr	3	as listxattr	src/linux/xattr.c	-=ret>=0	-=ret>=0	-=ret>=0	-=ret>=0
+setxattr	3	EINVAL/ERANGE/E2BIG checks, lookup, then EOPNOTSUPP (user.* on non-regular and trusted.* EPERM)	src/linux/xattr.c	-=ok;badflags=EINVAL	-=ok;badflags=EINVAL	-=EOPNOTSUPP;badflags=EINVAL	-=EOPNOTSUPP;badflags=EINVAL
+lsetxattr	3	as setxattr	src/linux/xattr.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+fsetxattr	3	as setxattr	src/linux/xattr.c	-=ok	-=ok	-=EOPNOTSUPP	-=EOPNOTSUPP
+removexattr	3	as getxattr, writes EPERM where setxattr's do	src/linux/xattr.c	-=ENODATA	-=ENODATA	-=EOPNOTSUPP	-=EOPNOTSUPP
+lremovexattr	3	as removexattr	src/linux/xattr.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+fremovexattr	3	as removexattr	src/linux/xattr.c	-=ENODATA	-=ENODATA	-=EOPNOTSUPP	-=EOPNOTSUPP
+mount	3	EPERM: no process holds CAP_SYS_ADMIN (decided before target and flags, MEASURED on both references)	src/linux/mount.c	-=EPERM;notarget=EPERM	-=EPERM;notarget=EPERM	-=EPERM;notarget=EPERM	-=EPERM;notarget=EPERM
+umount	3	EPERM, as mount	src/linux/mount.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+umount2	3	EPERM, as mount	src/linux/mount.c	badflags=EPERM;-=EPERM	badflags=EPERM;-=EPERM	badflags=EPERM;-=EPERM	badflags=EPERM;-=EPERM
+swapon	3	EPERM (CAP_SYS_ADMIN); unknown flags EINVAL first	src/linux/swap.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+swapoff	3	EPERM	src/linux/swap.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+reboot	3	EPERM (CAP_SYS_BOOT)	src/linux/reboot.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+sethostname	3	EPERM (CAP_SYS_ADMIN; the host owns the node name)	src/linux/sethostname.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+setdomainname	3	EPERM	src/linux/sethostname.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+acct	3	EPERM (CAP_SYS_PACCT)	src/unistd/acct.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+vhangup	3	EPERM (CAP_SYS_TTY_CONFIG)	src/linux/vhangup.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+klogctl	3	EPERM (no readable kernel log; dmesg_restrict semantics)	src/linux/klogctl.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+name_to_handle_at	3	EINVAL for flags, lookup, then EOPNOTSUPP (no export operations; MEASURED identical on both references)	src/linux/name_to_handle_at.c	-=EOPNOTSUPP;missing=ENOENT	-=EOPNOTSUPP;missing=ENOENT	-=EOPNOTSUPP;missing=ENOENT	-=EOPNOTSUPP;missing=ENOENT
+open_by_handle_at	3	EPERM (CAP_DAC_READ_SEARCH)	src/linux/name_to_handle_at.c	-=EPERM	-=EPERM	-=EPERM	-=EPERM
+ptrace	3	EPERM for every request (no tracer interface; ptrace_scope 3 semantics)	src/linux/ptrace.c	traceme=ok	traceme=ok	traceme=EPERM	traceme=EPERM
+quotactl	3	ENOSYS (no quotas; CONFIG_QUOTACTL=n)	src/linux/quotactl.c	-=EPERM	-=EPERM	-=ENOSYS	-=ENOSYS
+membarrier	3	ENOSYS for every command (no cross-thread barrier in wasm; CONFIG_MEMBARRIER=n)	src/linux/membarrier.c	-=ret>=0	-=absent	-=ENOSYS	-=ENOSYS
+fanotify_init	3	ENOSYS (no filesystem-event source; CONFIG_FANOTIFY=n)	src/linux/fanotify.c	-=EPERM	-=EPERM	-=ENOSYS	-=ENOSYS
+fanotify_mark	3	ENOSYS	src/linux/fanotify.c	-=EBADF	-=EBADF	-=ENOSYS	-=ENOSYS
+backtrace	3	0 frames (approved, PLAN r3 decision 4); backtrace_symbols/_fd format "[%p]"; glibc <execinfo.h> added to the installed headers	src/misc/execinfo.c	-=absent	-=frames;_symbols=ok;_symbols_fd=ok	-=ret=0;_symbols=ok;_symbols_fd=ok	-=ret=0;_symbols=ok;_symbols_fd=ok
+setpriority	4	setting the current value (0) succeeds; any other value ENOSYS: needs a host process priority	src/misc/getpriority.c	same=ok;-=ok	same=ok;-=ok	same=ok;-=ENOSYS	same=ok;-=ENOSYS
+chroot	4	ENOSYS: needs the host VFS to re-root resolution for a process and its descendants	src/linux/chroot.c	missing=ENOENT;-=ok	missing=ENOENT;-=ok	missing=ENOSYS;-=ENOSYS	missing=ENOSYS;-=ENOSYS
+inotify_init	4	ENOSYS: needs a host filesystem-event source	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+inotify_init1	4	ENOSYS, as inotify_init	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+inotify_add_watch	4	ENOSYS	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+inotify_rm_watch	4	ENOSYS	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+signalfd	4	ENOSYS: needs host pending-signal delivery through a descriptor	src/linux/signalfd.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+statfs	4	ENOSYS: needs a host filesystem-statistics import (f_type and live capacity); statvfs's synthetic volume is a separate pre-#B16 decision	src/stat/statfs.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+fstatfs	4	ENOSYS, as statfs	src/stat/statfs.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+msgget	4	ENOSYS: needs a host SysV message-queue namespace (the host has sysv_sem_* only)	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+msgctl	4	ENOSYS	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+msgrcv	4	ENOSYS	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+msgsnd	4	ENOSYS	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+shmget	4	ENOSYS: needs host SysV segments with key namespace and attach lifecycle	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+shmat	4	ENOSYS ((void *)-1)	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+shmdt	4	ENOSYS	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+shmctl	4	ENOSYS	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+tee	4	ENOSYS: needs a host pipe peek	src/linux/tee.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+dl_iterate_phdr	4	NOT DEFINED: no host import enumerates loaded modules (pinned wasmer 1f90134e2 has dlopen/dlsym/dl_invalid_handle only) and libc never sees the modules the loader places before _start, so any list it built would be incomplete, and the callback has no errno channel	-	-=present	-=present	-=absent	-=absent
+syscall	L5f	L5f's slice (syscall() by number)	-	-=present	-=present	-=absent	-=absent
+gettid	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
+getauxval	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
+statx	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
+copy_file_range	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
