@@ -132,8 +132,8 @@ inotify_init1	4	ENOSYS, as inotify_init	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-
 inotify_add_watch	4	ENOSYS	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 inotify_rm_watch	4	ENOSYS	src/linux/inotify.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 signalfd	4	ENOSYS: needs host pending-signal delivery through a descriptor	src/linux/signalfd.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
-statfs	4	ENOSYS: needs a host filesystem-statistics import (f_type and live capacity); statvfs's synthetic volume is a separate pre-#B16 decision	src/stat/statfs.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
-fstatfs	4	ENOSYS, as statfs	src/stat/statfs.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+statfs	2	the path_statfs import (#7VA): the serving filesystem's Linux magic and measured capacity; statvfs/fstatvfs derive from the same answer	cloudlibc sys/stat/statvfs.c	-=ok	-=ok	-=ok	-=ok
+fstatfs	2	path_statfs with an empty path, as AT_EMPTY_PATH (#7VA)	cloudlibc sys/stat/statvfs.c	-=ok	-=ok	-=ok	-=ok
 msgget	4	ENOSYS: needs a host SysV message-queue namespace (the host has sysv_sem_* only)	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 msgctl	4	ENOSYS	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 msgrcv	4	ENOSYS	src/ipc/msg.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
