@@ -311,6 +311,17 @@ int __wasilibc_find_relpath_alloc(
     size_t *relative_buf_len,
     int can_realloc
 ) {
+    // An empty pathname names nothing: ENOENT, as Linux resolves it (POSIX
+    // 4.13), unless the caller's own AT_EMPTY_PATH handling took it first
+    // (fstatat, linkat, statx). make_absolute below would otherwise turn ""
+    // into the cwd, and every path call built on this helper would act on
+    // the cwd instead of failing: open("") opened it, chmod("") changed it,
+    // rmdir("") removed it (firebox#B67 probe, MEASURED against Alpine).
+    if (path[0] == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+
     // First, make our path absolute taking the cwd into account. `rel` below
     // points into it, so it lives until `rel` has been copied out.
     char inline_buf[MAKE_ABSOLUTE_INLINE];
