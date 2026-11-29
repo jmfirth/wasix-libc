@@ -31,12 +31,15 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <link.h>
 #include <malloc.h>
 #include <netinet/ether.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pty.h>
+#include <resolv.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -209,6 +212,9 @@ int pthread_setname_np(pthread_t t, const char *n) { return 0; }
 ssize_t splice(int a, off_t *b, int c, off_t *d, size_t len, unsigned f) { return len; }
 int setpriority(int w, id_t who, int p) { return 0; }
 int sethostname(const char *n, size_t l) { return 0; }
+ssize_t process_vm_readv(pid_t p, const struct iovec *l, unsigned long ln, const struct iovec *r, unsigned long rn, unsigned long f) { return 3; }
+int recvmmsg(int fd, struct mmsghdr *v, unsigned n, unsigned f, struct timespec *t) { return 2; }
+int ppoll(struct pollfd *f, nfds_t n, const struct timespec *t, const sigset_t *m) { return 0; }
 #endif
 
 /* ---- absent by design, or another slice's ---------------------------- */
@@ -228,7 +234,6 @@ static void rows_presence(void)
 	row_presence("setcontext");
 	row_presence("swapcontext");
 	/* class 4: needs a host module list. */
-	row_presence("dl_iterate_phdr");
 	/* L5f's slice (syscall() and the functions its numbers reach). */
 	row_presence("syscall");
 	row_presence("gettid");
@@ -1031,6 +1036,144 @@ static void rows_privileged(void)
 	FAIL_OR("adjtime.set", r, out("adjtime.set", "ok"));
 }
 
+/* ---- firebox#S7K: functions real crates link -------------------------- */
+
+static int clone_fn(void *a) { return *(int *)a; }
+static int phdr_seen;
+static int phdr_cb(struct dl_phdr_info *i, size_t size, void *d)
+{
+	(void)i;
+	(void)d;
+	if (size < sizeof *i) return -1;
+	phdr_seen++;
+	return 0;
+}
+static volatile sig_atomic_t s7k_usr1;
+static void s7k_on_usr1(int s) { (void)s; s7k_usr1 = 1; }
+
+static void rows_s7k(void)
+{
+	long r;
+	errno = 0;
+	r = unshare(0);
+	FAIL_OR("unshare.none", r, out("unshare.none", "ok"));
+	errno = 0;
+	r = unshare(CLONE_NEWNS);
+	FAIL_OR("unshare.newns", r, out("unshare.newns", "ok"));
+	errno = 0;
+	r = unshare(1);
+	FAIL_OR("unshare.badbit", r, out("unshare.badbit", "FALSE-SUCCESS"));
+	errno = 0;
+	r = setns(-1, 0);
+	FAIL_OR("setns.badf", r, out("setns.badf", "FALSE-SUCCESS"));
+	int fd = open(dir, O_RDONLY | O_DIRECTORY);
+	errno = 0;
+	r = setns(fd, 0);
+	FAIL_OR("setns.notns", r, out("setns.notns", "FALSE-SUCCESS"));
+	close(fd);
+
+	int sv[2];
+	socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+	char a1[] = "aa", a2[] = "bbb";
+	struct iovec i1 = { a1, 2 }, i2 = { a2, 3 };
+	struct mmsghdr o[2];
+	memset(o, 0, sizeof o);
+	o[0].msg_hdr.msg_iov = &i1; o[0].msg_hdr.msg_iovlen = 1;
+	o[1].msg_hdr.msg_iov = &i2; o[1].msg_hdr.msg_iovlen = 1;
+	errno = 0;
+	r = sendmmsg(sv[0], o, 2, 0);
+	FAIL_OR("sendmmsg", r, VERIFY("sendmmsg", r == 2 && o[0].msg_len == 2 && o[1].msg_len == 3, "r=%ld", r));
+	char b1[8] = {0}, b2[8] = {0};
+	struct iovec j1 = { b1, 8 }, j2 = { b2, 8 }, j3 = { b2, 8 };
+	struct mmsghdr in[3];
+	memset(in, 0, sizeof in);
+	in[0].msg_hdr.msg_iov = &j1; in[0].msg_hdr.msg_iovlen = 1;
+	in[1].msg_hdr.msg_iov = &j2; in[1].msg_hdr.msg_iovlen = 1;
+	in[2].msg_hdr.msg_iov = &j3; in[2].msg_hdr.msg_iovlen = 1;
+	errno = 0;
+	r = recvmmsg(sv[1], in, 3, MSG_WAITFORONE, 0);
+	FAIL_OR("recvmmsg.waitforone", r, VERIFY("recvmmsg.waitforone",
+		r == 2 && !strcmp(b1, "aa") && !strcmp(b2, "bbb") && in[1].msg_len == 3, "r=%ld", r));
+	errno = 0;
+	r = recvmmsg(sv[1], in, 1, MSG_DONTWAIT, 0);
+	FAIL_OR("recvmmsg.empty", r, out("recvmmsg.empty", "FALSE-SUCCESS"));
+	close(sv[0]);
+	close(sv[1]);
+
+	static char stk[16384];
+	int code = 5;
+	errno = 0;
+	pid_t p = clone(clone_fn, stk + sizeof stk, SIGCHLD, &code);
+	int st = 0;
+	FAIL_OR("clone.fork", p, VERIFY("clone.fork",
+		waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 5, "status %#x", st));
+	errno = 0;
+	r = clone(clone_fn, stk + sizeof stk, SIGCHLD | CLONE_NEWPID, &code);
+	if (r > 0) waitpid((pid_t)r, 0, 0);
+	FAIL_OR("clone.newpid", r, out("clone.newpid", "ok"));
+	errno = 0;
+	r = clone(clone_fn, stk + sizeof stk, CLONE_VM | CLONE_THREAD | CLONE_SIGHAND, &code);
+	FAIL_OR("clone.thread", r, out("clone.thread", "ok"));
+
+	errno = 0;
+	r = memfd_create("lo", MFD_CLOEXEC);
+	FAIL_OR("memfd_create", r, (out("memfd_create", "ok"), close((int)r)));
+	void *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	errno = 0;
+	r = mlock2(m, 4096, MLOCK_ONFAULT);
+	FAIL_OR("mlock2.onfault", r, out("mlock2.onfault", "ok"));
+	errno = 0;
+	r = mlock2(m, 4096, 4);
+	FAIL_OR("mlock2.badflag", r, out("mlock2.badflag", "FALSE-SUCCESS"));
+	errno = 0;
+	r = remap_file_pages(m, 4096, 0, 0, 0);
+	FAIL_OR("remap_file_pages", r, out("remap_file_pages", "ok"));
+	munmap(m, 8192);
+
+	int pp[2];
+	pipe(pp);
+	struct pollfd pf = { pp[0], POLLIN, 0 };
+	struct timespec t20 = { 0, 20000000 };
+	errno = 0;
+	r = ppoll(&pf, 1, &t20, 0);
+	FAIL_OR("ppoll.timeout", r, VERIFY("ppoll.timeout", r == 0 && t20.tv_nsec == 20000000, "r=%ld", r));
+	/* A pending signal the mask unblocks interrupts the wait (its point). */
+	signal(SIGUSR1, s7k_on_usr1);
+	sigset_t blk, empty, now;
+	sigemptyset(&blk);
+	sigaddset(&blk, SIGUSR1);
+	sigemptyset(&empty);
+	sigprocmask(SIG_BLOCK, &blk, 0);
+	raise(SIGUSR1);
+	struct timespec t1 = { 1, 0 };
+	errno = 0;
+	r = ppoll(&pf, 1, &t1, &empty);
+	sigprocmask(SIG_BLOCK, 0, &now);
+	if (r < 0 && errno == EINTR)
+		VERIFY("ppoll.mask", s7k_usr1 && sigismember(&now, SIGUSR1), "handler %d", (int)s7k_usr1);
+	else
+		FAIL_OR("ppoll.mask", r, false_success("ppoll.mask", "r=%ld", r));
+	sigprocmask(SIG_UNBLOCK, &blk, 0);
+	signal(SIGUSR1, SIG_DFL);
+	close(pp[0]);
+	close(pp[1]);
+
+	char dst[8] = {0}, src[] = "xyz";
+	struct iovec l = { dst, 3 }, rv = { src, 3 };
+	errno = 0;
+	r = process_vm_readv(getpid(), &l, 1, &rv, 1, 0);
+	FAIL_OR("process_vm_readv.self", r, VERIFY("process_vm_readv.self", r == 3 && !strcmp(dst, "xyz"), "r=%ld", r));
+	errno = 0;
+	r = process_vm_writev(999999, &l, 1, &rv, 1, 0);
+	FAIL_OR("process_vm_writev.missing", r, out("process_vm_writev.missing", "FALSE-SUCCESS"));
+
+	errno = 0;
+	r = res_init();
+	FAIL_OR("res_init", r, out("res_init", "ok"));
+	r = dl_iterate_phdr(phdr_cb, 0);
+	VERIFY("dl_iterate_phdr", r == 0 && phdr_seen >= 1, "r=%ld seen=%d", r, phdr_seen);
+}
+
 static void child_chroot(void)
 {
 	errno = 0;
@@ -1265,6 +1408,7 @@ int main(int argc, char **argv)
 	rows_privileged();
 	rows_absent_kernel();
 	rows_pty();
+	rows_s7k();
 	rows_backtrace();
 	printf("# %d failed\n", failures);
 	return failures;

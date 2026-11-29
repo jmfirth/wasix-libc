@@ -143,9 +143,24 @@ shmat	4	ENOSYS ((void *)-1)	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 shmdt	4	ENOSYS	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 shmctl	4	ENOSYS	src/ipc/shm.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
 tee	4	ENOSYS: needs a host pipe peek	src/linux/tee.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
-dl_iterate_phdr	4	NOT DEFINED: no host import enumerates loaded modules (pinned wasmer 1f90134e2 has dlopen/dlsym/dl_invalid_handle only) and libc never sees the modules the loader places before _start, so any list it built would be incomplete, and the callback has no errno channel	-	-=present	-=present	-=absent	-=absent
+dl_iterate_phdr	4	firebox#S7K: the main program only, at address 0 with no program headers (a wasm module has none), until a host import lists the loaded modules (#HYF); libc never sees the modules the loader places before _start	src/linux/dl_iterate_phdr.c	-=ok	-=ok	-=ok	-=ok
 syscall	L5f	L5f's slice (syscall() by number)	-	-=present	-=present	-=absent	-=absent
 gettid	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
 getauxval	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
 statx	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
 copy_file_range	L5f	L5f's slice	-	-=present	-=present	-=absent	-=absent
+# firebox#S7K: functions real crates link (rustix all-apis, coreutils, cargo, OpenSSL bss_dgram, CPython). Docker's default seccomp
+# answers EPERM for unshare and setns whatever the arguments; the kernel's own answers (seccomp=unconfined) are unshare none=ok,
+# badbit=EINVAL and setns badf=EBADF, notns=EINVAL, which firebox gives.
+unshare	3	0 when nothing changes for a single-threaded caller; EPERM for a namespace (no CAP_SYS_ADMIN, as a default container); EINVAL for unknown bits; ENOSYS for unsharing the files or fs of a multi-threaded caller	src/linux/unshare.c	none=EPERM;newns=EPERM;badbit=EPERM	none=EPERM;newns=EPERM;badbit=EPERM	none=ok;newns=EPERM;badbit=EINVAL	none=ok;newns=EPERM;badbit=EINVAL
+setns	3	EBADF for a closed fd, else EINVAL: no descriptor refers to a namespace	src/linux/setns.c	badf=EPERM;notns=EPERM	badf=EPERM;notns=EPERM	badf=EBADF;notns=EINVAL	badf=EBADF;notns=EINVAL
+sendmmsg	2	one sendmsg per message, musl's 64-bit arm	src/network/sendmmsg.c	-=ok	-=ok	-=ok	-=ok
+recvmmsg	2	one recvmsg per message; MSG_WAITFORONE and the after-each-message timeout as Linux	src/network/recvmmsg.c	waitforone=ok;empty=EAGAIN	waitforone=ok;empty=EAGAIN	waitforone=ok;empty=EAGAIN	waitforone=ok;empty=EAGAIN
+clone	3	fork with fn(arg) in the child for SIGCHLD and no shared state (fork's per-artifact limit applies: a PIE main is EOPNOTSUPP, gotcha 22); EPERM for a namespace; ENOSYS for a thread or shared memory, files or fs	src/linux/clone.c	fork=ok;newpid=EPERM;thread=EINVAL	fork=ok;newpid=EPERM;thread=ok	fork=EOPNOTSUPP;newpid=EPERM;thread=ENOSYS	fork=EOPNOTSUPP;newpid=EPERM;thread=ENOSYS
+memfd_create	4	ENOSYS: needs a host anonymous sealable file	src/linux/memfd_create.c	-=ok	-=ok	-=ENOSYS	-=ENOSYS
+mlock2	2	mlock() for MLOCK_ONFAULT (memory is never paged out); EINVAL for other flags	src/linux/mlock2.c	onfault=ok;badflag=EINVAL	onfault=ok;badflag=EINVAL	onfault=ok;badflag=EINVAL	onfault=ok;badflag=EINVAL
+remap_file_pages	4	ENOSYS: no nonlinear-mapping capability to emulate it with	src/linux/remap_file_pages.c	-=EINVAL	-=EINVAL	-=ENOSYS	-=ENOSYS
+ppoll	2	poll() under the caller's mask, EINTR when a handler runs as the mask is installed	src/linux/ppoll.c	timeout=ok;mask=ok	timeout=ok;mask=ok	timeout=ok;mask=ok	timeout=ok;mask=ok
+process_vm_readv	2	a copy within the caller's own memory; EPERM for another live process (no instance reaches another's memory), ESRCH for a missing one	src/linux/process_vm.c	self=ok	self=ok	self=ok	self=ok
+process_vm_writev	2	as process_vm_readv	src/linux/process_vm.c	missing=ESRCH	missing=ESRCH	missing=ESRCH	missing=ESRCH
+res_init	1	musl verbatim: the resolver rereads resolv.conf on every lookup	src/network/res_init.c	-=ok	-=ok	-=ok	-=ok
