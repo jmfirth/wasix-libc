@@ -459,5 +459,86 @@ lib/fbx/$(FBX_SONAME): $(FBX_LIBC_OBJS)
 
 fbx-provider: lib/fbx/libc.a lib/fbx/$(FBX_SONAME) lib/fbx/crt1.o
 
-.PHONY: fbx-wire-types fbx-wire fbx-objs fbx-provider
+# ---------------------------------------------------------------------------
+# firebox#B16 L10: the linux-family sysroot, in the layout the substrate
+# serves (firebox `crates/firebox-runtime/providers/libc/linux/`) and the
+# muslfirebox clang driver (B16 L1) searches with --sysroot=/usr:
+#
+#   lib/fbx/sysroot/
+#     lib/$(ARCH)-linux-muslfirebox/$(FBX_SONAME)      the provider (-> /lib/<multiarch>/)
+#     usr/lib/$(ARCH)-linux-muslfirebox/
+#       $(FBX_SONAME) -> ../../../lib/...              the link-time name (symlink)
+#       Scrt1.o crt1.o                                 PIE and non-PIE start files
+#       libm.a librt.a libpthread.a ... (empty)        musl's empty archives: libm,
+#                                                      libpthread etc. ARE libc, as in
+#                                                      musl, and `-lm` must still resolve
+#       static/crt1.o static/libc.a                    only -static searches here
+#     usr/include/$(ARCH)-linux-muslfirebox/           musl's headers for this width
+#
+# No libc.a and no libc.so in the multiarch dir (PLAN-r4 P0-2): a bare `-lc`
+# that reaches wasm-ld fails loudly, and the driver names libc itself. The
+# Linux uapi is NOT here: it is one width-independent tree (riscv's asm/ keys
+# on __BITS_PER_LONG), and the substrate serves $(UAPI_TAR) itself at
+# /usr/include, where Debian's linux-libc-dev puts it. The tar is served as a
+# tar for the same case-sensitivity reason install-uapi gives, and nothing
+# here extracts it, so this target is correct on a case-insensitive volume.
+#
+# A libc BODY fix changes exactly two files here, the provider and
+# static/libc.a; the headers and start files keep their bytes. That is what
+# lets the substrate own them (#1N5 S19-lite: such a fix rebuilds 0 packages).
+FBX_MULTIARCH = $(ARCH)-linux-muslfirebox
+FBX_SYSROOT = lib/fbx/sysroot
+FBX_SYS_LIB = $(FBX_SYSROOT)/usr/lib/$(FBX_MULTIARCH)
+FBX_SYS_INC = $(FBX_SYSROOT)/usr/include/$(FBX_MULTIARCH)
+
+# The start files. Scrt1.o is the PIC command start file (the one fbx-provider
+# calls lib/fbx/crt1.o); crt1.o is the same source without -fPIC; the static
+# one adds the identity mark (crt/fbx_static_crt1.c).
+FBX_NOPIC_CFLAGS = $(filter-out -fPIC,$(FBX_CFLAGS)) -fno-pic
+$(FBX_O)/sysroot/crt1.o: $(FBX_TOP)/libc-bottom-half/crt/crt1-command.c
+	@mkdir -p $(@D)
+	$(CC) $(FBX_NOPIC_CFLAGS) $(FBX_INC_BOTTOM) -c $< -o $@
+$(FBX_O)/sysroot/static_crt1.o: $(srcdir)/crt/fbx_static_crt1.c $(FBX_TOP)/libc-bottom-half/crt/crt1-command.c
+	@mkdir -p $(@D)
+	$(CC) $(FBX_NOPIC_CFLAGS) $(FBX_INC_BOTTOM) -I$(FBX_TOP)/libc-bottom-half/crt -c $< -o $@
+
+$(FBX_SYSROOT)/lib/$(FBX_MULTIARCH)/$(FBX_SONAME): lib/fbx/$(FBX_SONAME)
+$(FBX_SYS_LIB)/Scrt1.o: $(FBX_CRT_OBJ)
+$(FBX_SYS_LIB)/crt1.o: $(FBX_O)/sysroot/crt1.o
+$(FBX_SYS_LIB)/static/crt1.o: $(FBX_O)/sysroot/static_crt1.o
+$(FBX_SYS_LIB)/static/libc.a: lib/fbx/libc.a
+FBX_SYS_COPIES = $(FBX_SYSROOT)/lib/$(FBX_MULTIARCH)/$(FBX_SONAME) $(FBX_SYS_LIB)/Scrt1.o \
+	$(FBX_SYS_LIB)/crt1.o $(FBX_SYS_LIB)/static/crt1.o $(FBX_SYS_LIB)/static/libc.a
+$(FBX_SYS_COPIES):
+	@mkdir -p $(@D)
+	cp $< $@
+
+# The link-time name of the provider, as a relative symlink to the one the
+# loader finds at /lib/<multiarch> (Debian's /usr/lib/<multiarch>/libc.so
+# points at /lib the same way): the driver names libc by the path it finds
+# here, and records the file's own name, the soname, in NEEDED.
+$(FBX_SYS_LIB)/$(FBX_SONAME): | $(FBX_SYSROOT)/lib/$(FBX_MULTIARCH)/$(FBX_SONAME)
+	@mkdir -p $(@D)
+	ln -sfn ../../../lib/$(FBX_MULTIARCH)/$(FBX_SONAME) $@
+
+FBX_SYS_EMPTY = $(EMPTY_LIB_NAMES:%=$(FBX_SYS_LIB)/lib%.a)
+$(FBX_SYS_EMPTY):
+	@mkdir -p $(@D)
+	rm -f $@
+	$(FBX_AR) rc $@
+
+# musl's install-headers rules, aimed at the sysroot (install-uapi excepted).
+FBX_SYS_HEADERS = $(ALL_INCLUDES:include/%=$(FBX_SYS_INC)/%)
+$(FBX_SYS_INC)/bits/%: $(srcdir)/arch/$(ARCH)/bits/%
+	$(INSTALL) -D -m 644 $< $@
+$(FBX_SYS_INC)/bits/%: $(srcdir)/arch/generic/bits/%
+	$(INSTALL) -D -m 644 $< $@
+$(FBX_SYS_INC)/bits/%: obj/include/bits/%
+	$(INSTALL) -D -m 644 $< $@
+$(FBX_SYS_INC)/%: $(srcdir)/include/%
+	$(INSTALL) -D -m 644 $< $@
+
+fbx-sysroot: $(FBX_SYS_COPIES) $(FBX_SYS_LIB)/$(FBX_SONAME) $(FBX_SYS_EMPTY) $(FBX_SYS_HEADERS)
+
+.PHONY: fbx-wire-types fbx-wire fbx-objs fbx-provider fbx-sysroot
 endif
