@@ -16,6 +16,34 @@ ssize_t sendmsg(int socket, const struct msghdr* msg, int flags) {
 	errno = EINVAL;
 	return -1;
   }
+#ifdef __linux__
+  // firebox#B16 L7 — no import carries ancillary data, so a control message
+  // can neither be sent nor be dropped: dropping it is a false success (an
+  // SCM_RIGHTS sender would see its byte count while the peer gets no
+  // descriptor). The headers are walked as Linux's __scm_send walks them, so
+  // a malformed one is EINVAL as there; any well-formed one is EOPNOTSUPP, the
+  // POSIX answer for an unsupported option, and nothing is sent. A buffer too
+  // short for a header holds no message (CMSG_FIRSTHDR is NULL) and sends as
+  // if absent. SCM_RIGHTS becomes real only with an additive import.
+  if (msg->msg_controllen > 0x7fffffff) {
+    errno = ENOBUFS;
+    return -1;
+  }
+  if (msg->msg_controllen >= sizeof(struct cmsghdr)) {
+    const unsigned char *ctl = msg->msg_control;
+    size_t size = msg->msg_controllen, at = 0;
+    while (at + sizeof(struct cmsghdr) <= size) {
+      const struct cmsghdr *c = (const struct cmsghdr *)(ctl + at);
+      if (c->cmsg_len < sizeof(struct cmsghdr) || c->cmsg_len > size - at) {
+        errno = EINVAL;
+        return -1;
+      }
+      at += CMSG_ALIGN(c->cmsg_len);
+    }
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+#endif
 
   __wasi_ciovec_t *si_data = (__wasi_ciovec_t *)msg->msg_iov;
   size_t si_data_len = msg->msg_iovlen;

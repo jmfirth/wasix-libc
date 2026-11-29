@@ -230,7 +230,8 @@
 #define FBX_CENSUS_rights(R) \
 	R(rights, NONE, NONE, "path_open(2), fd_fdstat_*, proc_spawn_fd_op_t", \
 	  "WASI capability bits. libc derives them from the access mode by name (openat_impl); Linux has no " \
-	  "rights, and no program value is a right")
+	  "rights, and no program value is a right. O_PATH (musl's O_SEARCH/O_EXEC) is the access-less open: no " \
+	  "FD_READ, FD_WRITE or FD_READDIR, which the host answers with a path descriptor (L7)")
 
 #define FBX_CENSUS_roflags(R) \
 	R(roflags, TO, NOSITE, "-", "libc never sends roflags") \
@@ -342,8 +343,10 @@
 	R(sockaddr, NAMED, "sockaddr_to_wasi/wasi_to_sockaddr use sizeof(struct sockaddr_in6/_un) by name; Linux drops the " \
 	  "legacy aligned(__BIGGEST_ALIGNMENT__) (in6 32 -> 28, un 112 -> 110, storage 48 -> 128)", \
 	  "the static assertions in socket_impl.h hold for Linux's layout too") \
-	R(msghdr, NAMED, "recvmsg/sendmsg read msg_iov, msg_iovlen, msg_control(len), msg_flags by name; wasm64 gains musl's " \
-	  "LP64 padding (48 -> 56)", \
+	R(msghdr, NAMED, "recvmsg/sendmsg read msg_iov, msg_iovlen, msg_name(len), msg_flags by name; wasm64 gains musl's " \
+	  "LP64 padding (48 -> 56). No import carries msg_control: sendmsg walks it as cmsghdr (riscv's, 12/16 bytes) " \
+	  "and refuses a malformed header EINVAL and any well-formed one EOPNOTSUPP, sending nothing; recvmsg " \
+	  "writes msg_controllen 0 (L7)", \
 	  "msg_iovlen is int under musl LP64; the iovec cast to __wasi_iovec_t is layout-identical") \
 	R(tm, NAMED, "strftime/mktime and friends; Linux tm has no __tm_nsec (48 -> 44 bytes on wasm32)", \
 	  "any write to __tm_nsec is legacy-only; provider build") \
