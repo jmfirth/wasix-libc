@@ -1,4 +1,7 @@
 #include "pthread_impl.h"
+#ifndef __wasilibc_unmodified_upstream
+#include "fbx_fncall.h"  /* firebox#DFZ */
+#endif
 
 volatile size_t __pthread_tsd_size = sizeof(void *) * PTHREAD_KEYS_MAX;
 void *__pthread_tsd_main[PTHREAD_KEYS_MAX] = { 0 };
@@ -85,7 +88,11 @@ void __pthread_tsd_run_dtors()
 			self->tsd[i] = 0;
 			if (val && dtor && dtor != nodtor) {
 				__pthread_rwlock_unlock(&key_lock);
+#ifdef __wasilibc_unmodified_upstream
 				dtor(val);
+#else
+				__FBX_CALL_V1(dtor, val);  /* firebox#DFZ: see fbx_fncall.h */
+#endif
 				__pthread_rwlock_rdlock(&key_lock);
 			}
 		}

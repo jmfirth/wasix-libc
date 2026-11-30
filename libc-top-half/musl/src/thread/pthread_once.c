@@ -1,4 +1,7 @@
 #include "pthread_impl.h"
+#ifndef __wasilibc_unmodified_upstream
+#include "fbx_fncall.h"  /* firebox#DFZ */
+#endif
 
 static void undo(void *control)
 {
@@ -19,7 +22,11 @@ hidden int __pthread_once_full(pthread_once_t *control, void (*init)(void))
 	for (;;) switch (a_cas(control, 0, 1)) {
 	case 0:
 		pthread_cleanup_push(undo, control);
+#ifdef __wasilibc_unmodified_upstream
 		init();
+#else
+		__FBX_CALL_V0(init);  /* firebox#DFZ: see fbx_fncall.h */
+#endif
 		pthread_cleanup_pop(0);
 
 		if (a_swap(control, 2) == 3)

@@ -75,6 +75,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <threads.h>
 #include <time.h>
 #include <ulimit.h>
 #include <unistd.h>
@@ -1353,6 +1354,105 @@ static void child_login_tty(void)
 	FAIL_OR("login_tty.notty", r, out("login_tty.notty", "FALSE-SUCCESS"));
 }
 
+/* firebox#DFZ: libc calls a callback through one fixed type, and programs hand
+ * it functions of another type that the native calling convention makes
+ * compatible: a void or int result where void * is expected, fewer parameters
+ * than are passed, an int result where nothing is read. On Linux each of these
+ * calls works; libuv's threadpool depends on the first (uv_thread_create_ex
+ * puns `void (*)(void *)` into pthread_create through a union), and musl's own
+ * thrd_create passes an `int (*)(void *)`. Each runs in its own child, so one
+ * that traps ("indirect call type mismatch", a SIGILL) reports a BAD row
+ * instead of ending the suite. */
+static volatile int pun_hits;
+
+static void pun_void_start(void *arg) { pun_hits += (int)(intptr_t)arg; }
+static void *pun_noarg_start(void) { pun_hits++; return (void *)(intptr_t)5; }
+static int pun_int_start(void *arg) { pun_hits++; return (int)(intptr_t)arg; }
+static int pun_c11_start(void *arg) { return (int)(intptr_t)arg; }
+static int pun_int_dtor(void *v) { pun_hits += (int)(intptr_t)v; return -1; }
+static int pun_int_cleanup(void *v) { pun_hits += (int)(intptr_t)v; return -1; }
+static int pun_int_once(void) { pun_hits++; return -1; }
+static int pun_int_atexit(void)
+{
+	out("atexit.pun", "ok");
+	_exit(0);
+}
+
+static pthread_key_t pun_key;
+static void *pun_tsd_start(void *arg)
+{
+	pthread_setspecific(pun_key, arg);
+	return 0;
+}
+
+static void child_pun(const char *mode)
+{
+	pthread_t t;
+	void *ret = 0;
+	int r;
+	pun_hits = 0;
+	if (!strcmp(mode, "pun_void")) {
+		union { void (*in)(void *); void *(*out)(void *); } f;
+		f.in = pun_void_start;
+		r = pthread_create(&t, 0, f.out, (void *)(intptr_t)3);
+		if (r) { out("pthread_create.pun_void", "%s", ename(r)); return; }
+		pthread_join(t, &ret);
+		VERIFY("pthread_create.pun_void", pun_hits == 3, "hits=%d", pun_hits);
+	} else if (!strcmp(mode, "pun_noarg")) {
+		r = pthread_create(&t, 0, (void *(*)(void *))(void *)pun_noarg_start, 0);
+		if (r) { out("pthread_create.pun_noarg", "%s", ename(r)); return; }
+		pthread_join(t, &ret);
+		VERIFY("pthread_create.pun_noarg", pun_hits == 1 && ret == (void *)(intptr_t)5,
+			"hits=%d ret=%p", pun_hits, ret);
+	} else if (!strcmp(mode, "pun_int")) {
+		r = pthread_create(&t, 0, (void *(*)(void *))(void *)pun_int_start, (void *)(intptr_t)-7);
+		if (r) { out("pthread_create.pun_int", "%s", ename(r)); return; }
+		pthread_join(t, &ret);
+		/* Linux defines only the low 32 bits of the word an int leaves. */
+		VERIFY("pthread_create.pun_int", pun_hits == 1 && (int)(intptr_t)ret == -7,
+			"hits=%d ret=%p", pun_hits, ret);
+	} else if (!strcmp(mode, "thrd_create")) {
+		thrd_t c;
+		int res = 0;
+		r = thrd_create(&c, pun_c11_start, (void *)(intptr_t)-42);
+		if (r != thrd_success) { out("thrd_create.int", "BAD(r=%d)", r); return; }
+		thrd_join(c, &res);
+		VERIFY("thrd_create.int", res == -42, "res=%d", res);
+	} else if (!strcmp(mode, "pun_dtor")) {
+		pthread_key_create(&pun_key, (void (*)(void *))(void *)pun_int_dtor);
+		r = pthread_create(&t, 0, pun_tsd_start, (void *)(intptr_t)4);
+		if (r) { out("pthread_key_create.pun_dtor", "%s", ename(r)); return; }
+		pthread_join(t, 0);
+		VERIFY("pthread_key_create.pun_dtor", pun_hits == 4, "hits=%d", pun_hits);
+	} else if (!strcmp(mode, "pun_cleanup")) {
+		pthread_cleanup_push((void (*)(void *))(void *)pun_int_cleanup, (void *)(intptr_t)6);
+		pthread_cleanup_pop(1);
+		VERIFY("pthread_cleanup_pop.pun", pun_hits == 6, "hits=%d", pun_hits);
+	} else if (!strcmp(mode, "pun_once")) {
+		static pthread_once_t once = PTHREAD_ONCE_INIT;
+		pthread_once(&once, (void (*)(void))(void *)pun_int_once);
+		pthread_once(&once, (void (*)(void))(void *)pun_int_once);
+		VERIFY("pthread_once.pun", pun_hits == 1, "hits=%d", pun_hits);
+	} else if (!strcmp(mode, "pun_atexit")) {
+		atexit((void (*)(void))(void *)pun_int_atexit);
+		/* The handler exits 0; reaching the end of child_main's return
+		 * means it never ran, and the nonzero status counts a failure. */
+		failures++;
+	}
+}
+
+static void rows_fpcast(void)
+{
+	in_child("pun_void");
+	in_child("pun_noarg");
+	in_child("pun_int");
+	in_child("thrd_create");
+	in_child("pun_dtor");
+	in_child("pun_cleanup");
+	in_child("pun_once");
+	in_child("pun_atexit");
+}
+
 static void rows_backtrace(void)
 {
 #ifdef HAVE_EXECINFO
@@ -1383,6 +1483,7 @@ static int child_main(const char *mode)
 	else if (!strcmp(mode, "personality")) child_personality();
 	else if (!strcmp(mode, "chroot")) child_chroot();
 	else if (!strcmp(mode, "login_tty")) child_login_tty();
+	else if (!strncmp(mode, "pun_", 4) || !strcmp(mode, "thrd_create")) child_pun(mode);
 	return failures;
 }
 
@@ -1410,6 +1511,7 @@ int main(int argc, char **argv)
 	rows_pty();
 	rows_s7k();
 	rows_backtrace();
+	rows_fpcast();
 	printf("# %d failed\n", failures);
 	return failures;
 }

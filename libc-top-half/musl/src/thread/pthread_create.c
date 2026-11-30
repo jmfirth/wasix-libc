@@ -20,6 +20,9 @@
 #endif
 
 #include <stdalign.h>
+#ifndef __wasilibc_unmodified_upstream
+#include "fbx_fncall.h"  /* firebox#DFZ */
+#endif
 
 static void dummy_0()
 {
@@ -110,7 +113,11 @@ _Noreturn void __pthread_exit(void *result)
 		void (*f)(void *) = self->cancelbuf->__f;
 		void *x = self->cancelbuf->__x;
 		self->cancelbuf = self->cancelbuf->__next;
+#ifdef __wasilibc_unmodified_upstream
 		f(x);
+#else
+		__FBX_CALL_V1(f, x);  /* firebox#DFZ: see fbx_fncall.h */
+#endif
 	}
 
 	__pthread_tsd_run_dtors();
@@ -383,10 +390,21 @@ struct start_call {
 	void *result;
 };
 
+/* firebox#DFZ: the start routine is called through its real signature when
+ * that differs from `void *(*)(void *)` only as the native convention allows
+ * (fbx_fncall.h). libuv's uv_thread_create_ex passes a `void (*)(void *)`
+ * through a union, and thrd_create passes C11's `int (*)(void *)`; both
+ * trapped here before. A C11 thread's int comes back sign-extended, as
+ * musl's start_c11 converts it, so thrd_join reads it unchanged. */
 static void call_start(void *p)
 {
 	struct start_call *c = p;
-	c->result = c->start_func(c->start_arg);
+	__fbx_fn_t f = (__fbx_fn_t)c->start_func;
+	int shape = __fbx_fn_shape(f, 1);
+	if (shape == __FBX_FN_DECLARED)
+		c->result = c->start_func(c->start_arg);
+	else
+		c->result = (void *)(uintptr_t)__fbx_fn_call(shape, f, (uintptr_t)c->start_arg);
 }
 
 hidden void __wasi_thread_start_C(int tid, void *p)

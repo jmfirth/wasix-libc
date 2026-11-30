@@ -3,6 +3,7 @@
 #include "lock.h"
 #ifndef __wasilibc_unmodified_upstream
 #include "pthread_impl.h"  /* firebox#472: __firebox_lock_sweep_wake_one */
+#include "fbx_fncall.h"  /* firebox#DFZ */
 #endif
 
 static struct atfork_funcs {
@@ -21,13 +22,22 @@ void __fork_handler(int who)
 	if (who < 0) {
 		LOCK(lock);
 		for (p=funcs; p; p = p->next) {
+#ifdef __wasilibc_unmodified_upstream
 			if (p->prepare) p->prepare();
+#else
+			if (p->prepare) __FBX_CALL_V0(p->prepare);  /* firebox#DFZ: see fbx_fncall.h */
+#endif
 			funcs = p;
 		}
 	} else {
 		for (p=funcs; p; p = p->prev) {
+#ifdef __wasilibc_unmodified_upstream
 			if (!who && p->parent) p->parent();
 			else if (who && p->child) p->child();
+#else
+			if (!who && p->parent) __FBX_CALL_V0(p->parent);
+			else if (who && p->child) __FBX_CALL_V0(p->child);
+#endif
 			funcs = p;
 		}
 		UNLOCK(lock);

@@ -5,6 +5,7 @@
 #include "fork_impl.h"
 #ifndef __wasilibc_unmodified_upstream
 #include "pthread_impl.h"  /* firebox#470: __firebox_lock_sweep_wake_one */
+#include "fbx_fncall.h"  /* firebox#DFZ */
 #endif
 
 #define malloc __libc_malloc
@@ -37,7 +38,11 @@ void __funcs_on_exit()
 		func = head->f[slot];
 		arg = head->a[slot];
 		UNLOCK(lock);
+#ifdef __wasilibc_unmodified_upstream
 		func(arg);
+#else
+		__FBX_CALL_V1(func, arg);  /* firebox#DFZ: see fbx_fncall.h */
+#endif
 		LOCK(lock);
 	}
 #ifndef __wasilibc_unmodified_upstream
@@ -90,7 +95,11 @@ int __cxa_atexit(void (*func)(void *), void *arg, void *dso)
 
 static void call(void *p)
 {
+#ifdef __wasilibc_unmodified_upstream
 	((void (*)(void))(uintptr_t)p)();
+#else
+	__FBX_CALL_V0((void (*)(void))(uintptr_t)p);  /* firebox#DFZ: see fbx_fncall.h */
+#endif
 }
 
 int atexit(void (*func)(void))
