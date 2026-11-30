@@ -11,6 +11,14 @@
 #define MIN(a,b) ((a)<(b) ? (a) : (b))
 
 ssize_t recvfrom(int socket, void* buffer, size_t length, int flags, struct sockaddr *restrict addr, socklen_t *restrict addrlen) {
+  // A caller that does not want the source address is making recv(): the
+  // host's recv_from refuses a socket with no address family it can report
+  // (an AF_UNIX socketpair is ENOTSUP), which failed recvfrom(fd, buf, n,
+  // 0, NULL, NULL) where Linux receives (firebox#B67 probe, MEASURED against
+  // Alpine).
+  if (addr == NULL) {
+    return recv(socket, buffer, length, flags);
+  }
   // Prepare input parameters.
   __wasi_iovec_t iov = {.buf = buffer, .buf_len = length};
   __wasi_iovec_t *ri_data = &iov;

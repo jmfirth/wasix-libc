@@ -36,8 +36,36 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *ru)
 		ru->ru_stime = (struct timeval)
 			{ .tv_sec = kru[2], .tv_usec = kru[3] };
 	}
-#else
-	r = waitpid(pid, status, options);
-#endif
 	return __syscall_ret(r);
+#else
+	/* firebox#B67: waitpid() reports its own failure through errno and
+	 * returns -1, which __syscall_ret read as -EPERM: wait4 with no child
+	 * failed EPERM where Linux says ECHILD (MEASURED against Alpine). The
+	 * child's rusage is what the reap added to RUSAGE_CHILDREN, which is
+	 * where Linux accounts a reaped child; ru_maxrss is the children's
+	 * maximum after it, an upper bound on this child's. A wait that reaps
+	 * nothing (WNOHANG with no change, a stop, a continue) leaves *ru zero,
+	 * as Linux does for those. */
+	struct rusage before, after;
+	int st = 0;
+	if (ru && getrusage(RUSAGE_CHILDREN, &before)) memset(&before, 0, sizeof before);
+	r = waitpid(pid, &st, options);
+	if (r < 0) return r;
+	if (status) *status = st;
+	if (ru) {
+		memset(ru, 0, sizeof *ru);
+		if (r > 0 && (WIFEXITED(st) || WIFSIGNALED(st)) && !getrusage(RUSAGE_CHILDREN, &after)) {
+#define FBX_TV_SUB(a, b) ((struct timeval){ \
+	.tv_sec = (a).tv_sec - (b).tv_sec - ((a).tv_usec < (b).tv_usec), \
+	.tv_usec = (a).tv_usec - (b).tv_usec + ((a).tv_usec < (b).tv_usec ? 1000000 : 0) })
+			ru->ru_utime = FBX_TV_SUB(after.ru_utime, before.ru_utime);
+			ru->ru_stime = FBX_TV_SUB(after.ru_stime, before.ru_stime);
+#undef FBX_TV_SUB
+			ru->ru_maxrss = after.ru_maxrss;
+			long *a = &after.ru_ixrss, *b = &before.ru_ixrss, *d = &ru->ru_ixrss;
+			for (int i = 0; i < 13; i++) d[i] = a[i] - b[i];
+		}
+	}
+	return r;
+#endif
 }

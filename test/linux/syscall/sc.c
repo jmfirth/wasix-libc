@@ -48,7 +48,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/uio.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -116,6 +121,7 @@ static const char *ename(int e)
 	case ENOENT: return "ENOENT";
 	case ENOSYS: return "ENOSYS";
 	case EPERM: return "EPERM";
+	case ESRCH: return "ESRCH";
 	case ESPIPE: return "ESPIPE";
 	case ETIMEDOUT: return "ETIMEDOUT";
 	case EOVERFLOW: return "EOVERFLOW";
@@ -748,16 +754,114 @@ static void unimpl_rows(void)
 	/* 422 is futex_time64, a 32-bit-only number: absent on 64-bit Linux. */
 	FAILS("nr.422_on_64bit", syscall(422, 0, 0, 0), ENOSYS);
 #endif
-	UNIMPL("nr.getpid", syscall(SYS_getpid));
-	UNIMPL("nr.getppid", syscall(SYS_getppid));
-	UNIMPL("nr.sched_yield", syscall(SYS_sched_yield));
-	UNIMPL("nr.getuid", syscall(SYS_getuid));
 	UNIMPL("nr.io_uring_setup", syscall(SYS_io_uring_setup, 0, (void *)0));
 	UNIMPL("nr.bpf", syscall(SYS_bpf, -1, (void *)0, 0));
 	UNIMPL("nr.perf_event_open", syscall(SYS_perf_event_open, (void *)0, 0, -1, -1, 0));
 	UNIMPL("nr.membarrier", syscall(SYS_membarrier, 0, 0, 0));
-	UNIMPL("nr.close_range", syscall(SYS_close_range, 1000000, 1000000, 0));
 	UNIMPL("nr.pidfd_open", syscall(SYS_pidfd_open, getpid(), 0));
+}
+
+/* ---- firebox#B67: every number whose call the libc has ------------------- */
+
+/* The calls a consumer makes by number, each in the convention of the
+ * kernel's own call, which is where it differs from the libc function's:
+ * libuv closes every descriptor with syscall(SYS_close); the kernel's getcwd
+ * returns a length, getpriority 20 - nice, sched_getaffinity a byte count;
+ * rt_sig* take the 8-byte kernel sigset and refuse another size; openat
+ * reads its mode only with O_CREAT; preadv splits pos into (lo, hi); ppoll
+ * writes the time left back; a NULL utimensat path is futimens; tgkill of a
+ * tid that does not exist is ESRCH. */
+static void dispatch_rows(void)
+{
+	char path[512], buf[64];
+	snprintf(path, sizeof path, "%s/b67", scratch);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	RETURNS("b67.write", syscall(SYS_write, fd, "hello world", (size_t)11), 11);
+	RETURNS("b67.lseek_libc", lseek(fd, 0, SEEK_SET), 0);
+	RETURNS("b67.read", syscall(SYS_read, fd, buf, (size_t)5), 5);
+	int d = (int)syscall(SYS_dup, fd);
+	ROW("b67.dup", (WHY("= %d", d), d > 2));
+	RETURNS("b67.close", syscall(SYS_close, d), 0);
+	FAILS("b67.close_again", syscall(SYS_close, d), EBADF);
+	FAILS("b67.close_badf", syscall(SYS_close, -1), EBADF);
+	struct iovec iv = { buf, 5 };
+	ROW("b67.preadv_pos", syscall(SYS_preadv, fd, &iv, 1, 6L, 0L) == 5 && !memcmp(buf, "world", 5));
+	char pc[] = "b67c", pathc[600];
+	snprintf(pathc, sizeof pathc, "%s/%s", scratch, pc);
+	mode_t old = umask(022);
+	int c = (int)syscall(SYS_openat, AT_FDCWD, pathc, O_CREAT | O_WRONLY | O_EXCL, 0640);
+	struct stat st;
+	ROW("b67.openat_mode", (WHY("= %d", c), c >= 0 && !stat(pathc, &st) && (st.st_mode & 0777) == 0640));
+	umask(old);
+	close(c);
+#ifdef SYS_fcntl64
+	long fn = SYS_fcntl64;
+#else
+	long fn = SYS_fcntl;
+#endif
+	int fl = (int)syscall(fn, fd, F_GETFL);
+	ROW("b67.fcntl_getfl", (WHY("= %#x", fl), fl >= 0 && (fl & O_ACCMODE) == O_RDWR));
+	char cwd[PATH_MAX];
+	long n = syscall(SYS_getcwd, cwd, sizeof cwd);
+	ROW("b67.getcwd_length", (WHY("= %ld", n), n == (long)strlen(cwd) + 1));
+	errno = 0;
+	int nice = getpriority(PRIO_PROCESS, 0);
+	n = syscall(SYS_getpriority, PRIO_PROCESS, 0);
+	ROW("b67.getpriority_20_minus_nice", (WHY("= %ld nice=%d", n, nice), n == 20 - nice));
+	unsigned long mask[16] = { 0 };
+	n = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
+	ROW("b67.sched_getaffinity_bytes", (WHY("= %ld", n), n > 0 && n % sizeof(long) == 0 && (mask[0] & 1)));
+	uint64_t kset = 0;
+	RETURNS("b67.rt_sigprocmask", syscall(SYS_rt_sigprocmask, SIG_BLOCK, (void *)0, &kset, (size_t)8), 0);
+	FAILS("b67.rt_sigprocmask_size", syscall(SYS_rt_sigprocmask, SIG_BLOCK, (void *)0, &kset, (size_t)128), EINVAL);
+	RETURNS("b67.getpid", syscall(SYS_getpid), getpid());
+	RETURNS("b67.getppid", syscall(SYS_getppid), getppid());
+	RETURNS("b67.getuid", syscall(SYS_getuid), getuid());
+	RETURNS("b67.sched_yield", syscall(SYS_sched_yield), 0);
+	RETURNS("b67.tgkill_self_0", syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), 0), 0);
+	FAILS("b67.tgkill_no_such_tid", syscall(SYS_tgkill, getpid(), 999999, 0), ESRCH);
+	struct timespec tn[2] = { { 1, 0 }, { 2, 0 } };
+#ifdef SYS_utimensat_time64
+	long un = SYS_utimensat_time64;
+#else
+	long un = SYS_utimensat;
+#endif
+	RETURNS("b67.utimensat_null_path", syscall(un, fd, (char *)0, tn, 0), 0);
+	ROW("b67.utimensat_null_path_effect", !fstat(fd, &st) && st.st_mtime == 2);
+	int p[2];
+	RETURNS("b67.pipe2", syscall(SYS_pipe2, p, O_CLOEXEC), 0);
+	struct pollfd pf = { p[0], POLLIN, 0 };
+	struct timespec to = { 0, 20000000 };
+#ifdef SYS_ppoll_time64
+	long pn = SYS_ppoll_time64;
+#else
+	long pn = SYS_ppoll;
+#endif
+	RETURNS("b67.ppoll_timeout", syscall(pn, &pf, 1, &to, (void *)0, (size_t)8), 0);
+	ROW("b67.ppoll_time_left", (WHY("= {%lld, %ld}", (long long)to.tv_sec, to.tv_nsec), to.tv_sec == 0 && to.tv_nsec < 20000000));
+	int iarg = -1;
+	write(p[1], "abc", 3);
+	RETURNS("b67.ioctl_fionread", syscall(SYS_ioctl, p[0], FIONREAD, &iarg), 0);
+	ROW("b67.ioctl_fionread_value", (WHY("= %d", iarg), iarg == 3));
+	RETURNS("b67.close_range", syscall(SYS_close_range, 1000000, 1000000, 0), 0);
+	RETURNS("b67.close_range_cloexec", syscall(SYS_close_range, p[0], p[1], 4 /* CLOSE_RANGE_CLOEXEC */), 0);
+	RETURNS("b67.close_range_close", syscall(SYS_close_range, p[0], p[1], 0), 0);
+	FAILS("b67.close_range_closed", fcntl(p[0], F_GETFD), EBADF);
+	FAILS("b67.close_range_order", syscall(SYS_close_range, 5, 1, 0), EINVAL);
+	int dfd = open(scratch, O_RDONLY | O_DIRECTORY);
+	char dbuf[4096];
+	n = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+	int found = 0;
+	for (long off = 0; off < n;) {
+		unsigned short reclen;
+		memcpy(&reclen, dbuf + off + 16, sizeof reclen);
+		if (!strcmp(dbuf + off + 19, "b67")) found = 1;
+		if (!reclen) break;
+		off += reclen;
+	}
+	ROW("b67.getdents64_linux_dirent64", (WHY("= %ld", n), n > 0 && found));
+	close(dfd);
+	close(fd);
 }
 
 /* ---- getauxval (a libc function, not a number) ---------------------------- */
@@ -841,6 +945,7 @@ int main(int argc, char **argv)
 	statx_rows();
 	copy_rows();
 	unimpl_rows();
+	dispatch_rows();
 	auxv_rows();
 
 	printf("# %d failed\n", failures);

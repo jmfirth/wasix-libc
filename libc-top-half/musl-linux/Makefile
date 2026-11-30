@@ -549,7 +549,13 @@ $(FBX_SYS_LIB)/$(FBX_SONAME): | $(FBX_SYSROOT)/lib/$(FBX_MULTIARCH)/$(FBX_SONAME
 	@mkdir -p $(@D)
 	ln -sfn ../../../lib/$(FBX_MULTIARCH)/$(FBX_SONAME) $@
 
-FBX_SYS_EMPTY = $(EMPTY_LIB_NAMES:%=$(FBX_SYS_LIB)/lib%.a)
+# firebox#1M0: plus libatomic. On Linux it is the compiler's (gcc's
+# libatomic.so), not musl's, and a 32-bit target links it for the atomics its
+# ISA lacks (openssl-sys passes -latomic on every 32-bit Linux). wasm's atomics
+# are native at both widths, and compiler-rt's builtins carry the rest, so the
+# archive is empty, as the libraries above are: `-latomic` resolves, and an
+# atomic nothing provides is still an undefined symbol at link time.
+FBX_SYS_EMPTY = $(EMPTY_LIB_NAMES:%=$(FBX_SYS_LIB)/lib%.a) $(FBX_SYS_LIB)/libatomic.a
 $(FBX_SYS_EMPTY):
 	@mkdir -p $(@D)
 	rm -f $@

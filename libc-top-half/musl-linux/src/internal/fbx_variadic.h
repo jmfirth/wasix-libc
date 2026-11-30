@@ -322,13 +322,302 @@
 #else
 #define FBX_SYS_SENDFILE SYS_sendfile
 #endif
-#define FBX_VA_SYSCALL(X) \
+/* firebox#B67: the other numbers with two spellings. wasm32 (riscv32) has only
+ * the 64-bit-time and 64-bit-offset calls, under their _time64 / 64 / mmap2
+ * names; wasm64 (riscv64) has the plain ones. Each pair takes the same
+ * structs as the libc functions of this family (64-bit time_t and off_t at
+ * both widths), so one row and one case serve both. mmap2 takes its offset
+ * in 4096-byte units, which the decoder converts. close_range (436) is the
+ * same number on every arch, and the frozen riscv32 table stops short of it. */
+#ifdef SYS_fcntl64
+#define FBX_SYS_FCNTL SYS_fcntl64
+#else
+#define FBX_SYS_FCNTL SYS_fcntl
+#endif
+#ifdef SYS_mmap2
+#define FBX_SYS_MMAP SYS_mmap2
+#else
+#define FBX_SYS_MMAP SYS_mmap
+#endif
+#ifdef SYS_pselect6_time64
+#define FBX_SYS_PSELECT6 SYS_pselect6_time64
+#define FBX_SYS_PPOLL SYS_ppoll_time64
+#define FBX_SYS_TIMERFD_SETTIME SYS_timerfd_settime64
+#define FBX_SYS_TIMERFD_GETTIME SYS_timerfd_gettime64
+#define FBX_SYS_UTIMENSAT SYS_utimensat_time64
+#define FBX_SYS_CLOCK_SETTIME SYS_clock_settime64
+#define FBX_SYS_CLOCK_GETTIME SYS_clock_gettime64
+#define FBX_SYS_CLOCK_GETRES SYS_clock_getres_time64
+#define FBX_SYS_CLOCK_NANOSLEEP SYS_clock_nanosleep_time64
+#define FBX_SYS_SCHED_RR_GET_INTERVAL SYS_sched_rr_get_interval_time64
+#define FBX_SYS_RT_SIGTIMEDWAIT SYS_rt_sigtimedwait_time64
+#define FBX_SYS_CLOCK_ADJTIME SYS_clock_adjtime64
+#define FBX_SYS_SEMTIMEDOP SYS_semtimedop_time64
+#define FBX_SYS_RECVMMSG SYS_recvmmsg_time64
+#else
+#define FBX_SYS_PSELECT6 SYS_pselect6
+#define FBX_SYS_PPOLL SYS_ppoll
+#define FBX_SYS_TIMERFD_SETTIME SYS_timerfd_settime
+#define FBX_SYS_TIMERFD_GETTIME SYS_timerfd_gettime
+#define FBX_SYS_UTIMENSAT SYS_utimensat
+#define FBX_SYS_CLOCK_SETTIME SYS_clock_settime
+#define FBX_SYS_CLOCK_GETTIME SYS_clock_gettime
+#define FBX_SYS_CLOCK_GETRES SYS_clock_getres
+#define FBX_SYS_CLOCK_NANOSLEEP SYS_clock_nanosleep
+#define FBX_SYS_SCHED_RR_GET_INTERVAL SYS_sched_rr_get_interval
+#define FBX_SYS_RT_SIGTIMEDWAIT SYS_rt_sigtimedwait
+#define FBX_SYS_CLOCK_ADJTIME SYS_clock_adjtime
+#define FBX_SYS_SEMTIMEDOP SYS_semtimedop
+#define FBX_SYS_RECVMMSG SYS_recvmmsg
+#endif
+#ifdef SYS_close_range
+#define FBX_SYS_CLOSE_RANGE SYS_close_range
+#else
+#define FBX_SYS_CLOSE_RANGE 436
+#endif
+#define FBX_VA_SYSCALL_L5F(X) \
 	X(SYS_gettid,          NONE, NONE, NONE, NONE, NONE, NONE) \
 	X(SYS_getrandom,       PTR,  LONG, I32,  NONE, NONE, NONE) \
 	X(SYS_statx,           I32,  PTR,  I32,  I32,  PTR,  NONE) \
 	X(SYS_copy_file_range, I32,  PTR,  I32,  PTR,  LONG, I32)  \
 	X(FBX_SYS_SENDFILE,    I32,  I32,  PTR,  LONG, NONE, NONE) \
 	X(SYS_futex,           PTR,  I32,  NONE, NONE, NONE, NONE)
+/* firebox#B67: every further number whose call the provider has (src/fbx/
+ * syscall.c says, per number, how it is answered). Rows whose trailing
+ * arguments depend on an earlier one list the fixed prefix only, as SYS_futex
+ * does; the decoder reads the rest from the same list:
+ *   SYS_openat     mode, by FBX_VA_FLAGGED's openat condition
+ *   SYS_fcntl(64)  arg, by FBX_VA_FCNTL
+ *   SYS_ioctl      arg, by FBX_VA_IOCTL (an unlisted request: LONG)
+ *   SYS_mremap     new_address, by FBX_VA_FLAGGED's mremap condition
+ * A loff_t is one LONG, on wasm64 only: the wasm32 numbers that take one
+ * whole (pread64, ftruncate64, fallocate, ...) have no row, for the reason
+ * src/fbx/syscall.c gives at its end. The wasm32 numbers that split their
+ * offset by name (_llseek's offset_high/offset_low, preadv's pos_l/pos_h)
+ * are rows. The width-specific rows are FBX_VA_SYSCALL_WIDTH below. */
+#define FBX_VA_SYSCALL_COMMON(X) \
+	X(SYS_setxattr,          PTR,  PTR,  PTR,  LONG, I32,  NONE) \
+	X(SYS_lsetxattr,         PTR,  PTR,  PTR,  LONG, I32,  NONE) \
+	X(SYS_fsetxattr,         I32,  PTR,  PTR,  LONG, I32,  NONE) \
+	X(SYS_getxattr,          PTR,  PTR,  PTR,  LONG, NONE, NONE) \
+	X(SYS_lgetxattr,         PTR,  PTR,  PTR,  LONG, NONE, NONE) \
+	X(SYS_fgetxattr,         I32,  PTR,  PTR,  LONG, NONE, NONE) \
+	X(SYS_listxattr,         PTR,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_llistxattr,        PTR,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_flistxattr,        I32,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_removexattr,       PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_lremovexattr,      PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_fremovexattr,      I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_getcwd,            PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_eventfd2,          I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_epoll_create1,     I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_epoll_ctl,         I32,  I32,  I32,  PTR,  NONE, NONE) \
+	X(SYS_epoll_pwait,       I32,  PTR,  I32,  I32,  PTR,  LONG) \
+	X(SYS_dup,               I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_dup3,              I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(FBX_SYS_FCNTL,         I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_inotify_init1,     I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_inotify_add_watch, I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_inotify_rm_watch,  I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_ioctl,             I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_flock,             I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_mknodat,           I32,  PTR,  I32,  I32,  NONE, NONE) \
+	X(SYS_mkdirat,           I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_unlinkat,          I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_symlinkat,         PTR,  I32,  PTR,  NONE, NONE, NONE) \
+	X(SYS_linkat,            I32,  PTR,  I32,  PTR,  I32,  NONE) \
+	X(SYS_umount2,           PTR,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_mount,             PTR,  PTR,  PTR,  LONG, PTR,  NONE) \
+	X(SYS_faccessat,         I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_chdir,             PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_fchdir,            I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_chroot,            PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_fchmod,            I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_fchmodat,          I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_fchownat,          I32,  PTR,  I32,  I32,  I32,  NONE) \
+	X(SYS_fchown,            I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_openat,            I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_close,             I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_vhangup,           NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_pipe2,             PTR,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_quotactl,          I32,  PTR,  I32,  PTR,  NONE, NONE) \
+	X(SYS_getdents64,        I32,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_read,              I32,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_write,             I32,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_readv,             I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_writev,            I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_preadv,            I32,  PTR,  I32,  LONG, LONG, NONE) \
+	X(SYS_pwritev,           I32,  PTR,  I32,  LONG, LONG, NONE) \
+	X(SYS_preadv2,           I32,  PTR,  I32,  LONG, LONG, I32)  \
+	X(SYS_pwritev2,          I32,  PTR,  I32,  LONG, LONG, I32)  \
+	X(FBX_SYS_PSELECT6,      I32,  PTR,  PTR,  PTR,  PTR,  PTR)  \
+	X(FBX_SYS_PPOLL,         PTR,  I32,  PTR,  PTR,  LONG, NONE) \
+	X(SYS_signalfd4,         I32,  PTR,  LONG, I32,  NONE, NONE) \
+	X(SYS_vmsplice,          I32,  PTR,  LONG, I32,  NONE, NONE) \
+	X(SYS_splice,            I32,  PTR,  I32,  PTR,  LONG, I32)  \
+	X(SYS_tee,               I32,  I32,  LONG, I32,  NONE, NONE) \
+	X(SYS_readlinkat,        I32,  PTR,  PTR,  I32,  NONE, NONE) \
+	X(SYS_sync,              NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_fsync,             I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_fdatasync,         I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_timerfd_create,    I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_TIMERFD_SETTIME, I32, I32, PTR,  PTR,  NONE, NONE) \
+	X(FBX_SYS_TIMERFD_GETTIME, I32, PTR, NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_UTIMENSAT,     I32,  PTR,  PTR,  I32,  NONE, NONE) \
+	X(SYS_acct,              PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_personality,       I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_exit,              I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_exit_group,        I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_waitid,            I32,  I32,  PTR,  I32,  PTR,  NONE) \
+	X(SYS_unshare,           I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getitimer,         I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_setitimer,         I32,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(FBX_SYS_CLOCK_SETTIME, I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_CLOCK_GETTIME, I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_CLOCK_GETRES,  I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_CLOCK_NANOSLEEP, I32, I32, PTR,  PTR,  NONE, NONE) \
+	X(SYS_syslog,            I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_ptrace,            LONG, LONG, PTR,  PTR,  NONE, NONE) \
+	X(SYS_sched_setparam,    I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_sched_setscheduler, I32, I32,  PTR,  NONE, NONE, NONE) \
+	X(SYS_sched_getscheduler, I32, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_sched_getparam,    I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_sched_setaffinity, I32,  LONG, PTR,  NONE, NONE, NONE) \
+	X(SYS_sched_getaffinity, I32,  LONG, PTR,  NONE, NONE, NONE) \
+	X(SYS_sched_yield,       NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_sched_get_priority_max, I32, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_sched_get_priority_min, I32, NONE, NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_SCHED_RR_GET_INTERVAL, I32, PTR, NONE, NONE, NONE, NONE) \
+	X(SYS_kill,              I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_tkill,             I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_tgkill,            I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_sigaltstack,       PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_rt_sigsuspend,     PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_rt_sigaction,      I32,  PTR,  PTR,  LONG, NONE, NONE) \
+	X(SYS_rt_sigprocmask,    I32,  PTR,  PTR,  LONG, NONE, NONE) \
+	X(SYS_rt_sigpending,     PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(FBX_SYS_RT_SIGTIMEDWAIT, PTR, PTR, PTR,  LONG, NONE, NONE) \
+	X(SYS_setpriority,       I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_getpriority,       I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_reboot,            I32,  I32,  I32,  PTR,  NONE, NONE) \
+	X(SYS_setregid,          I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_setgid,            I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_setreuid,          I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_setuid,            I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_setresuid,         I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_getresuid,         PTR,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(SYS_setresgid,         I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_getresgid,         PTR,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(SYS_setfsuid,          I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_setfsgid,          I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_times,             PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_setpgid,           I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_getpgid,           I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getsid,            I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_setsid,            NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getgroups,         I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_setgroups,         I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_uname,             PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_sethostname,       PTR,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_setdomainname,     PTR,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_getrusage,         I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_umask,             I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_prctl,             I32,  LONG, LONG, LONG, LONG, NONE) \
+	X(SYS_getcpu,            PTR,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(FBX_SYS_CLOCK_ADJTIME, I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_getpid,            NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getppid,           NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getuid,            NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_geteuid,           NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getgid,            NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_getegid,           NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_sysinfo,           PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_msgget,            I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_msgrcv,            I32,  PTR,  LONG, LONG, I32,  NONE) \
+	X(SYS_msgsnd,            I32,  PTR,  LONG, I32,  NONE, NONE) \
+	X(SYS_semget,            I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(FBX_SYS_SEMTIMEDOP,    I32,  PTR,  LONG, PTR,  NONE, NONE) \
+	X(SYS_semop,             I32,  PTR,  LONG, NONE, NONE, NONE) \
+	X(SYS_shmget,            I32,  LONG, I32,  NONE, NONE, NONE) \
+	X(SYS_shmat,             I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_shmdt,             PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_socket,            I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_socketpair,        I32,  I32,  I32,  PTR,  NONE, NONE) \
+	X(SYS_bind,              I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_listen,            I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_accept,            I32,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(SYS_connect,           I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_getsockname,       I32,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(SYS_getpeername,       I32,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(SYS_sendto,            I32,  PTR,  LONG, I32,  PTR,  I32)  \
+	X(SYS_recvfrom,          I32,  PTR,  LONG, I32,  PTR,  PTR)  \
+	X(SYS_setsockopt,        I32,  I32,  I32,  PTR,  I32,  NONE) \
+	X(SYS_getsockopt,        I32,  I32,  I32,  PTR,  PTR,  NONE) \
+	X(SYS_shutdown,          I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_sendmsg,           I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_recvmsg,           I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_brk,               PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_munmap,            PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_mremap,            PTR,  LONG, LONG, I32,  NONE, NONE) \
+	X(SYS_clone,             LONG, PTR,  PTR,  PTR,  PTR,  NONE) \
+	X(SYS_execve,            PTR,  PTR,  PTR,  NONE, NONE, NONE) \
+	X(FBX_SYS_MMAP,          PTR,  LONG, I32,  I32,  I32,  LONG) \
+	X(SYS_swapon,            PTR,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_swapoff,           PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_mprotect,          PTR,  LONG, I32,  NONE, NONE, NONE) \
+	X(SYS_msync,             PTR,  LONG, I32,  NONE, NONE, NONE) \
+	X(SYS_mlock,             PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_munlock,           PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_mlockall,          I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_munlockall,        NONE, NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_mincore,           PTR,  LONG, PTR,  NONE, NONE, NONE) \
+	X(SYS_madvise,           PTR,  LONG, I32,  NONE, NONE, NONE) \
+	X(SYS_accept4,           I32,  PTR,  PTR,  I32,  NONE, NONE) \
+	X(FBX_SYS_RECVMMSG,      I32,  PTR,  I32,  I32,  PTR,  NONE) \
+	X(SYS_prlimit64,         I32,  I32,  PTR,  PTR,  NONE, NONE) \
+	X(SYS_name_to_handle_at, I32,  PTR,  PTR,  PTR,  I32,  NONE) \
+	X(SYS_open_by_handle_at, I32,  PTR,  I32,  NONE, NONE, NONE) \
+	X(SYS_syncfs,            I32,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_setns,             I32,  I32,  NONE, NONE, NONE, NONE) \
+	X(SYS_sendmmsg,          I32,  PTR,  I32,  I32,  NONE, NONE) \
+	X(SYS_process_vm_readv,  I32,  PTR,  LONG, PTR,  LONG, LONG) \
+	X(SYS_process_vm_writev, I32,  PTR,  LONG, PTR,  LONG, LONG) \
+	X(SYS_renameat2,         I32,  PTR,  I32,  PTR,  I32,  NONE) \
+	X(SYS_execveat,          I32,  PTR,  PTR,  PTR,  I32,  NONE) \
+	X(SYS_membarrier,        I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_mlock2,            PTR,  LONG, I32,  NONE, NONE, NONE) \
+	X(FBX_SYS_CLOSE_RANGE,   I32,  I32,  I32,  NONE, NONE, NONE) \
+	X(SYS_faccessat2,        I32,  PTR,  I32,  I32,  NONE, NONE) \
+	X(SYS_fchmodat2,         I32,  PTR,  I32,  I32,  NONE, NONE)
+#ifdef __LP64__
+#define FBX_VA_SYSCALL_WIDTH(X) \
+	X(SYS_statfs,            PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_fstatfs,           I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_truncate,          PTR,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_ftruncate,         I32,  LONG, NONE, NONE, NONE, NONE) \
+	X(SYS_fallocate,         I32,  I32,  LONG, LONG, NONE, NONE) \
+	X(SYS_lseek,             I32,  LONG, I32,  NONE, NONE, NONE) \
+	X(SYS_pread64,           I32,  PTR,  LONG, LONG, NONE, NONE) \
+	X(SYS_pwrite64,          I32,  PTR,  LONG, LONG, NONE, NONE) \
+	X(SYS_newfstatat,        I32,  PTR,  PTR,  I32,  NONE, NONE) \
+	X(SYS_fstat,             I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_sync_file_range,   I32,  LONG, LONG, I32,  NONE, NONE) \
+	X(SYS_nanosleep,         PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_getrlimit,         I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_setrlimit,         I32,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_gettimeofday,      PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_settimeofday,      PTR,  PTR,  NONE, NONE, NONE, NONE) \
+	X(SYS_adjtimex,          PTR,  NONE, NONE, NONE, NONE, NONE) \
+	X(SYS_readahead,         I32,  LONG, LONG, NONE, NONE, NONE) \
+	X(SYS_fadvise64,         I32,  LONG, LONG, I32,  NONE, NONE) \
+	X(SYS_wait4,             I32,  PTR,  I32,  PTR,  NONE, NONE)
+#else
+#define FBX_VA_SYSCALL_WIDTH(X) \
+	X(SYS_statfs64,          PTR,  LONG, PTR,  NONE, NONE, NONE) \
+	X(SYS_fstatfs64,         I32,  LONG, PTR,  NONE, NONE, NONE) \
+	X(SYS__llseek,           I32,  LONG, LONG, PTR,  I32,  NONE)
+#endif
+#define FBX_VA_SYSCALL(X) FBX_VA_SYSCALL_L5F(X) FBX_VA_SYSCALL_COMMON(X) FBX_VA_SYSCALL_WIDTH(X)
 /* SYS_futex's row covers only (uaddr, op). The rest depends on
  * op & FUTEX_CMD_MASK (FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME masked off).
  *

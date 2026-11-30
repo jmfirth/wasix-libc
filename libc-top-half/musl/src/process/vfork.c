@@ -29,6 +29,7 @@ pid_t vfork(void) {
 
 #include <errno.h>
 #include <setjmp.h>
+#include <stdlib.h>
 #include "fbx_fork.h"
 
 // The jump buffers used by setjmp/longjmp to restore the parent context
@@ -58,12 +59,86 @@ static __FBX_THREAD_LOCAL pid_t __child_pid;
 // proc_exit and proc_exec both return in the parent process after the child has
 // exited or execed, so we need to longjmp back to the original context in those
 // cases.
+// firebox#J13: the per-process state this libc keeps in MEMORY.
+//
+// Linux's vfork child borrows the parent's memory and nothing else: its cwd,
+// signal dispositions and rlimits are its own copies (clone(CLONE_VM|
+// CLONE_VFORK), no CLONE_FS, no CLONE_SIGHAND). The host keeps a separate
+// process for the child, but three pieces of per-process state live in libc
+// memory here, which the child shares, so whatever the child changed in them
+// before exec or _exit used to become the parent's: the cwd mirror (chdir.c),
+// the signal dispositions (signal/sigaction.c) and the rlimit table
+// (misc/setrlimit.c). MEASURED in both families: after a child's chdir, the
+// parent's relative pathnames resolved in the child's directory; after a
+// child's signal(SIGPIPE, SIG_DFL), the parent's SIG_IGN was gone.
+//
+// Each owner keeps its state copy-on-write for the vforking thread: the
+// bracket below opens it in the parent, before the host swaps in the child
+// (which then runs on this same thread), and closes it when the parent
+// resumes, restoring what the child changed. The parent's resume always comes
+// back through this function: exec and _exit return into the parent and
+// longjmp to the vfork() call site (__vfork_restore), which calls
+// __vfork_internal again with a nonzero setjmp result.
+//
+// The owners are weak: a static link without chdir() or setrlimit() has no
+// cwd mirror or rlimit table to protect. sigaction.o is in every link.
+//
+// The record is one heap block, allocated in the parent before the host is
+// asked. A vfork that cannot get it fails ENOMEM, which vfork(2) lists; the
+// alternative, a child whose changes the parent inherits, is the defect.
+hidden size_t __fbx_sig_vfork_size(void);
+hidden void __fbx_sig_vfork_begin(void *);
+hidden void *__fbx_sig_vfork_end(void);
+hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
+hidden void __fbx_rlimit_vfork_begin(void *) __attribute__((__weak__));
+hidden void __fbx_rlimit_vfork_end(void) __attribute__((__weak__));
+__attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __attribute__((__weak__));
+
+#define FBX_VFORK_ALIGN(n) (((n) + 15) & ~(size_t)15)
+
+// Non-null while this thread is a vfork child: the open bracket's record. A
+// child that calls vfork() again opens no second bracket over it (the host
+// refuses a nested vfork, and the outer record must survive that refusal).
+static __FBX_THREAD_LOCAL void *__vfork_record;
+
+static int fbx_vfork_begin(void) {
+  size_t sig = FBX_VFORK_ALIGN(__fbx_sig_vfork_size());
+  size_t rl = __fbx_rlimit_vfork_size ? __fbx_rlimit_vfork_size() : 0;
+  unsigned char *block = calloc(1, sig + rl);
+  if (!block)
+    return -1;
+  __fbx_sig_vfork_begin(block);
+  if (rl)
+    __fbx_rlimit_vfork_begin(block + sig);
+  __vfork_record = block;
+  return 0;
+}
+
+// In the parent: after the child ended, or when the host refused the vfork
+// (the child then never ran and nothing is rewritten).
+static void fbx_vfork_end(void) {
+  __vfork_record = 0;
+  if (__fbx_rlimit_vfork_end)
+    __fbx_rlimit_vfork_end();
+  if (__wasilibc_cwd_vfork_end)
+    __wasilibc_cwd_vfork_end();
+  free(__fbx_sig_vfork_end());
+}
+
 pid_t __vfork_internal(int setjmp_result) {
   if (setjmp_result == 0) {
+    // firebox#J13: open the bracket in the parent (see above).
+    int bracket = !__vfork_record;
+    if (bracket && fbx_vfork_begin() != 0) {
+      errno = ENOMEM;
+      return (pid_t)-1;
+    }
     // Swaps our env with a shallow clone
     int ret = __wasi_proc_fork_env(&__child_pid);
     if (ret != 0) {
       // Fork failed
+      if (bracket)
+        fbx_vfork_end();
       errno = __wasilibc_errno_from_wasi(ret);
       return (pid_t)-1;
     }
@@ -76,7 +151,9 @@ pid_t __vfork_internal(int setjmp_result) {
     // In the child vfork returns 0
     return (pid_t)0;
   } else {
-    // In the parent vfork returns the child pid
+    // In the parent vfork returns the child pid, with the parent's own
+    // per-process state back in place (firebox#J13).
+    fbx_vfork_end();
     return __child_pid;
   }
 }

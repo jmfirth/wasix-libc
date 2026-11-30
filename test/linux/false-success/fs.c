@@ -33,6 +33,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -384,6 +385,88 @@ static int row_vfork(const char *self)
 	}
 	WHY("_exit child %d (want 7), exec child %d (want 9), canary %#x", code[0], code[1], canary);
 	return code[0] == 7 && code[1] == 9 && canary == 0x5eed;
+}
+
+/* firebox#J13: a vfork child borrows the parent's memory and nothing else.
+ * Its cwd, signal dispositions, signal mask and rlimits are its own (no
+ * CLONE_FS, no CLONE_SIGHAND), so what it changes before _exit or exec must
+ * not be the parent's afterwards, while the program it execs must see the
+ * child's cwd and dispositions. Firebox keeps all four in libc memory, which
+ * the child shares; this row used to read the child's values back in the
+ * parent, at rc 0 (the fail-open #J13 names). */
+static void vfork_state_usr1(int sig) { (void)sig; }
+static int vfork_state_child(void)
+{
+	char cwd[512];
+	struct sigaction sa;
+	int r = 0;
+	if (getcwd(cwd, sizeof cwd) && strlen(cwd) >= 4 && !strcmp(cwd + strlen(cwd) - 4, "/vfc")) r |= 1;
+	if (sigaction(SIGPIPE, 0, &sa) == 0 && sa.sa_handler == SIG_DFL) r |= 2;
+	return r;
+}
+static int row_vfork_child_state(const char *dir, const char *self)
+{
+	char sub[512], mark[512], here[512];
+	snprintf(sub, sizeof sub, "%s/vfc", dir);
+	snprintf(mark, sizeof mark, "%s/vfc_mark", dir);
+	mkdir(sub, 0755);
+	mkdir(mark, 0755);
+	if (!getcwd(here, sizeof here) || chdir(dir) != 0) { WHY("chdir: %s", strerror(errno)); return 0; }
+	struct rlimit lim = {1 << 20, RLIM_INFINITY}, got;
+	setrlimit(RLIMIT_FSIZE, &lim);
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGUSR1, vfork_state_usr1);
+	sigset_t usr2, mask;
+	sigemptyset(&usr2);
+	sigaddset(&usr2, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &usr2, 0);
+	int bad = 0, code = -1;
+	char seen[160] = "";
+	for (int i = 0; i < 2; i++) {
+		pid_t p = vfork();
+		if (p == 0) {
+			struct rlimit c = {4096, 8192};
+			if (chdir("vfc") != 0) _exit(100);
+			signal(SIGPIPE, SIG_DFL);
+			signal(SIGUSR1, SIG_DFL);
+			setrlimit(RLIMIT_FSIZE, &c);
+			sigprocmask(SIG_UNBLOCK, &usr2, 0);
+			if (i) {
+				char *a[] = {(char *)self, "--vfork-state-child", 0};
+				execv(self, a);
+				_exit(101);
+			}
+			_exit(0);
+		}
+		if (p < 0) { WHY("vfork: %s", strerror(errno)); bad = 1; break; }
+		int st = 0;
+		waitpid(p, &st, 0);
+		if (i) code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+		struct stat s;
+		struct sigaction pipe_sa, usr1_sa;
+		sigaction(SIGPIPE, 0, &pipe_sa);
+		sigaction(SIGUSR1, 0, &usr1_sa);
+		getrlimit(RLIMIT_FSIZE, &got);
+		sigprocmask(SIG_BLOCK, 0, &mask);
+		int rel = stat("vfc_mark", &s) == 0;
+		int pipe_ign = pipe_sa.sa_handler == SIG_IGN, usr1_h = usr1_sa.sa_handler == vfork_state_usr1;
+		int fsize = got.rlim_cur == (1 << 20) && got.rlim_max == RLIM_INFINITY;
+		int blocked = sigismember(&mask, SIGUSR2) == 1;
+		if (!(rel && pipe_ign && usr1_h && fsize && blocked)) {
+			bad = 1;
+			snprintf(seen, sizeof seen, "after %s: relative stat %d, SIGPIPE ignored %d, SIGUSR1 handler %d, "
+			         "FSIZE kept %d, SIGUSR2 blocked %d", i ? "exec" : "_exit", rel, pipe_ign, usr1_h, fsize, blocked);
+		}
+	}
+	sigprocmask(SIG_UNBLOCK, &usr2, 0);
+	signal(SIGPIPE, SIG_DFL);
+	signal(SIGUSR1, SIG_DFL);
+	lim.rlim_cur = RLIM_INFINITY;
+	setrlimit(RLIMIT_FSIZE, &lim);
+	chdir(here);
+	WHY("parent %s; exec'd child saw cwd .../vfc %d, SIGPIPE SIG_DFL %d (code %d, want 3)",
+	    bad ? seen : "kept all of its state", code >= 0 && (code & 1), code >= 0 && (code & 2) != 0, code);
+	return !bad && code == 3;
 }
 
 /* ==== firebox#B16 L7: control messages ====================================
@@ -896,6 +979,7 @@ static void on_alarm(int sig) { (void)sig; }
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
+	if (argc > 1 && !strcmp(argv[1], "--vfork-state-child")) return vfork_state_child();
 	if (argc > 4 && !strcmp(argv[1], "--opath-child")) return opath_child(argv + 2);
 	struct sigaction sa = {0};
 	sa.sa_handler = on_alarm; /* no SA_RESTART: the blocked call returns EINTR */
@@ -924,6 +1008,7 @@ int main(int argc, char **argv)
 	ROW("eventfd_nonblock_cloexec", row_eventfd_flags());
 	ROW("mknodat_at_fdcwd", row_mknodat_cwd(dir));
 	ROW("vfork_exit_exec", row_vfork(argv[0]));
+	ROW("vfork_child_state", row_vfork_child_state(dir, argv[0]));
 	ROW("cmsg_layout", row_cmsg_layout());
 	ROW("scm_rights_stream", row_scm_rights(dir, SOCK_STREAM));
 	ROW("scm_rights_dgram", row_scm_rights(dir, SOCK_DGRAM));

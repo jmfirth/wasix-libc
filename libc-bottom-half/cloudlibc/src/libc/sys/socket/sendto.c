@@ -10,7 +10,15 @@
 #include <wasi/libc.h>
 
 ssize_t sendto(int socket, const void *restrict buffer, size_t length, int flags, const struct sockaddr *restrict addr, socklen_t addrlen) {
-  if (buffer == NULL || addr == NULL) {
+  // A NULL address is send() (POSIX XSH sendto: a connection-mode socket
+  // ignores the address, and Linux sends a connected datagram socket's data
+  // to its peer); refusing it failed every sendto(fd, buf, n, 0, NULL, 0)
+  // with EINVAL (firebox#B67 probe, MEASURED against Alpine: AF_UNIX stream
+  // and datagram, connected UDP). send() reports an unconnected socket.
+  if (addr == NULL) {
+    return send(socket, buffer, length, flags);
+  }
+  if (buffer == NULL) {
 	  errno = EINVAL;
 	  return -1;
   }
