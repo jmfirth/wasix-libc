@@ -163,6 +163,18 @@ pid_t fork(void)
 	return _fork_internal(1);
 }
 
+#ifndef __wasilibc_unmodified_upstream
+/* firebox#8PN — what the kernel does to a fork child's memory before the child
+ * runs (kernel/fork.c dup_mmap): memory locks are not inherited, a
+ * MADV_WIPEONFORK page starts zero-filled, a MADV_DONTFORK page is not mapped.
+ * The emulated-mman object keeps that per-page state and applies it here,
+ * after fork()'s locks are released (it may munmap, which may free) and before
+ * the atfork child handlers run. A program that never links mmap has no such
+ * state, hence the weak default. */
+static void __fbx_no_mman_fork_child(void) { }
+weak_alias(__fbx_no_mman_fork_child, __wasix_mman_fork_child);
+#endif
+
 pid_t _fork_internal(int copy_mem)
 {
 	sigset_t set;
@@ -204,6 +216,11 @@ pid_t _fork_internal(int copy_mem)
 	}
 #ifdef __wasilibc_unmodified_upstream
 	__restore_sigs(&set);
+#else
+	if (!ret && copy_mem) {
+		__wasix_mman_fork_child();
+		errno = errno_save;
+	}
 #endif
 	__fork_handler(!ret);
 	if (ret<0) errno = errno_save;

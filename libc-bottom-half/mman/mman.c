@@ -393,8 +393,9 @@ static void wasix_map_count_dec(void) {
 // RLIMIT_MEMLOCK gate (Linux performs the permission check INDEPENDENTLY of the
 // residency it guarantees) and the msync(MS_INVALIDATE)->EBUSY-on-locked rule.
 // Atomics keep the threaded build race-free (mirroring g_map_count above); the
-// counters ride proc_fork's private-memory copy exactly like g_map_count (a
-// child inherits the parent's locked state, as on Linux). geteuid()==0 ==
+// counters ride proc_fork's private-memory copy like g_map_count, and a fork
+// child clears them (firebox#8PN, __wasix_mman_fork_child): Linux does not
+// inherit memory locks or mlockall() across fork. geteuid()==0 ==
 // holds CAP_IPC_LOCK (the sandbox has no fine-grained cap set; root ==
 // privileged — the same model as the fs check_access root-bypass).
 static int    g_mlock_mode;     // mlockall() flags in effect: 0 | MCL_CURRENT | MCL_FUTURE
@@ -752,6 +753,13 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
 // reservation could hand it out a second time. Entries never overlap each other:
 // a plain MAP_FIXED first unmaps whatever fixed range it replaces.
 #define WASIX_MMAN_FIXED_MAX 4096
+// firebox#8PN: what a mapping maps, as madvise() sees it (Linux's vma_is_anonymous,
+// vm_file and VM_SHARED). WASIX_VMA_HOLE is no mapping at all.
+#define WASIX_VMA_HOLE 0
+#define WASIX_VMA_ANON 1          // private anonymous (and memory no registry owns)
+#define WASIX_VMA_PRIVATE_FILE 2
+#define WASIX_VMA_SHARED_ANON 3
+#define WASIX_VMA_SHARED_FILE 4
 // `owned` (firebox#RZA): 1 iff mman PROVED the range unowned when it mapped it
 // (a MAP_FIXED_NOREPLACE success, or a MAP_FIXED that landed wholly in fresh
 // growth / a tracked hole). Only an owned range is handed back to the hole list
@@ -770,9 +778,16 @@ static struct {
     int host_copy;
     off_t wb_off;
     int anon_shared;   // firebox#6RT: MAP_SHARED anonymous (or /dev/zero) memory (fork refuses)
-    int prot;          // firebox#KPQ: the entry's protection; -1 once an mprotect()
-                       // changed only part of it (mremap() then refuses it EFAULT,
-                       // as Linux refuses a range that spans two VMAs)
+    int prot;          // firebox#KPQ: the entry's protection. firebox#8PN: exact —
+                       // mprotect() of part of an entry splits it, as Linux splits
+                       // a VMA, so DONTNEED can put back the protection it lifts
+    // firebox#8PN: what the entry maps, for madvise(): DONTNEED zero-fills
+    // private anonymous memory, re-reads a private file mapping from its file,
+    // and leaves shared memory alone (it is the object's). `src_fd` is a dup of
+    // a MAP_PRIVATE file mapping's descriptor, its file read again from
+    // `wb_off + (x - addr)`; -1 for every other kind.
+    int kind;          // WASIX_VMA_*
+    int src_fd;
 } g_fixed_maps[WASIX_MMAN_FIXED_MAX];
 static int g_fixed_count;
 
@@ -813,6 +828,165 @@ struct wasix_frag {
 static struct wasix_frag *g_frags;
 static size_t g_frag_count;
 static size_t g_frag_cap;
+
+// ── firebox#8PN: per-page VMA state ─────────────────────────────────────────
+// Linux keeps four facts about a page in its VMA (or, for a guard, its page
+// table) that madvise() and mlock() set and that change what later calls do:
+//   WASIX_PG_LOCKED    VM_LOCKED (mlock, mlockall): DONTNEED, FREE, COLD,
+//                      PAGEOUT and GUARD_INSTALL refuse the page (EINVAL);
+//   WASIX_PG_WIPE      VM_WIPEONFORK: a fork child sees the page zero-filled;
+//   WASIX_PG_DONTFORK  VM_DONTCOPY: a fork child does not have the page;
+//   WASIX_PG_GUARD     a guard marker: every access faults (the host keeps the
+//                      page PROT_NONE whatever mprotect() asks), until
+//                      MADV_GUARD_REMOVE or munmap.
+// They apply to any memory, not only to what mmap() returned (Linux's heap and
+// stack are VMAs too), so they live here, as page ranges, rather than in the
+// three mapping registries: sorted, disjoint, merged when neighbours agree, and
+// never holding a range with no bit set. A new mapping starts with none of them
+// (mmap() clears its range) and munmap() drops them with the pages. The storage
+// comes from the reservation allocator and grows by doubling, like the fragment
+// table, and is guarded by g_vma_lock.
+#define WASIX_PG_LOCKED 1u
+#define WASIX_PG_WIPE 2u
+#define WASIX_PG_DONTFORK 4u
+#define WASIX_PG_GUARD 8u
+#define WASIX_PG_ALL 15u
+struct wasix_pgflags {
+    uintptr_t start;
+    uintptr_t end;
+    unsigned bits;
+};
+static struct wasix_pgflags *g_pgf;
+static size_t g_pgf_count;
+static size_t g_pgf_cap;
+
+// The bytes a table of `cap` `elt`-byte entries occupies in the reservation
+// allocator (it rounds every allocation to its page).
+static size_t wasix_table_bytes(size_t cap, size_t elt) {
+    return (cap * elt + WASIX_MMAN_PAGE_SIZE - 1) & ~(size_t)(WASIX_MMAN_PAGE_SIZE - 1);
+}
+
+// Room for `extra` more entries. Caller holds g_vma_lock; takes g_res_lock.
+static int wasix_pgf_reserve_locked(size_t extra) {
+    if (g_pgf_count + extra <= g_pgf_cap) return 0;
+    size_t ncap = g_pgf_cap ? g_pgf_cap : 128;
+    while (ncap < g_pgf_count + extra) {
+        if (__builtin_mul_overflow(ncap, (size_t)2, &ncap)) return -1;
+    }
+    size_t bytes;
+    if (__builtin_mul_overflow(ncap, sizeof(struct wasix_pgflags), &bytes)) return -1;
+    int needs_zero;
+    struct wasix_pgflags *n = wasix_res_alloc(WASIX_MMAN_PAGE_SIZE, bytes, &needs_zero);
+    if (n == NULL) return -1;
+    if (g_pgf_count) memcpy(n, g_pgf, g_pgf_count * sizeof *n);
+    if (g_pgf != NULL) {
+        wasix_res_lock_acquire();
+        wasix_res_free_insert((uintptr_t)g_pgf, wasix_table_bytes(g_pgf_cap, sizeof *n));
+        wasix_res_lock_release();
+    }
+    g_pgf = n;
+    g_pgf_cap = ncap;
+    return 0;
+}
+
+// How many entries an update of [a, b) can add: one per range it splits at an
+// edge, and — when it sets a bit — one per gap between the ranges it covers.
+static size_t wasix_pgf_need_locked(uintptr_t a, uintptr_t b, unsigned set) {
+    size_t splits = 0, covered = 0;
+    for (size_t i = 0; i < g_pgf_count; i++) {
+        if (g_pgf[i].start < a && a < g_pgf[i].end) splits++;
+        if (g_pgf[i].start < b && b < g_pgf[i].end) splits++;
+        if (g_pgf[i].start < b && a < g_pgf[i].end) covered++;
+    }
+    return splits + (set ? covered + 1 : 0);
+}
+
+// Insert `e` at index `i`. Caller reserved the slot.
+static void wasix_pgf_insert_locked(size_t i, struct wasix_pgflags e) {
+    memmove(&g_pgf[i + 1], &g_pgf[i], (g_pgf_count - i) * sizeof *g_pgf);
+    g_pgf[i] = e;
+    g_pgf_count++;
+}
+
+// Set `set` and clear `clear` on every page of [a, b). Returns 0, or -1 with
+// nothing changed when the table cannot grow — ENOMEM, Linux's answer when a
+// VMA split would pass the mapping limit. Caller holds g_vma_lock.
+static int wasix_pgf_update_locked(uintptr_t a, uintptr_t b, unsigned set, unsigned clear) {
+    if (a >= b) return 0;
+    const size_t need = wasix_pgf_need_locked(a, b, set);
+    if (need != 0 && wasix_pgf_reserve_locked(need) != 0) return -1;
+    // Split the ranges that straddle either edge, so every range is wholly
+    // inside or wholly outside [a, b).
+    for (size_t i = 0; i < g_pgf_count; i++) {
+        const uintptr_t x = g_pgf[i].start < a && a < g_pgf[i].end   ? a
+                            : g_pgf[i].start < b && b < g_pgf[i].end ? b
+                                                                     : 0;
+        if (x == 0) continue;
+        struct wasix_pgflags tail = g_pgf[i];
+        tail.start = x;
+        g_pgf[i].end = x;
+        wasix_pgf_insert_locked(i + 1, tail);
+    }
+    size_t i = 0;
+    while (i < g_pgf_count && g_pgf[i].end <= a) i++;
+    uintptr_t c = a;
+    for (; i < g_pgf_count && g_pgf[i].start < b; i++) {
+        if (set && g_pgf[i].start > c) {
+            const struct wasix_pgflags gap = {c, g_pgf[i].start, set};
+            wasix_pgf_insert_locked(i, gap);
+            i++;
+        }
+        g_pgf[i].bits = (g_pgf[i].bits & ~clear) | set;
+        c = g_pgf[i].end;
+    }
+    if (set && c < b) {
+        const struct wasix_pgflags gap = {c, b, set};
+        wasix_pgf_insert_locked(i, gap);
+    }
+    // Drop the ranges left with no bit, and merge neighbours that agree.
+    size_t o = 0;
+    for (size_t j = 0; j < g_pgf_count; j++) {
+        if (g_pgf[j].bits == 0) continue;
+        if (o && g_pgf[o - 1].end == g_pgf[j].start && g_pgf[o - 1].bits == g_pgf[j].bits) {
+            g_pgf[o - 1].end = g_pgf[j].end;
+            continue;
+        }
+        g_pgf[o++] = g_pgf[j];
+    }
+    g_pgf_count = o;
+    return 0;
+}
+
+// The bits of the page holding `x`; *run_end receives where they next change.
+static unsigned wasix_pgf_at_locked(uintptr_t x, uintptr_t *run_end) {
+    for (size_t i = 0; i < g_pgf_count; i++) {
+        if (x < g_pgf[i].start) {
+            *run_end = g_pgf[i].start;
+            return 0;
+        }
+        if (x < g_pgf[i].end) {
+            *run_end = g_pgf[i].end;
+            return g_pgf[i].bits;
+        }
+    }
+    *run_end = UINTPTR_MAX;
+    return 0;
+}
+
+// munmap() of [a, b): the pages go, and their state with them. A guard's host
+// protection is lifted first, so whatever is mapped there next is accessible.
+// Cannot fail when the caller reserved wasix_pgf_need_locked(a, b, 0) slots.
+// Caller holds g_vma_lock.
+static void wasix_pgf_unmap_locked(uintptr_t a, uintptr_t b) {
+    for (size_t i = 0; i < g_pgf_count; i++) {
+        if (!(g_pgf[i].start < b && a < g_pgf[i].end) || !(g_pgf[i].bits & WASIX_PG_GUARD))
+            continue;
+        const uintptr_t s = g_pgf[i].start > a ? g_pgf[i].start : a;
+        const uintptr_t e = g_pgf[i].end < b ? g_pgf[i].end : b;
+        (void)__wasilibc_mprotect_host(s, (size_t)(e - s), PROT_READ | PROT_WRITE);
+    }
+    (void)wasix_pgf_update_locked(a, b, 0, WASIX_PG_ALL);
+}
 
 // firebox#V12 gap #3 (inode-lifetime pinning): a window-routed mmap of a
 // /dev/shm object must keep that object's INODE alive as long as the mapping
@@ -1264,7 +1438,7 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
     // it before anything changes, so a failure leaves the registry as it was.
     // Raw imports throughout (fd_dup, fd_close): close() is a cancellation point,
     // and the caller holds g_vma_lock (see wasix_fixed_disarm_writeback).
-    int tail_fd = -1;
+    int tail_fd = -1, tail_src = -1;
     for (int i = 0; i < g_fixed_count; i++) {
         uintptr_t fa = g_fixed_maps[i].addr;
         uintptr_t fb = fa + g_fixed_maps[i].len;
@@ -1276,6 +1450,15 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
                     return -1;
                 tail_fd = nfd;
             }
+            // firebox#8PN: and so does the tail of a private file mapping.
+            if (g_fixed_maps[i].src_fd >= 0) {
+                int nfd = -1;
+                if (__wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].src_fd, &nfd) != 0) {
+                    if (tail_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)tail_fd);
+                    return -1;
+                }
+                tail_src = nfd;
+            }
         }
     }
     for (int i = 0; i < g_fixed_count;) {
@@ -1286,17 +1469,21 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
         uintptr_t e = fb < b ? fb : b;
         int owned = g_fixed_maps[i].owned;
         const int wb_fd = g_fixed_maps[i].wb_fd;
+        const int src_fd = g_fixed_maps[i].src_fd;
         const off_t wb_off = g_fixed_maps[i].wb_off;
         // firebox#MMP: the piece's stores reach the file before it goes away.
         wasix_fixed_writeback_locked(i, s, e, 1);
         if (s == fa && e == fb) {
             if (wb_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)wb_fd);
+            if (src_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)src_fd);
             g_fixed_maps[i] = g_fixed_maps[--g_fixed_count];   // re-examine slot i
         } else {
             if (s == fa) {                                     // head unmapped
                 g_fixed_maps[i].addr = e;
                 g_fixed_maps[i].len = (size_t)(fb - e);
-                if (wb_fd >= 0) g_fixed_maps[i].wb_off = wb_off + (off_t)(e - fa);
+                // The offset of the entry's first byte, whatever it maps
+                // (firebox#8PN: a private file mapping reads its file from it).
+                g_fixed_maps[i].wb_off = wb_off + (off_t)(e - fa);
             } else {                                           // tail (and maybe middle)
                 g_fixed_maps[i].len = (size_t)(s - fa);
                 if (e != fb) {                                 // middle: split off the tail
@@ -1308,6 +1495,8 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
                     g_fixed_maps[g_fixed_count].wb_off = wb_off + (off_t)(e - fa);
                     g_fixed_maps[g_fixed_count].anon_shared = g_fixed_maps[i].anon_shared;
                     g_fixed_maps[g_fixed_count].prot = g_fixed_maps[i].prot;
+                    g_fixed_maps[g_fixed_count].kind = g_fixed_maps[i].kind;
+                    g_fixed_maps[g_fixed_count].src_fd = src_fd >= 0 ? tail_src : -1;
                     g_fixed_count++;
                 }
             }
@@ -1388,12 +1577,22 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     if ((flags & MAP_SHARED) && !(flags & MAP_ANON) && (prot & PROT_WRITE) && fd >= 0 &&
         (wb_fd = dup(fd)) < 0)
         return MAP_FAILED;
+    // firebox#8PN: a MAP_PRIVATE file mapping keeps a dup of its fd too, so
+    // madvise(MADV_DONTNEED) can drop the private copy of a page and read the
+    // file's bytes again, as Linux refaults it from the page cache.
+    int src_fd = -1;
+    const int private_file = !(flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0;
+    if (private_file && (src_fd = dup(fd)) < 0) {
+        if (wb_fd >= 0) (void)close(wb_fd);
+        return MAP_FAILED;
+    }
     int owned;
     wasix_vma_lock_acquire();
     // A live fixed mapping is occupied by definition.
     if (noreplace && wasix_fixed_overlaps(target, span_end)) {
         wasix_vma_lock_release();
         if (wb_fd >= 0) (void)close(wb_fd);
+        if (src_fd >= 0) (void)close(src_fd);
         errno = EEXIST;
         return MAP_FAILED;
     }
@@ -1405,6 +1604,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         const int e = errno;
         wasix_vma_lock_release();
         if (wb_fd >= 0) (void)close(wb_fd);
+        if (src_fd >= 0) (void)close(src_fd);
         errno = e;
         return MAP_FAILED;
     }
@@ -1414,6 +1614,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     if ((wb_fd >= 0 || copy || anon_shared) && g_fixed_count >= WASIX_MMAN_FIXED_MAX - 1) {
         wasix_vma_lock_release();
         if (wb_fd >= 0) (void)close(wb_fd);
+        if (src_fd >= 0) (void)close(src_fd);
         errno = ENOMEM;
         return MAP_FAILED;
     }
@@ -1425,6 +1626,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     if (!noreplace && wasix_fixed_unmap_locked(target, span_end) != 0) {
         wasix_vma_lock_release();
         if (wb_fd >= 0) (void)close(wb_fd);
+        if (src_fd >= 0) (void)close(src_fd);
         errno = ENOMEM;
         return MAP_FAILED;
     }
@@ -1441,6 +1643,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
             wasix_res_lock_release();
             wasix_vma_lock_release();
             if (wb_fd >= 0) (void)close(wb_fd);
+            if (src_fd >= 0) (void)close(src_fd);
             errno = ENOMEM;
             return MAP_FAILED;
         }
@@ -1457,6 +1660,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
             wasix_res_lock_release();
             wasix_vma_lock_release();
             if (wb_fd >= 0) (void)close(wb_fd);
+            if (src_fd >= 0) (void)close(src_fd);
             errno = EEXIST;
             return MAP_FAILED;
         }
@@ -1481,8 +1685,16 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         g_fixed_maps[g_fixed_count].prot = prot;
         g_fixed_count++;
         registered = 1;
-    } else if (wb_fd >= 0) {
-        (void)__wasi_fd_close((__wasi_fd_t)wb_fd);   // unreachable: refused above while the registry was full
+        g_fixed_maps[g_fixed_count - 1].kind =
+            anon_shared ? WASIX_VMA_SHARED_ANON
+            : (flags & MAP_SHARED) ? WASIX_VMA_SHARED_FILE
+            : private_file ? WASIX_VMA_PRIVATE_FILE : WASIX_VMA_ANON;
+        g_fixed_maps[g_fixed_count - 1].src_fd = src_fd;
+    } else {
+        if (wb_fd >= 0)
+            (void)__wasi_fd_close((__wasi_fd_t)wb_fd);   // unreachable: refused above while the registry was full
+        if (src_fd >= 0)
+            (void)__wasi_fd_close((__wasi_fd_t)src_fd);  // the mapping is untracked: nothing re-reads it
     }
     wasix_vma_lock_release();
     // firebox#MMP: MAP_FIXED UNMAPS what it replaces (POSIX: "any previous mapping
@@ -2449,8 +2661,31 @@ void __wasix_mman_fork_unlock(void) {
     wasix_vma_lock_release();
 }
 
-void *mmap(void *addr, size_t length, int prot, int flags,
-           int fd, off_t offset) {
+static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
+                             int fd, off_t offset);
+
+// firebox#8PN: a new mapping is a new VMA — none of the per-page state an earlier
+// mapping of the same pages had (a lock, a guard, fork behaviour) carries over —
+// and it is locked when mlockall(MCL_FUTURE) is in effect.
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    void *p = wasix_mmap_impl(addr, length, prot, flags, fd, offset);
+    if (p == MAP_FAILED) return p;
+    const uintptr_t a = (uintptr_t)p;
+    const uintptr_t b = a + wasix_posix_extent(length);
+    const unsigned set = (wasix_mlock_mode() & MCL_FUTURE) ? WASIX_PG_LOCKED : 0;
+    wasix_vma_lock_acquire();
+    const int rc = wasix_pgf_update_locked(a, b, set, WASIX_PG_ALL);
+    wasix_vma_lock_release();
+    if (rc != 0) {
+        (void)munmap(p, length);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return p;
+}
+
+static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
+                             int fd, off_t offset) {
     // firebox#796: a fixed-address request (blink's wasm64 linear mapping) is
     // placed AT addr rather than malloc'd. MAP_FIXED overwrites whatever is at
     // [addr, addr+len), as on Linux. firebox#RZA: MAP_FIXED_NOREPLACE succeeds
@@ -2989,6 +3224,18 @@ int munmap(void *addr, size_t length) {
             errno = EINVAL;
             return -1;
         }
+        // firebox#8PN: the pages' state goes with them.
+        {
+            const uintptr_t we = wa + wasix_posix_extent(length);
+            wasix_vma_lock_acquire();
+            if (wasix_pgf_reserve_locked(wasix_pgf_need_locked(wa, we, 0)) != 0) {
+                wasix_vma_lock_release();
+                errno = ENOMEM;
+                return -1;
+            }
+            wasix_pgf_unmap_locked(wa, we);
+            wasix_vma_lock_release();
+        }
         // firebox#ZBK: flush a regular-file MAP_SHARED window back to its backing
         // file BEFORE releasing the pin (the release closes the held fd this
         // write-back pwrites to). Whole-mapping flush (SIZE_MAX cap — a window
@@ -3062,7 +3309,8 @@ int munmap(void *addr, size_t length) {
     wasix_vma_lock_acquire();
     for (size_t i = 0; i < g_frag_count; i++)
         if (g_frags[i].start < b && a < g_frags[i].end) n++;
-    if (wasix_frags_would_split_locked(a, b, 0) && wasix_frags_reserve(1) != 0) {
+    if ((wasix_frags_would_split_locked(a, b, 0) && wasix_frags_reserve(1) != 0) ||
+        wasix_pgf_reserve_locked(wasix_pgf_need_locked(a, b, 0)) != 0) {
         wasix_vma_lock_release();
         errno = ENOMEM;
         return -1;
@@ -3090,6 +3338,8 @@ int munmap(void *addr, size_t length) {
     }
     // Each take removes that fragment's overlap with [a, b), so exactly n succeed.
     while (k < n && wasix_frags_take_locked(a, b, &pcs[k], 0)) k++;
+    // firebox#8PN: and the pages' state goes with them (reserved above).
+    wasix_pgf_unmap_locked(a, b);
     wasix_vma_lock_release();
     for (size_t i = 0; i < k; i++) wasix_piece_release(&pcs[i]);
     if (pcs_bytes) {
@@ -3276,52 +3526,465 @@ int mincore(void *addr, size_t length, unsigned char *vec) {
     return 0;
 }
 
-// madvise: hint the kernel about future memory access patterns.
+// ── firebox#8PN: madvise() ──────────────────────────────────────────────────
+// Linux's madvise(2), advice by advice, over every kind of memory this layer
+// maps. Before #8PN every POSIX advice returned 0 and did nothing, and every
+// other one failed EINVAL: MADV_DONTNEED reported success and left the bytes,
+// where Linux zero-fills private anonymous memory and refaults a private file
+// mapping from its file. That is a FALSE SUCCESS an allocator trusts — jemalloc
+// probes it at startup (pages_boot), and one that skipped the probe would hand
+// out stale memory as fresh zeroed pages. Measured: a stock wasm64 ripgrep
+// printed "<jemalloc>: MADV_DONTNEED does not work" on every run.
 //
-// WebAssembly has no MMU, no page caching, and the userspace emulated
-// mmap in this file is malloc()-backed rather than page-backed, so all
-// advice values are semantically meaningless. POSIX permits madvise to
-// be a no-op as long as it validates arguments and returns 0.
+// The walk is Linux's (mm/madvise.c): the advice is checked first, then the
+// address and length; then every mapped piece of the range is advised in
+// address order, an unmapped stretch is skipped and remembered as ENOMEM, and
+// the first piece that refuses the advice stops the walk with its errno (the
+// pieces before it keep the advice, as on Linux). Wasm has no MMU, so dropping
+// a page is writing it: private anonymous pages are zeroed, a private file
+// mapping's pages are read from its file again, and shared memory is left
+// alone — its bytes are the object's, which a refault would show again. The
+// pages' protection is kept: a protected page is opened for the write and
+// given its protection back.
 //
-// We accept all standard POSIX advice values and reject unknown ones
-// with EINVAL.
-int madvise(void *addr, size_t length, int advice) {
-    (void)addr;
-    (void)length;
+// Advice with no effect a program can observe here (the access-pattern hints,
+// the huge-page hints, core-dump selection, COLD and PAGEOUT on memory that
+// is never reclaimed) is validated as Linux validates it and succeeds. Three
+// things Linux configures out are refused as such a kernel refuses them,
+// EINVAL, which is what Alpine's (OrbStack 7.0) kernel answers too: KSM
+// (MERGEABLE, UNMERGEABLE), memory-failure injection (HWPOISON, SOFT_OFFLINE),
+// and MADV_COLLAPSE, for which no range here is eligible. Guard regions need
+// the host's page protection; where it is absent (the browser,
+// sysconf(_SC_MEMORY_PROTECTION) == -1) both guard advices are EINVAL, the
+// answer of a kernel without them.
+#define WASIX_MADV_NORMAL 0
+#define WASIX_MADV_RANDOM 1
+#define WASIX_MADV_SEQUENTIAL 2
+#define WASIX_MADV_WILLNEED 3
+#define WASIX_MADV_DONTNEED 4
+#define WASIX_MADV_FREE 8
+#define WASIX_MADV_REMOVE 9
+#define WASIX_MADV_DONTFORK 10
+#define WASIX_MADV_DOFORK 11
+#define WASIX_MADV_MERGEABLE 12
+#define WASIX_MADV_UNMERGEABLE 13
+#define WASIX_MADV_HUGEPAGE 14
+#define WASIX_MADV_NOHUGEPAGE 15
+#define WASIX_MADV_DONTDUMP 16
+#define WASIX_MADV_DODUMP 17
+#define WASIX_MADV_WIPEONFORK 18
+#define WASIX_MADV_KEEPONFORK 19
+#define WASIX_MADV_COLD 20
+#define WASIX_MADV_PAGEOUT 21
+#define WASIX_MADV_POPULATE_READ 22
+#define WASIX_MADV_POPULATE_WRITE 23
+#define WASIX_MADV_DONTNEED_LOCKED 24
+#define WASIX_MADV_COLLAPSE 25
+#define WASIX_MADV_GUARD_INSTALL 102
+#define WASIX_MADV_GUARD_REMOVE 103
 
+// One stretch of an address range that a single mapping (or a single hole)
+// covers, with one set of per-page bits.
+struct wasix_seg {
+    uintptr_t end;
+    int kind;          // WASIX_VMA_*
+    int prot;          // the mapping's protection; -1 for memory no registry owns
+    int fd;            // PRIVATE_FILE: where its bytes come from; SHARED_*: the object, or -1
+    off_t off;         // the file offset of the stretch's first byte
+    unsigned bits;     // WASIX_PG_*
+};
+
+static uintptr_t wasix_min_above(uintptr_t m, uintptr_t v, uintptr_t x) {
+    return v > x && v < m ? v : m;
+}
+
+// What maps the page at `x`, and how far that holds (never past `lim`). A
+// fixed mapping is preferred, then a window mapping, then the fragment table
+// (the order munmap() and mremap() use). Memory none of them owns is a hole
+// when it is outside linear memory, on the reservation allocator's hole list,
+// or mman's own — a private mapping's allocation outside its fragments (the
+// header prefix, the host-page slack, a piece munmap() could not free) and the
+// two tables. Everything else (static data, the stack, the malloc heap) is
+// private anonymous memory of unknown protection: on Linux it is a private
+// VMA too. Caller holds g_vma_lock; takes g_window_lock and g_res_lock.
+static void wasix_seg_at_locked(uintptr_t x, uintptr_t lim, struct wasix_seg *g) {
+    g->kind = WASIX_VMA_HOLE;
+    g->prot = -1;
+    g->fd = -1;
+    g->off = 0;
+    uintptr_t end = lim;
+    uintptr_t next_fixed = lim;
+    for (int i = 0; i < g_fixed_count; i++) {
+        const uintptr_t fa = g_fixed_maps[i].addr;
+        const uintptr_t fb = fa + g_fixed_maps[i].len;
+        if (fa <= x && x < fb) {
+            g->kind = g_fixed_maps[i].kind;
+            g->prot = g_fixed_maps[i].prot;
+            g->fd = g->kind == WASIX_VMA_PRIVATE_FILE ? g_fixed_maps[i].src_fd
+                                                      : g_fixed_maps[i].wb_fd;
+            g->off = g_fixed_maps[i].wb_off + (off_t)(x - fa);
+            if (fb < end) end = fb;
+            goto bits;
+        }
+        next_fixed = wasix_min_above(next_fixed, fa, x);
+    }
+    if (next_fixed < end) end = next_fixed;
+    wasix_window_lock_acquire();
+    for (int i = 0; i < g_window_count; i++) {
+        const uintptr_t wa = g_window_maps[i].addr;
+        const uintptr_t we = wa + wasix_posix_extent(g_window_maps[i].length);
+        if (wa <= x && x < we) {
+            // An `unshared` entry is private anonymous memory that a window
+            // object stands in for; every other one is a shared object's view.
+            g->kind = g_window_maps[i].unshared ? WASIX_VMA_ANON
+                      : g_window_maps[i].fd >= 0 ? WASIX_VMA_SHARED_FILE
+                                                 : WASIX_VMA_SHARED_ANON;
+            g->prot = g_window_maps[i].prot;
+            g->fd = g_window_maps[i].unshared ? -1 : g_window_maps[i].fd;
+            g->off = g_window_maps[i].offset + (off_t)(x - wa);
+            if (we < end) end = we;
+            break;
+        }
+    }
+    wasix_window_lock_release();
+    if (g->kind != WASIX_VMA_HOLE) goto bits;
+    for (size_t i = 0; i < g_frag_count; i++) {
+        if (g_frags[i].start <= x && x < g_frags[i].end) {
+            const struct map *m = g_frags[i].hdr;
+            g->kind = m->anon_shared            ? WASIX_VMA_SHARED_ANON
+                      : (m->flags & MAP_ANON)   ? WASIX_VMA_ANON
+                      : (m->flags & MAP_SHARED) ? WASIX_VMA_SHARED_FILE
+                                                : WASIX_VMA_PRIVATE_FILE;
+            g->prot = g_frags[i].prot;
+            g->fd = m->fd;
+            g->off = m->offset + (off_t)(x - wasix_map_addr0(m));
+            if (g_frags[i].end < end) end = g_frags[i].end;
+            goto bits;
+        }
+    }
+    {
+        // No registry maps x: find where that stops, and whether x is a hole.
+        int hole = 0;
+        wasix_window_lock_acquire();
+        for (int i = 0; i < g_window_count; i++)
+            end = wasix_min_above(end, g_window_maps[i].addr, x);
+        wasix_window_lock_release();
+        for (size_t i = 0; i < g_frag_count; i++) {
+            end = wasix_min_above(end, g_frags[i].start, x);
+            const struct map *m = g_frags[i].hdr;
+            const uintptr_t lo = wasix_map_addr0(m) - m->prefix;
+            const uintptr_t hi = wasix_map_addr0(m) + m->body_len;
+            if (lo <= x && x < hi) {
+                hole = 1;
+                if (hi < end) end = hi;
+            } else {
+                end = wasix_min_above(end, lo, x);
+            }
+        }
+        const uintptr_t tables[2][2] = {
+            {(uintptr_t)g_frags,
+             (uintptr_t)g_frags + wasix_table_bytes(g_frag_cap, sizeof(struct wasix_frag))},
+            {(uintptr_t)g_pgf,
+             (uintptr_t)g_pgf + wasix_table_bytes(g_pgf_cap, sizeof(struct wasix_pgflags))},
+        };
+        for (int i = 0; i < 2; i++) {
+            if (tables[i][0] == tables[i][1]) continue;
+            if (tables[i][0] <= x && x < tables[i][1]) {
+                hole = 1;
+                if (tables[i][1] < end) end = tables[i][1];
+            } else {
+                end = wasix_min_above(end, tables[i][0], x);
+            }
+        }
+        const uintptr_t mem = (uintptr_t)__builtin_wasm_memory_size(0) * (uintptr_t)65536;
+        if (x >= mem) hole = 1;
+        else if (mem < end) end = mem;
+        wasix_res_lock_acquire();
+        for (struct wasix_res_node *n = g_res_free_head; n != NULL; n = n->next) {
+            const uintptr_t nb = (uintptr_t)n;
+            if (nb >= end) break;                 // address-ordered
+            if (nb <= x && x < nb + n->len) {
+                hole = 1;
+                if (nb + n->len < end) end = nb + n->len;
+                break;
+            }
+            end = wasix_min_above(end, nb, x);
+        }
+        wasix_res_lock_release();
+        g->kind = hole ? WASIX_VMA_HOLE : WASIX_VMA_ANON;
+    }
+bits:;
+    uintptr_t run;
+    g->bits = wasix_pgf_at_locked(x, &run);
+    if (run < end) end = run;
+    g->end = end;
+}
+
+// The protection the host enforces on a stretch now: none on a guard, the
+// mapping's own otherwise (read-write where no registry knows it).
+static int wasix_seg_host_prot(const struct wasix_seg *g) {
+    if (g->bits & WASIX_PG_GUARD) return PROT_NONE;
+    return g->prot < 0 ? (PROT_READ | PROT_WRITE) : wasix_host_prot(g->prot);
+}
+
+// Drop the pages of [a, b) as MADV_DONTNEED does: zero them, then, for a
+// private file mapping, read its file's bytes back over them (past the end of
+// the file they stay zero, as the mapping's tail is). A page already zero is
+// not written, so memory nothing ever touched is not made resident by it. The
+// pages keep the host protection `host_prot`: a page that is not writable is
+// made writable for the duration and then given it back. Raw imports only —
+// the caller holds g_vma_lock, and a cancellation point must not act there.
+static void wasix_drop_pages(uintptr_t a, uintptr_t b, int host_prot, int fd, off_t off) {
+    if (a >= b) return;
+    const int widen = host_prot != (PROT_READ | PROT_WRITE) && wasix_mprotect_capable();
+    if (widen) (void)__wasilibc_mprotect_host(a, (size_t)(b - a), PROT_READ | PROT_WRITE);
+    for (uintptr_t p = a; p < b; p += WASIX_MMAN_SYS_PAGE_SIZE) {
+        const uint64_t *w = (const uint64_t *)p;
+        size_t i = 0;
+        while (i < WASIX_MMAN_SYS_PAGE_SIZE / sizeof *w && w[i] == 0) i++;
+        if (i < WASIX_MMAN_SYS_PAGE_SIZE / sizeof *w) memset((void *)p, 0, WASIX_MMAN_SYS_PAGE_SIZE);
+    }
+    char *body = (char *)a;
+    size_t rem = (size_t)(b - a);
+    while (fd >= 0 && rem > 0) {
+        __wasi_iovec_t iov = {.buf = (uint8_t *)body, .buf_len = rem};
+        __wasi_size_t n = 0;
+        const __wasi_errno_t err =
+            __wasi_fd_pread((__wasi_fd_t)fd, &iov, 1, (__wasi_filesize_t)off, &n);
+        if (err == __WASI_ERRNO_INTR) continue;
+        if (err != 0 || n == 0) break;
+        rem -= (size_t)n;
+        off += (off_t)n;
+        body += (size_t)n;
+    }
+    if (widen) (void)__wasilibc_mprotect_host(a, (size_t)(b - a), host_prot);
+}
+
+// MADV_DONTNEED's effect on one stretch, by what maps it.
+static void wasix_seg_drop(uintptr_t a, uintptr_t b, const struct wasix_seg *g) {
+    if (g->kind == WASIX_VMA_ANON)
+        wasix_drop_pages(a, b, wasix_seg_host_prot(g), -1, 0);
+    else if (g->kind == WASIX_VMA_PRIVATE_FILE)
+        wasix_drop_pages(a, b, wasix_seg_host_prot(g), g->fd, g->off);
+    // A shared mapping's bytes are the object's: a refault reads them again.
+}
+
+// VM_MAYWRITE of a MAP_SHARED file mapping: its descriptor was opened for
+// writing. Read from the descriptor's rights, as fcntl(F_GETFL) derives the
+// access mode, through the raw import (no lock is taken by it).
+static int wasix_fd_writable_raw(int fd) {
+    __wasi_fdstat_t st;
+    return fd >= 0 && __wasi_fd_fdstat_get((__wasi_fd_t)fd, &st) == 0 &&
+           (st.fs_rights_base & __WASI_RIGHTS_FD_WRITE) != 0;
+}
+
+// Apply `advice` to [a, b), one stretch that `g` describes. Returns 0 or the
+// errno Linux's madvise_vma_behavior gives for this VMA. *sync is set when the
+// stretch's bytes must reach its object (MADV_REMOVE on shared memory).
+// Caller holds g_vma_lock.
+static int wasix_advise_locked(uintptr_t a, uintptr_t b, const struct wasix_seg *g,
+                               int advice, int *sync) {
+    const int locked = (g->bits & WASIX_PG_LOCKED) != 0;
     switch (advice) {
-    case POSIX_MADV_NORMAL:
-    case POSIX_MADV_RANDOM:
-    case POSIX_MADV_SEQUENTIAL:
-    case POSIX_MADV_WILLNEED:
-    case POSIX_MADV_DONTNEED:
+    case WASIX_MADV_NORMAL:
+    case WASIX_MADV_RANDOM:
+    case WASIX_MADV_SEQUENTIAL:
+    case WASIX_MADV_WILLNEED:
+    case WASIX_MADV_HUGEPAGE:
+    case WASIX_MADV_NOHUGEPAGE:
+    case WASIX_MADV_DONTDUMP:
+    case WASIX_MADV_DODUMP:
         return 0;
+    case WASIX_MADV_COLD:
+    case WASIX_MADV_PAGEOUT:
+        return locked ? EINVAL : 0;      // can_madv_lru_vma
+    case WASIX_MADV_COLLAPSE:
+        return EINVAL;                   // no stretch here is THP-eligible
+    case WASIX_MADV_DONTNEED:
+        if (locked) return EINVAL;       // madvise_dontneed_free_valid_vma
+        /* fallthrough */
+    case WASIX_MADV_DONTNEED_LOCKED:
+        wasix_seg_drop(a, b, g);
+        return 0;
+    case WASIX_MADV_FREE:
+        // Linux may drop the pages or keep them until the next write; keeping
+        // them is one of the two outcomes it allows. Only private anonymous
+        // memory takes it (vma_is_anonymous).
+        if (locked) return EINVAL;
+        return g->kind == WASIX_VMA_ANON ? 0 : EINVAL;
+    case WASIX_MADV_REMOVE:
+        // madvise_remove: punch a hole in the object behind a writable shared
+        // mapping. Its bytes read as zero from then on, through the mapping and
+        // through read(2) of the file.
+        if (locked) return EINVAL;
+        if (g->kind == WASIX_VMA_ANON) return EINVAL;        // no file
+        if (g->kind == WASIX_VMA_PRIVATE_FILE) return EACCES;
+        if (g->kind == WASIX_VMA_SHARED_FILE && g->fd >= 0 && !wasix_fd_writable_raw(g->fd))
+            return EACCES;
+        wasix_drop_pages(a, b, wasix_seg_host_prot(g), -1, 0);
+        *sync = 1;
+        return 0;
+    case WASIX_MADV_WIPEONFORK:
+        if (g->kind != WASIX_VMA_ANON) return EINVAL;
+        return wasix_pgf_update_locked(a, b, WASIX_PG_WIPE, 0) ? ENOMEM : 0;
+    case WASIX_MADV_KEEPONFORK:
+        return wasix_pgf_update_locked(a, b, 0, WASIX_PG_WIPE) ? ENOMEM : 0;
+    case WASIX_MADV_DONTFORK:
+        return wasix_pgf_update_locked(a, b, WASIX_PG_DONTFORK, 0) ? ENOMEM : 0;
+    case WASIX_MADV_DOFORK:
+        return wasix_pgf_update_locked(a, b, 0, WASIX_PG_DONTFORK) ? ENOMEM : 0;
+    case WASIX_MADV_POPULATE_READ:
+    case WASIX_MADV_POPULATE_WRITE:
+        // Every page is resident already; what is left is the fault the
+        // population would take: a guard page faults (EFAULT), and a page the
+        // access is not allowed on is EINVAL.
+        if (g->bits & WASIX_PG_GUARD) return EFAULT;
+        if (g->prot >= 0 &&
+            !(g->prot & (advice == WASIX_MADV_POPULATE_READ ? PROT_READ : PROT_WRITE)))
+            return EINVAL;
+        return 0;
+    case WASIX_MADV_GUARD_INSTALL:
+        // Zap the pages (as DONTNEED: a private copy is gone, so a page shows
+        // zero or its file again once the guard is removed), then mark them
+        // and have the host fault every access to them.
+        if (locked) return EINVAL;
+        if (wasix_pgf_update_locked(a, b, WASIX_PG_GUARD, 0) != 0) return ENOMEM;
+        wasix_seg_drop(a, b, g);
+        (void)__wasilibc_mprotect_host(a, (size_t)(b - a), PROT_NONE);
+        return 0;
+    case WASIX_MADV_GUARD_REMOVE:
+        if (!(g->bits & WASIX_PG_GUARD)) return 0;
+        if (wasix_pgf_update_locked(a, b, 0, WASIX_PG_GUARD) != 0) return ENOMEM;
+        (void)__wasilibc_mprotect_host(
+            a, (size_t)(b - a), g->prot < 0 ? (PROT_READ | PROT_WRITE) : wasix_host_prot(g->prot));
+        return 0;
+    }
+    return EINVAL;
+}
+
+int madvise(void *addr, size_t length, int advice) {
+    switch (advice) {
+    case WASIX_MADV_NORMAL: case WASIX_MADV_RANDOM: case WASIX_MADV_SEQUENTIAL:
+    case WASIX_MADV_WILLNEED: case WASIX_MADV_DONTNEED: case WASIX_MADV_FREE:
+    case WASIX_MADV_REMOVE: case WASIX_MADV_DONTFORK: case WASIX_MADV_DOFORK:
+    case WASIX_MADV_HUGEPAGE: case WASIX_MADV_NOHUGEPAGE: case WASIX_MADV_DONTDUMP:
+    case WASIX_MADV_DODUMP: case WASIX_MADV_WIPEONFORK: case WASIX_MADV_KEEPONFORK:
+    case WASIX_MADV_COLD: case WASIX_MADV_PAGEOUT: case WASIX_MADV_POPULATE_READ:
+    case WASIX_MADV_POPULATE_WRITE: case WASIX_MADV_DONTNEED_LOCKED:
+    case WASIX_MADV_COLLAPSE: case WASIX_MADV_GUARD_INSTALL: case WASIX_MADV_GUARD_REMOVE:
+        break;
     default:
-        // Linux-specific advice values (MADV_FREE, MADV_REMOVE,
-        // MADV_DONTFORK, etc.) would land here. Returning EINVAL is
-        // conservative; programs that probe for support get a clear
-        // negative answer rather than a silent succeed.
+        // Not an advice (or one this kernel is configured without: KSM,
+        // memory-failure injection).
         errno = EINVAL;
         return -1;
     }
+    const uintptr_t pg = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
+    const uintptr_t start = (uintptr_t)addr;
+    uintptr_t len, end;
+    if ((start & (pg - 1)) != 0 ||
+        __builtin_add_overflow((uintptr_t)length, pg - 1, &len) ||   // PAGE_ALIGN wraps
+        __builtin_add_overflow(start, len & ~(pg - 1), &end)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (end == start) return 0;
+    if ((advice == WASIX_MADV_GUARD_INSTALL || advice == WASIX_MADV_GUARD_REMOVE) &&
+        !wasix_mprotect_capable()) {
+        errno = EINVAL;
+        return -1;
+    }
+    int err = 0, unmapped = 0;
+    // MADV_REMOVE's stretches of shared memory, written to their object once
+    // the lock is dropped (msync takes it).
+    struct { uintptr_t a, b; } sync[8];
+    int nsync = 0;
+    uintptr_t x = start;
+    while (x < end && err == 0) {
+        wasix_vma_lock_acquire();
+        while (x < end && err == 0 && nsync < 8) {
+            struct wasix_seg g;
+            wasix_seg_at_locked(x, end, &g);
+            if (g.kind == WASIX_VMA_HOLE) {
+                unmapped = 1;
+            } else {
+                int want_sync = 0;
+                err = wasix_advise_locked(x, g.end, &g, advice, &want_sync);
+                if (want_sync) {
+                    sync[nsync].a = x;
+                    sync[nsync].b = g.end;
+                    nsync++;
+                }
+            }
+            x = g.end;
+        }
+        wasix_vma_lock_release();
+        for (int i = 0; i < nsync; i++)
+            (void)msync((void *)sync[i].a, (size_t)(sync[i].b - sync[i].a), MS_SYNC);
+        nsync = 0;
+    }
+    if (err == 0 && unmapped) err = ENOMEM;
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    return 0;
 }
 
-// posix_madvise: same as madvise but with the POSIX-namespaced advice
-// constants. The Linux ABI happens to assign identical values to
-// MADV_*=POSIX_MADV_*, so the underlying behavior is identical here.
+// posix_madvise: musl's. POSIX_MADV_DONTNEED may not discard data (POSIX makes
+// it a hint), so it is a success that does nothing — the Linux MADV_DONTNEED
+// it shares a number with would destroy the pages. Every other advice is
+// madvise's, and the result is the error number itself, errno untouched.
 int posix_madvise(void *addr, size_t length, int advice) {
-    (void)addr;
-    (void)length;
+    if (advice == POSIX_MADV_DONTNEED) return 0;
+    const int saved = errno;
+    int r = madvise(addr, length, advice) == 0 ? 0 : errno;
+    errno = saved;
+    return r;
+}
 
-    switch (advice) {
-    case POSIX_MADV_NORMAL:
-    case POSIX_MADV_RANDOM:
-    case POSIX_MADV_SEQUENTIAL:
-    case POSIX_MADV_WILLNEED:
-    case POSIX_MADV_DONTNEED:
-        return 0;
-    default:
-        return EINVAL;  // posix_madvise returns errno directly, not via errno
+// firebox#8PN: what a fork child's memory is on Linux (kernel/fork.c dup_mmap),
+// applied in the child before any of its code runs (fork() calls this after its
+// locks are released, before the atfork child handlers). Memory locks and
+// mlockall() are not inherited; a VM_WIPEONFORK page starts zero-filled; a
+// VM_DONTCOPY page is not mapped. Only a memory-copying fork reaches here.
+void __wasix_mman_fork_child(void) {
+    __atomic_store_n(&g_mlock_mode, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_locked_bytes, 0, __ATOMIC_SEQ_CST);
+    wasix_vma_lock_acquire();
+    for (size_t i = 0; i < g_pgf_count; i++) g_pgf[i].bits &= ~WASIX_PG_LOCKED;
+    for (size_t i = 0; i < g_pgf_count; i++) {
+        if (!(g_pgf[i].bits & WASIX_PG_WIPE)) continue;
+        // WIPEONFORK takes only private anonymous memory; whatever maps a
+        // stretch of it now is what is zeroed.
+        for (uintptr_t x = g_pgf[i].start; x < g_pgf[i].end;) {
+            struct wasix_seg g;
+            wasix_seg_at_locked(x, g_pgf[i].end, &g);
+            if (g.kind == WASIX_VMA_ANON) wasix_drop_pages(x, g.end, wasix_seg_host_prot(&g), -1, 0);
+            x = g.end;
+        }
+    }
+    (void)wasix_pgf_update_locked(0, UINTPTR_MAX, 0, 0);   // drop the now-empty ranges
+    wasix_vma_lock_release();
+    // munmap() of a DONTFORK range clears its bits, so each pass makes progress;
+    // one it refuses (ENOMEM) has its bit dropped instead.
+    for (;;) {
+        uintptr_t a = 0, b = 0;
+        wasix_vma_lock_acquire();
+        for (size_t i = 0; i < g_pgf_count; i++)
+            if (g_pgf[i].bits & WASIX_PG_DONTFORK) {
+                a = g_pgf[i].start;
+                b = g_pgf[i].end;
+                break;
+            }
+        wasix_vma_lock_release();
+        if (a == b) break;
+        if (munmap((void *)a, (size_t)(b - a)) != 0) {
+            wasix_vma_lock_acquire();
+            (void)wasix_pgf_update_locked(a, b, 0, WASIX_PG_DONTFORK);
+            wasix_vma_lock_release();
+            break;
+        }
     }
 }
 
@@ -3333,6 +3996,28 @@ int posix_madvise(void *addr, size_t length, int advice) {
 // range, EINVAL for bad mlockall flags), which we reproduce byte-for-byte. This
 // is the mman-layer sibling of the fs check_access root-bypass — the privilege
 // gate is real even though nothing is physically pinned.
+
+// firebox#8PN: set or clear VM_LOCKED on the pages [addr, addr + len) touches
+// (Linux rounds the start down and the end up). Returns 0, or -1 with ENOMEM
+// when the per-page table cannot grow (a VMA split past the mapping limit).
+static int wasix_lock_pages(const void *addr, size_t len, int lock) {
+    const uintptr_t pg = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
+    const uintptr_t a = (uintptr_t)addr & ~(pg - 1);
+    uintptr_t b;
+    if (__builtin_add_overflow((uintptr_t)addr, (uintptr_t)len, &b) ||
+        __builtin_add_overflow(b, pg - 1, &b))
+        b = UINTPTR_MAX;
+    b &= ~(pg - 1);
+    wasix_vma_lock_acquire();
+    const int rc = wasix_pgf_update_locked(a, b, lock ? WASIX_PG_LOCKED : 0,
+                                           lock ? 0 : WASIX_PG_LOCKED);
+    wasix_vma_lock_release();
+    if (rc != 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
+}
 
 // mlock: errno precedence ENOMEM (range) -> root no-op -> EPERM/EAGAIN -> 0.
 int mlock(const void *addr, size_t len) {
@@ -3346,7 +4031,7 @@ int mlock(const void *addr, size_t len) {
     // (mlock/5-1 valid range; mlock/10-1 unaligned — Linux rounds down, does not
     // require alignment, so we succeed rather than EINVAL).
     if (wasix_has_ipc_lock()) {
-        return 0;
+        return wasix_lock_pages(addr, len, 1);
     }
     rlim_t lim = wasix_memlock_limit();
     // rlim_cur == 0 + unprivileged -> EPERM (mlock/12-1: setrlimit(MEMLOCK,{0,0})
@@ -3360,6 +4045,7 @@ int mlock(const void *addr, size_t len) {
         errno = EAGAIN;
         return -1;
     }
+    if (wasix_lock_pages(addr, len, 1) != 0) return -1;
     __atomic_fetch_add(&g_locked_bytes, len, __ATOMIC_SEQ_CST);
     return 0;
 }
@@ -3371,6 +4057,7 @@ int munlock(const void *addr, size_t len) {
         errno = ENOMEM;
         return -1;
     }
+    if (wasix_lock_pages(addr, len, 0) != 0) return -1;
     // Advisory accounting, clamped at 0 (never underflow the counter).
     size_t locked = wasix_locked_bytes();
     if (locked >= len) {
@@ -3381,8 +4068,38 @@ int munlock(const void *addr, size_t len) {
     return 0;
 }
 
-// mlockall: EINVAL (bad flags) -> root no-op -> EPERM/ENOMEM -> 0.
+static int wasix_mlockall_checked(int flags);
+
+// mlockall: EINVAL (bad flags) -> root no-op -> EPERM/ENOMEM -> 0. firebox#8PN:
+// MCL_CURRENT locks every page mapped now — linear memory and each window
+// mapping; a later mapping is locked only under MCL_FUTURE (see mmap()).
 int mlockall(int flags) {
+    if (wasix_mlockall_checked(flags) != 0) return -1;
+    if (!(flags & MCL_CURRENT)) return 0;
+    const uintptr_t mem = (uintptr_t)__builtin_wasm_memory_size(0) * (uintptr_t)65536;
+    int rc;
+    wasix_vma_lock_acquire();
+    rc = wasix_pgf_update_locked(0, mem, WASIX_PG_LOCKED, 0);
+    wasix_window_lock_acquire();
+    struct { uintptr_t a, b; } win[16];
+    int nwin = 0;
+    for (int i = 0; i < g_window_count && nwin < 16; i++) {
+        win[nwin].a = g_window_maps[i].addr;
+        win[nwin].b = g_window_maps[i].addr + wasix_posix_extent(g_window_maps[i].length);
+        nwin++;
+    }
+    wasix_window_lock_release();
+    for (int i = 0; i < nwin && rc == 0; i++)
+        rc = wasix_pgf_update_locked(win[i].a, win[i].b, WASIX_PG_LOCKED, 0);
+    wasix_vma_lock_release();
+    if (rc != 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
+}
+
+static int wasix_mlockall_checked(int flags) {
     // flags==0 (mlockall/13-1) or bits outside MCL_CURRENT|MCL_FUTURE
     // (mlockall/13-2) -> EINVAL, before the mode is recorded.
     if (flags == 0 || (flags & ~(MCL_CURRENT | MCL_FUTURE))) {
@@ -3417,6 +4134,10 @@ int mlockall(int flags) {
 int munlockall(void) {
     __atomic_store_n(&g_mlock_mode, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_locked_bytes, 0, __ATOMIC_SEQ_CST);
+    // firebox#8PN: clearing a bit everywhere splits nothing, so this cannot fail.
+    wasix_vma_lock_acquire();
+    (void)wasix_pgf_update_locked(0, UINTPTR_MAX, 0, WASIX_PG_LOCKED);
+    wasix_vma_lock_release();
     return 0;
 }
 
@@ -3461,6 +4182,40 @@ static int wasix_frags_split_at_locked(uintptr_t x) {
             g_frags[g_frag_count - 1].prot = prot;
             return 0;
         }
+    }
+    return 0;
+}
+
+// firebox#8PN: split the fixed mapping that strictly contains `x` in two, as
+// Linux splits a VMA whose protection changes in part, so every entry keeps one
+// exact protection — what madvise() gives back to a page it opened to drop it.
+// A held descriptor is duplicated for the new entry (raw imports: the caller
+// holds g_vma_lock). Returns -1, nothing changed, when the registry is full or
+// a descriptor cannot be duplicated: ENOMEM.
+static int wasix_fixed_split_at_locked(uintptr_t x) {
+    for (int i = 0; i < g_fixed_count; i++) {
+        const uintptr_t fa = g_fixed_maps[i].addr;
+        const uintptr_t fb = fa + g_fixed_maps[i].len;
+        if (!(fa < x && x < fb)) continue;
+        if (g_fixed_count >= WASIX_MMAN_FIXED_MAX) return -1;
+        int wb = -1, src = -1;
+        if (g_fixed_maps[i].wb_fd >= 0 &&
+            __wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].wb_fd, &wb) != 0)
+            return -1;
+        if (g_fixed_maps[i].src_fd >= 0 &&
+            __wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].src_fd, &src) != 0) {
+            if (wb >= 0) (void)__wasi_fd_close((__wasi_fd_t)wb);
+            return -1;
+        }
+        g_fixed_maps[g_fixed_count] = g_fixed_maps[i];
+        g_fixed_maps[g_fixed_count].addr = x;
+        g_fixed_maps[g_fixed_count].len = (size_t)(fb - x);
+        g_fixed_maps[g_fixed_count].wb_off = g_fixed_maps[i].wb_off + (off_t)(x - fa);
+        g_fixed_maps[g_fixed_count].wb_fd = wb;
+        g_fixed_maps[g_fixed_count].src_fd = src;
+        g_fixed_count++;
+        g_fixed_maps[i].len = (size_t)(x - fa);
+        return 0;
     }
     return 0;
 }
@@ -3590,7 +4345,8 @@ int mprotect(void *addr, size_t len, int prot) {
     struct { uintptr_t a, b; } slack[16];
     int nslack = 0;
     wasix_vma_lock_acquire();
-    if (wasix_frags_split_at_locked(start) != 0 || wasix_frags_split_at_locked(end) != 0) {
+    if (wasix_frags_split_at_locked(start) != 0 || wasix_frags_split_at_locked(end) != 0 ||
+        wasix_fixed_split_at_locked(start) != 0 || wasix_fixed_split_at_locked(end) != 0) {
         wasix_vma_lock_release();
         errno = ENOMEM;
         return -1;
@@ -3609,6 +4365,8 @@ int mprotect(void *addr, size_t len, int prot) {
             }
         }
     }
+    // Split at both edges above, a fixed mapping the range reaches lies wholly
+    // inside it.
     for (int i = 0; i < g_fixed_count; i++) {
         const uintptr_t fa = g_fixed_maps[i].addr;
         const uintptr_t fb = fa + g_fixed_maps[i].len;
@@ -3637,6 +4395,17 @@ int mprotect(void *addr, size_t len, int prot) {
         errno = ENOMEM;
         return -1;
     }
+    // firebox#8PN: a guard page stays inaccessible whatever protection its
+    // mapping takes (Linux keeps the guard marker in the page table).
+    wasix_vma_lock_acquire();
+    for (size_t i = 0; i < g_pgf_count; i++) {
+        if (!(g_pgf[i].bits & WASIX_PG_GUARD) || !(g_pgf[i].start < end && start < g_pgf[i].end))
+            continue;
+        const uintptr_t gs = g_pgf[i].start > start ? g_pgf[i].start : start;
+        const uintptr_t ge = g_pgf[i].end < end ? g_pgf[i].end : end;
+        (void)__wasilibc_mprotect_host(gs, (size_t)(ge - gs), PROT_NONE);
+    }
+    wasix_vma_lock_release();
     // Best effort: a slack page the host refuses stays as it was, which can only
     // lose a fault, never forge one.
     for (int i = 0; i < nslack; i++)
@@ -3686,6 +4455,14 @@ static int wasix_vma_find_locked(uintptr_t a, uintptr_t b, struct wasix_vma_view
     return 0;
 }
 
+static void *wasix_mremap_impl(void *old_address, size_t old_size, size_t new_size,
+                               int flags, void *new_address);
+
+// firebox#8PN: a moved mapping takes its per-page state with it (Linux moves the
+// VMA, and the guard markers in its page tables), clipped to its new length. A
+// guard page of the old range is opened first so the move can copy past it, and
+// closed again where the mapping stays. At most 16 runs move; a mapping with
+// more keeps only its first 16.
 void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...) {
     void *new_address = NULL;
     if (flags & MREMAP_FIXED) {
@@ -3694,6 +4471,59 @@ void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...
         new_address = va_arg(ap, void *);
         va_end(ap);
     }
+    const uintptr_t pg = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
+    const uintptr_t a = (uintptr_t)old_address;
+    uintptr_t ob;
+    if ((a & (pg - 1)) != 0 || old_size == 0 ||
+        __builtin_add_overflow(a, (uintptr_t)old_size, &ob) ||
+        __builtin_add_overflow(ob, pg - 1, &ob))
+        return wasix_mremap_impl(old_address, old_size, new_size, flags, new_address);
+    ob &= ~(pg - 1);
+    struct wasix_pgflags runs[16];
+    int nruns = 0;
+    wasix_vma_lock_acquire();
+    for (size_t i = 0; i < g_pgf_count && nruns < 16; i++) {
+        if (!(g_pgf[i].start < ob && a < g_pgf[i].end)) continue;
+        runs[nruns].start = g_pgf[i].start > a ? g_pgf[i].start : a;
+        runs[nruns].end = g_pgf[i].end < ob ? g_pgf[i].end : ob;
+        runs[nruns].bits = g_pgf[i].bits;
+        if (runs[nruns].bits & WASIX_PG_GUARD)
+            (void)__wasilibc_mprotect_host(runs[nruns].start,
+                                           (size_t)(runs[nruns].end - runs[nruns].start),
+                                           PROT_READ | PROT_WRITE);
+        nruns++;
+    }
+    wasix_vma_lock_release();
+    void *r = wasix_mremap_impl(old_address, old_size, new_size, flags, new_address);
+    const uintptr_t to = r == MAP_FAILED ? a : (uintptr_t)r;
+    uintptr_t nlen;
+    if (r == MAP_FAILED) {
+        nlen = (uintptr_t)(ob - a);
+    } else if (__builtin_add_overflow((uintptr_t)new_size, pg - 1, &nlen)) {
+        nlen = 0;
+    }
+    nlen &= ~(pg - 1);
+    const int e = errno;
+    wasix_vma_lock_acquire();
+    for (int i = 0; i < nruns; i++) {
+        uintptr_t s = runs[i].start - a, t = runs[i].end - a;
+        if (s >= nlen) continue;
+        if (t > nlen) t = nlen;
+        if (to != a) (void)wasix_pgf_update_locked(to + s, to + t, runs[i].bits, 0);
+        if (runs[i].bits & WASIX_PG_GUARD)
+            (void)__wasilibc_mprotect_host(to + s, (size_t)(t - s), PROT_NONE);
+    }
+    // MREMAP_DONTUNMAP leaves the old range mapped as fresh pages; its guard
+    // markers moved with the page tables.
+    if (to != a && (flags & MREMAP_DONTUNMAP))
+        (void)wasix_pgf_update_locked(a, ob, 0, WASIX_PG_GUARD);
+    wasix_vma_lock_release();
+    errno = e;
+    return r;
+}
+
+static void *wasix_mremap_impl(void *old_address, size_t old_size, size_t new_size,
+                               int flags, void *new_address) {
     const uintptr_t pg = (uintptr_t)WASIX_MMAN_SYS_PAGE_SIZE;
     const uintptr_t a = (uintptr_t)old_address;
     // Linux (mm/mremap.c), in its order.
