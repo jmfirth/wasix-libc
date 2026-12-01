@@ -1870,6 +1870,14 @@ static void __fbx_call_shaped_on_altstack(int shape, int siginfo_flag,
 static void __fbx_invoke_handler(int shape, int siginfo_flag, sighandler_t h,
 	int sig, siginfo_t *si, int on_alt, uintptr_t alt_top)
 {
+	/* firebox#MG7 — an ignored signal is discarded, never called. The legacy
+	 * headers make SIG_IGN &__SIG_IGN, a callable no-op (#468), but the linux
+	 * family's frozen ABI makes it musl's sentinel (void(*)(int))1, table slot
+	 * 1, which this family reserves empty: calling it trapped "uninitialized
+	 * element", so `signal(s, SIG_IGN); raise(s)` killed the process (by s,
+	 * as a child; rc 129 at pid 1) where Linux returns (MEASURED, s = 1, 6,
+	 * 10, 13, 15). For the legacy family this skips a call to a no-op. */
+	if (h == SIG_IGN) return;
 	if (on_alt) __fbx_call_shaped_on_altstack(shape, siginfo_flag, h, sig, si, alt_top);
 	else __fbx_call_shaped(shape, siginfo_flag, h, sig, si);
 }
