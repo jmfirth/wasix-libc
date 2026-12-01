@@ -80,9 +80,16 @@ _Noreturn void abort(void)
 	 * default action, killing the whole process with WTERMSIG=6. Where it
 	 * cannot read the disposition the raise dispatches core_handler in-guest,
 	 * which re-enters abort() — the guard at the top turns that into the
-	 * attributed in-dispatch _Exit(127). Inside a user signal handler the
-	 * host refuses the nested dispatch (firebox#912) and the _Exit(127) below
-	 * is attributed by the OUTER dispatch, as before. */
+	 * attributed in-dispatch _Exit(127).
+	 *
+	 * firebox#MG7 — and then the upstream tail below, as on Linux. Surviving
+	 * the final raise means the signal was suppressed: the namespace init
+	 * ignores a kill()-sent SIG_DFL signal (SIGNAL_UNKILLABLE), so on Linux
+	 * abort() at pid 1 dies by a_crash()'s forced SIGSEGV, status 139
+	 * (MEASURED, Alpine abbc135a7d39, every variant: plain, SIGABRT handler
+	 * that returns, blocked, ignored, called from a handler). This branch
+	 * used to _Exit(127) here instead, which at pid 1 reported a plain exit
+	 * 127 where Linux reports a SIGSEGV death. */
 	__libc_sigaction(SIGABRT, &(struct sigaction){.sa_handler = SIG_DFL}, 0);
 	{
 		struct pthread *self = __pthread_self();
@@ -91,7 +98,6 @@ _Noreturn void abort(void)
 		__fbx_abort_final_tid = self->tid;
 		(void)__wasi_thread_signal(self->tid, SIGABRT);
 	}
-	_Exit(127);
 #endif
 
 	/* Beyond this point should be unreachable. */
