@@ -28,6 +28,14 @@ int mknodat(int fd, const char *path, mode_t mode, dev_t dev)
 		errno = ENOTSUP;
 		return -1;
 	}
+#ifdef __linux__
+	/* firebox#R4G: a NULL pathname is EFAULT, as in every *at() call
+	 * (libc-bottom-half/sources/at_fdcwd.c), not address 0 read as "". */
+	if (!path) {
+		errno = EFAULT;
+		return -1;
+	}
+#endif
 	__wasi_errno_t err = __wasix_path_mknod(
 		(__wasi_fd_t) __fbx_wire_dirfd_to(fd),
 		path,

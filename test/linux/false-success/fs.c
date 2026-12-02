@@ -36,6 +36,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -974,6 +975,114 @@ static int row_opath_proc_fd(const char *dir)
 	return same && r2 == -1 && e2 == EPERM && named;
 }
 
+/* firebox#R4G: utimensat(fd, NULL, times, 0) sets fd's own times, and with a
+ * flag it is EINVAL. musl's futimens is that call, and so is Rust's filetime on
+ * musl: cargo's crate unpack failed "failed to set mtime ... os error 2". */
+static int row_utimensat_fd_null(const char *dir)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/ut_fd", dir);
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	if (fd < 0) { WHY("open: %s", strerror(errno)); return 0; }
+	struct timespec t[2] = {{1000000, 0}, {1234567, 0}};
+	struct timeval tv[2] = {{1000000, 0}, {2345678, 0}};
+	struct stat s1, s2;
+	errno = 0;
+	int r1 = utimensat(fd, NULL, t, 0), e1 = errno;
+	fstat(fd, &s1);
+	errno = 0;
+	int r2 = futimesat(fd, NULL, tv), e2 = errno;
+	fstat(fd, &s2);
+	errno = 0;
+	int r3 = utimensat(fd, NULL, t, AT_SYMLINK_NOFOLLOW), e3 = errno;
+	close(fd);
+	WHY("utimensat %d (%s) mtime %lld (want 1234567); futimesat %d (%s) mtime %lld (want 2345678); "
+	    "with a flag %d (%s), want EINVAL", r1, strerror(e1), (long long)s1.st_mtime, r2, strerror(e2),
+	    (long long)s2.st_mtime, r3, strerror(e3));
+	return r1 == 0 && s1.st_mtime == 1234567 && r2 == 0 && s2.st_mtime == 2345678 && r3 == -1 && e3 == EINVAL;
+}
+
+/* firebox#R4G: a NULL pathname is EFAULT in every *at() call. wasm address 0
+ * is readable, so libc read it as "": ENOENT, or with AT_EMPTY_PATH a link of
+ * the descriptor's file (a false success). */
+static const char *volatile null_path;
+static int row_at_null_path(const char *dir)
+{
+	char p[512], n[512];
+	snprintf(p, sizeof p, "%s/np_f", dir);
+	snprintf(n, sizeof n, "%s/np_link", dir);
+	unlink(n);
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	if (fd < 0) { WHY("open: %s", strerror(errno)); return 0; }
+	struct stat st;
+	errno = 0;
+	int r1 = linkat(fd, null_path, AT_FDCWD, n, AT_EMPTY_PATH), e1 = errno;
+	int made = stat(n, &st) == 0;
+	errno = 0;
+	int r2 = openat(AT_FDCWD, null_path, O_RDONLY), e2 = errno;
+	errno = 0;
+	int r3 = fstatat(fd, null_path, &st, 0), e3 = errno;
+	errno = 0;
+	int r4 = utimensat(AT_FDCWD, null_path, NULL, 0), e4 = errno;
+	errno = 0;
+	int r5 = fchownat(fd, null_path, -1, -1, AT_EMPTY_PATH), e5 = errno;
+	close(fd);
+	WHY("linkat %d (%s) made a link %d; openat %d (%s); fstatat %d (%s); utimensat(AT_FDCWD) %d (%s); "
+	    "fchownat %d (%s); want EFAULT", r1, strerror(e1), made, r2, strerror(e2), r3, strerror(e3), r4,
+	    strerror(e4), r5, strerror(e5));
+	return r1 == -1 && e1 == EFAULT && !made && r2 == -1 && e2 == EFAULT && r3 == -1 && e3 == EFAULT &&
+	       r4 == -1 && e4 == EFAULT && r5 == -1 && e5 == EFAULT;
+}
+
+/* firebox#R4G: AT_EMPTY_PATH with "" names the descriptor itself in fchownat,
+ * fchmodat (fchmodat2), utimensat and faccessat (faccessat2); with any other
+ * pathname the flag changes nothing. */
+static int row_at_empty_path_self(const char *dir)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/ep_f", dir);
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	int dd = open(dir, O_PATH | O_DIRECTORY);
+	if (fd < 0 || dd < 0) { WHY("open: %s", strerror(errno)); return 0; }
+	struct timespec t[2] = {{1000000, 0}, {3456789, 0}};
+	struct stat sf, sd;
+	int r1 = fchownat(fd, "", -1, -1, AT_EMPTY_PATH);
+	int r2 = fchmodat(fd, "", 0640, AT_EMPTY_PATH);
+	int r3 = utimensat(fd, "", t, AT_EMPTY_PATH);
+	int r4 = faccessat(fd, "", F_OK, AT_EMPTY_PATH);
+	fstat(fd, &sf);
+	int r5 = utimensat(dd, "", t, AT_EMPTY_PATH);
+	int r6 = faccessat(dd, "", W_OK, AT_EMPTY_PATH);
+	int r7 = fchownat(dd, "", -1, -1, AT_EMPTY_PATH);
+	fstat(dd, &sd);
+	int r8 = utimensat(AT_FDCWD, p, t, AT_EMPTY_PATH);
+	errno = 0;
+	int r9 = fchownat(fd, "", -1, -1, 0), e9 = errno;
+	close(fd); close(dd);
+	WHY("file: chown %d chmod %d (mode %o) utimens %d (mtime %lld) access %d; O_PATH dir: utimens %d (mtime %lld) "
+	    "access %d chown %d; named path with the flag %d; \"\" without it %d (%s), want ENOENT",
+	    r1, r2, (unsigned)(sf.st_mode & 0777), r3, (long long)sf.st_mtime, r4, r5, (long long)sd.st_mtime, r6, r7,
+	    r8, r9, strerror(e9));
+	return !r1 && !r2 && (sf.st_mode & 0777) == 0640 && !r3 && sf.st_mtime == 3456789 && !r4 && !r5 &&
+	       sd.st_mtime == 3456789 && !r6 && !r7 && !r8 && r9 == -1 && e9 == ENOENT;
+}
+
+/* The shapes #FFB owns: a self-reference the host has no route for. */
+static int row_at_empty_path_host(const char *dir)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/ep_f", dir);
+	int fd = open(p, O_RDONLY), pf = open(p, O_PATH);
+	if (fd < 0 || pf < 0) { WHY("open: %s", strerror(errno)); return 0; }
+	errno = 0;
+	int r1 = faccessat(fd, "", R_OK, AT_EMPTY_PATH), e1 = errno;
+	errno = 0;
+	int r2 = fchmodat(pf, "", 0644, AT_EMPTY_PATH), e2 = errno;
+	close(fd); close(pf);
+	WHY("faccessat(file, R_OK) %d (%s); fchmodat(O_PATH file) %d (%s); want 0", r1, strerror(e1), r2, strerror(e2));
+	return r1 == 0 && r2 == 0;
+}
+
 static void on_alarm(int sig) { (void)sig; }
 
 int main(int argc, char **argv)
@@ -1023,6 +1132,10 @@ int main(int argc, char **argv)
 	ROW("o_path_linkat_empty_path", row_opath_linkat(dir));
 	/* #E65: the runtime serves no /proc/self/fd. */
 	XROW("o_path_proc_fd", "#E65", row_opath_proc_fd(dir));
+	ROW("utimensat_fd_null", row_utimensat_fd_null(dir));
+	ROW("at_null_path_efault", row_at_null_path(dir));
+	ROW("at_empty_path_self", row_at_empty_path_self(dir));
+	XROW("at_empty_path_no_host_route", "#FFB", row_at_empty_path_host(dir));
 	printf("# %d failed\n", failures);
 	return failures;
 }

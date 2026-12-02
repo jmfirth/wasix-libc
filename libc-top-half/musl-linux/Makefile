@@ -542,10 +542,12 @@ FBX_SYS_INC = $(FBX_SYSROOT)/usr/include/$(FBX_MULTIARCH)
 # calls lib/fbx/crt1.o); crt1.o is the same source without -fPIC; the static
 # one adds the identity mark (crt/fbx_static_crt1.c).
 FBX_NOPIC_CFLAGS = $(filter-out -fPIC,$(FBX_CFLAGS)) -fno-pic
-$(FBX_O)/sysroot/crt1.o: $(FBX_TOP)/libc-bottom-half/crt/crt1-command.c
+# (crt1-command.c includes the linux family's __main_void bridge, firebox#EEA.)
+$(FBX_O)/sysroot/crt1.o: $(FBX_TOP)/libc-bottom-half/crt/crt1-command.c $(FBX_TOP)/libc-bottom-half/sources/__main_void.c
 	@mkdir -p $(@D)
 	$(CC) $(FBX_NOPIC_CFLAGS) $(FBX_INC_BOTTOM) -c $< -o $@
-$(FBX_O)/sysroot/static_crt1.o: $(srcdir)/crt/fbx_static_crt1.c $(FBX_TOP)/libc-bottom-half/crt/crt1-command.c
+$(FBX_O)/sysroot/static_crt1.o: $(srcdir)/crt/fbx_static_crt1.c $(FBX_TOP)/libc-bottom-half/crt/crt1-command.c \
+		$(FBX_TOP)/libc-bottom-half/sources/__main_void.c
 	@mkdir -p $(@D)
 	$(CC) $(FBX_NOPIC_CFLAGS) $(FBX_INC_BOTTOM) -I$(FBX_TOP)/libc-bottom-half/crt -c $< -o $@
 

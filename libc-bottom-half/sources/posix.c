@@ -306,11 +306,40 @@ int fchmod(int fd, mode_t mode) {
 }
 
 int fchmodat(int fd, const char *path, mode_t mode, int flag) {
+#ifdef __linux__
+    // firebox#R4G — fchmodat2's flags (Linux 6.6; musl tries it first): with
+    // AT_EMPTY_PATH, "" is fd itself (the cwd for AT_FDCWD), and any other
+    // pathname ignores the flag. A NULL pathname is EFAULT (at_fdcwd.c).
+    if (flag & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (path == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (flag & AT_EMPTY_PATH) {
+        flag &= ~AT_EMPTY_PATH;
+        if (path[0] == '\0') {
+            // fd itself: a directory as "." below it, anything else through
+            // the descriptor's own call (at_fdcwd.c says why).
+            if (fd != AT_FDCWD) {
+                struct stat st;
+                if (fstat(fd, &st) != 0)
+                    return -1;
+                if (!S_ISDIR(st.st_mode))
+                    return fchmod(fd, mode);
+            }
+            path = ".";
+        }
+    }
+#else
     // Reject unknown flags per POSIX.
     if (flag & ~AT_SYMLINK_NOFOLLOW) {
         errno = EINVAL;
         return -1;
     }
+#endif
     // For AT_FDCWD and absolute paths, resolve through the preopen map
     // to obtain a real dirfd + relative path, mirroring how `chmod()` and
     // other *at()-family wrappers in this file work. WASIX has no kernel
@@ -384,12 +413,41 @@ int fchown(int fd, uid_t owner, gid_t group) {
 }
 
 int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flag) {
+#ifdef __linux__
+    // firebox#R4G — Linux's fchownat takes AT_EMPTY_PATH: "" is fd itself
+    // (the cwd for AT_FDCWD), and any other pathname ignores the flag. A
+    // NULL pathname is EFAULT (at_fdcwd.c).
+    if (flag & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (path == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (flag & AT_EMPTY_PATH) {
+        flag &= ~AT_EMPTY_PATH;
+        if (path[0] == '\0') {
+            // fd itself: a directory as "." below it, anything else through
+            // the descriptor's own call (at_fdcwd.c says why).
+            if (fd != AT_FDCWD) {
+                struct stat st;
+                if (fstat(fd, &st) != 0)
+                    return -1;
+                if (!S_ISDIR(st.st_mode))
+                    return fchown(fd, owner, group);
+            }
+            path = ".";
+        }
+    }
+#else
     // Reject unknown flags per POSIX (mirrors fchmodat). AT_EMPTY_PATH is not
     // handled here; a chown of an fd itself goes through fchown().
     if (flag & ~AT_SYMLINK_NOFOLLOW) {
         errno = EINVAL;
         return -1;
     }
+#endif
     // For AT_FDCWD and absolute paths, resolve through the preopen map to obtain
     // a real dirfd + relative path (WASIX has no kernel CWD), exactly as
     // fchmodat() does.

@@ -313,10 +313,19 @@ int __wasilibc_find_relpath_alloc(
 ) {
     // An empty pathname names nothing: ENOENT, as Linux resolves it (POSIX
     // 4.13), unless the caller's own AT_EMPTY_PATH handling took it first
-    // (fstatat, linkat, statx). make_absolute below would otherwise turn ""
+    // (fstatat, statx, linkat, utimensat, faccessat, fchmodat, fchownat).
+    // make_absolute below would otherwise turn ""
     // into the cwd, and every path call built on this helper would act on
     // the cwd instead of failing: open("") opened it, chmod("") changed it,
     // rmdir("") removed it (firebox#B67 probe, MEASURED against Alpine).
+#ifdef __linux__
+    // firebox#R4G: and a NULL one is EFAULT, the kernel's copy-in fault, not
+    // the byte at wasm address 0 read as "" (see at_fdcwd.c).
+    if (path == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+#endif
     if (path[0] == '\0') {
         errno = ENOENT;
         return -1;

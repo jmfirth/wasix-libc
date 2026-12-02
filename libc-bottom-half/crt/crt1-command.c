@@ -19,6 +19,21 @@ __attribute__((export_name("__fbx_linux_static")))
 void __fbx_linux_static(void) {}
 #endif
 
+#ifdef __linux__
+// firebox#EEA — the linux family's `__main_void` bridge (a main(int, char **)
+// compiles to `__main_argc_argv`; this marshals argv and calls it) is defined
+// HERE, weakly, as legacy's libc.a defines it ahead of the program's inputs.
+// The start file's reference is then resolved inside the toolchain's own
+// files, and a program with a two-argument main never pulls a main(void)
+// member out of an archive (libssh2's librunner.a): on Linux crt1 references
+// `main`, which the program's own object already defines. Before this, the
+// only definition was the shared provider's, which wasm-ld reaches after the
+// user's archives. A main(void) program defines `__main_void` strongly and
+// replaces this one. The bridge is the provider's own source, so the two
+// cannot diverge.
+#include "../sources/__main_void.c"
+#endif
+
 __attribute__((export_name("_start")))
 void _start(void) {
     __wasilibc_start_main(__wasm_call_ctors, __main_void);
