@@ -17,8 +17,65 @@
 extern void __wasi_init_tp(void);
 #endif
 #include <wasi/api.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 extern void __wasm_call_dtors(void);
 extern void __wasi_init_signals(void);
+
+/* firebox#HTJ — the program name, set where musl's `__init_libc(envp, argv[0])`
+ * sets it: before constructors, for every main shape.
+ *
+ * `program_invocation_name` and `program_invocation_short_name` are musl's
+ * weak aliases of these two (src/internal/libc.c). On Linux the kernel puts
+ * argv on the initial stack and `__libc_start_main` hands argv[0] to
+ * `__init_libc`, which points both at it. Here nothing did: argv is fetched
+ * only by `__main_void`, and only to call `main`, so all three names stayed
+ * NULL in every process, and every `warn()`/`err()` and every gnulib
+ * `error()` printed "(null): ..." where Linux prints "m4: ...".
+ *
+ * It is done HERE, not in `__main_void`, because this function is the one
+ * start path every main shares: a main(void), a program-defined
+ * `__main_void` (rustc's) and a main(argc, argv) all pass through it, and it
+ * is libc (imported from the provider by a dynamic main, pulled from libc.a
+ * by a static one), so it is a libc body fix, not a start-file one (see
+ * crt1-command.c). An exec'd image is a new instance and runs it afresh; a
+ * forked child inherits the values with the parent's memory.
+ *
+ * DIVERGENCE: on Linux `program_invocation_name == argv[0]`, the same
+ * pointer. Here it is a copy of argv[0]'s bytes, because `__main_void` (in
+ * the executable's own start file) fetches the argv that `main` receives
+ * separately. The strings are equal; a program that rewrites argv[0] in
+ * place does not see the change through these names.
+ *
+ * The argument vector is fetched into a scratch block and released; only
+ * argv[0] is kept. An empty argument vector, or a fetch that fails, gives
+ * "", as musl gives when it has neither argv[0] nor AT_EXECFN (`__main_void`
+ * reports a failing fetch itself). */
+extern char *__progname, *__progname_full;
+
+static void init_progname(void) {
+    char *pn = (char *)"";
+    __wasi_size_t argc, buf_size;
+    if (__wasi_args_sizes_get(&argc, &buf_size) == __WASI_ERRNO_SUCCESS && argc > 0 &&
+        argc < SIZE_MAX / sizeof(char *) - 1 &&
+        buf_size <= SIZE_MAX - ((size_t)argc + 1) * sizeof(char *)) {
+        char **argv = malloc(((size_t)argc + 1) * sizeof(char *) + buf_size);
+        if (argv) {
+            char *buf = (char *)(argv + argc + 1);
+            if (__wasi_args_get((uint8_t **)argv, (uint8_t *)buf) == __WASI_ERRNO_SUCCESS && argv[0]) {
+                char *copy = strdup(argv[0]);
+                if (copy)
+                    pn = copy;
+            }
+            free(argv);
+        }
+    }
+    __progname = __progname_full = pn;
+    for (char *p = pn; *p; p++)
+        if (*p == '/')
+            __progname = p + 1;
+}
 
 /* firebox#ZVA — an uncaught C++ exception must reach std::terminate, and on
  * wasm EH nothing below this frame can decide "no handler"; see
@@ -73,6 +130,10 @@ void __wasilibc_start_main(void (*call_ctors)(void), int (*main_void)(void)) {
 #ifdef _REENTRANT
 	__wasi_init_tp();
 #endif
+
+    // firebox#HTJ: musl's __init_libc order — the name exists before
+    // signals, constructors and main (TLS above is all malloc needs).
+    init_progname();
 
     /* firebox#R0A — signal state is established BEFORE constructors run,
      * because that is the order Linux has.
