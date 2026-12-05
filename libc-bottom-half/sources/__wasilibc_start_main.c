@@ -17,14 +17,25 @@
 extern void __wasi_init_tp(void);
 #endif
 #include <wasi/api.h>
+#ifdef __linux__
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#endif
 extern void __wasm_call_dtors(void);
 extern void __wasi_init_signals(void);
 
 /* firebox#HTJ — the program name, set where musl's `__init_libc(envp, argv[0])`
  * sets it: before constructors, for every main shape.
+ *
+ * LINUX FAMILY ONLY (#ifdef __linux__). The legacy targets compile this file
+ * too, and their shared providers (libc-g*.so) are bound by generation, which
+ * is a digest of the export/import interface. This fix leaves that interface
+ * unchanged, so a legacy provider rebuilt with it would be new bytes under an
+ * old generation, which the provider transaction refuses. The legacy-target
+ * object is therefore byte-identical to the one built without this fix, and
+ * the legacy names stay NULL until a legacy generation moves for another reason
+ * (#HTJ).
  *
  * `program_invocation_name` and `program_invocation_short_name` are musl's
  * weak aliases of these two (src/internal/libc.c). On Linux the kernel puts
@@ -52,6 +63,7 @@ extern void __wasi_init_signals(void);
  * argv[0] is kept. An empty argument vector, or a fetch that fails, gives
  * "", as musl gives when it has neither argv[0] nor AT_EXECFN (`__main_void`
  * reports a failing fetch itself). */
+#ifdef __linux__
 extern char *__progname, *__progname_full;
 
 static void init_progname(void) {
@@ -76,6 +88,7 @@ static void init_progname(void) {
         if (*p == '/')
             __progname = p + 1;
 }
+#endif
 
 /* firebox#ZVA — an uncaught C++ exception must reach std::terminate, and on
  * wasm EH nothing below this frame can decide "no handler"; see
@@ -131,9 +144,11 @@ void __wasilibc_start_main(void (*call_ctors)(void), int (*main_void)(void)) {
 	__wasi_init_tp();
 #endif
 
+#ifdef __linux__
     // firebox#HTJ: musl's __init_libc order — the name exists before
     // signals, constructors and main (TLS above is all malloc needs).
     init_progname();
+#endif
 
     /* firebox#R0A — signal state is established BEFORE constructors run,
      * because that is the order Linux has.
