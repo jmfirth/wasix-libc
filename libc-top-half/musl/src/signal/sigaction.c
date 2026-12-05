@@ -2322,11 +2322,36 @@ static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain) {
 	}
 }
 
+#if defined(__linux__) && defined(__wasm_exception_handling__)
+/* firebox#QY4 — set when the host has said that an exception leaving a handler
+ * it invoked continues into the code the signal interrupted: the host returns
+ * it from the interrupted import, and the import's wrapper rethrows it into
+ * the import's caller. Then an EH longjmp out of such a handler can reach the
+ * setjmp beneath the import, as a longjmp crosses a signal frame on Linux.
+ * Until the host says so (an older host; the browser, whose backend does not
+ * rethrow), __fbx_sigjmp_unwind_eh_handlers refuses that jump loudly.
+ *
+ * The host says so once, as callback_signal registers __wasm_signal, by
+ * dispatching signal 0: the number no signal has. Every older __wasm_signal
+ * drops it, as it drops any number outside 1.._NSIG. Kept in memory, so a
+ * fork() child inherits it and an exec'd image waits for its own.
+ *
+ * LINUX FAMILY ONLY (#ifdef __linux__): the legacy EH targets keep their
+ * byte-identical objects, as for #HTJ. */
+static volatile int __fbx_host_rethrows_handler_exceptions;
+#endif
+
 /* Only the host enters this export. Direct guest delivery uses the internal
  * dispatcher so an EH jump can distinguish an abandoned host invocation from
  * an ordinary guest frame. Snapshot jumps retain the host's rewind protocol. */
 __attribute__((export_name("__wasm_signal")))
 void __wasm_signal(int sig) {
+#if defined(__linux__) && defined(__wasm_exception_handling__)
+	if (sig == 0) {
+		__fbx_host_rethrows_handler_exceptions = 1;
+		return;
+	}
+#endif
 	__fbx_dispatch_signal(sig, 1, 0);
 }
 
@@ -3150,13 +3175,21 @@ void __fbx_sigjmp_unwind_handlers(int keep) {
 }
 
 #ifdef __wasm_exception_handling__
-/* EH cannot catch across a host-created guest invocation. Refuse before the
- * throw instead of letting the host consume it as a completed handler/fork
- * continuation. In-guest pending/nested delivery can unwind normally. Keep
- * the EH release cells out until the host boundary itself is supported. */
+/* EH cannot catch across a host-created guest invocation unless the host
+ * carries the exception through it (linux family, once the host has said it
+ * does: firebox#QY4). Otherwise refuse before the throw instead of letting
+ * the host consume it as a completed handler/fork continuation. In-guest
+ * pending/nested delivery can unwind normally. Keep the legacy EH release
+ * cells out until their host boundary is supported. */
 void __fbx_sigjmp_unwind_eh_handlers(int keep) {
 	int n = __fbx_handler_frame_count;
 	int unsupported = n > __FBX_HANDLER_FRAMES;
+#if defined(__linux__)
+	/* firebox#QY4 — a host that rethrows a handler's exception carries this
+	 * throw out of every host invocation it abandons (see
+	 * __fbx_host_rethrows_handler_exceptions). */
+	if (!__fbx_host_rethrows_handler_exceptions)
+#endif
 	for (int i = keep < 0 ? 0 : keep; i < n && i < __FBX_HANDLER_FRAMES; i++)
 		if (__fbx_handler_frames[i].host_entry) unsupported = 1;
 	if (unsupported) {
