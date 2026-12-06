@@ -14,6 +14,11 @@
 #include <stdbool.h>
 #include <wasi/libc.h>
 
+// firebox#2W2 — conditions-only event; see poll.c.
+#ifndef __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY
+#define __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY ((__wasi_eventrwflags_t)(1 << 3))
+#endif
+
 // firebox#D7S — fd_set is the POSIX bitmask (<sys/select.h>), and this
 // definition is emitted as `__pselect_fdmask`: the header redirects the name.
 // The unversioned `pselect`/`select` symbols are the legacy {count,list} ABI,
@@ -219,6 +224,16 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
       set = writefds;
     else
       continue;
+    // firebox#2W2 — a conditions-only event (see poll.c) marks the set
+    // Linux's select marks for that condition: POLLIN_SET holds POLLHUP and
+    // POLLERR, POLLOUT_SET holds POLLERR. A hangup is not writability.
+    if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY) {
+      __wasi_eventrwflags_t f = event->fd_readwrite.flags;
+      bool counts = (f & __WASI_EVENTRWFLAGS_FD_READWRITE_ERROR) ||
+                    (set == readfds && (f & __WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP));
+      if (!counts)
+        continue;
+    }
     int fd = (int)(intptr_t)event->userdata;
     unsigned long bit = 1UL << (fd % FDMASK_BITS);
     unsigned long *word = &set->fds_bits[fd / FDMASK_BITS];

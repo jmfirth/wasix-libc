@@ -11,6 +11,18 @@
 #include <time.h>
 #include <wasi/libc.h>
 
+// firebox#2W2 — a Firebox extension of the wasix eventrwflags word (upstream
+// defines bits 0-2): the event reports only CONDITIONS (hangup, error,
+// read-closed) of a descriptor that is not ready in the subscribed
+// direction. Linux's poll reports a drained pipe whose writers are gone as
+// POLLHUP alone, a full one whose readers are gone as POLLERR alone, and a
+// socket that never connected as POLLHUP without POLLIN; WASI could only
+// say "ready, 0 bytes", which this file must read as POLLIN for regular
+// files. A runtime that does not set the bit gives the old answers.
+#ifndef __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY
+#define __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY ((__wasi_eventrwflags_t)(1 << 3))
+#endif
+
 // firebox#XD4 — does this entry ask for input or output readiness at all?
 static bool wants_io(const struct pollfd *pollfd) {
   return (pollfd->events & (POLLRDNORM | POLLIN | POLLWRNORM | POLLOUT | POLLRDHUP)) != 0;
@@ -198,6 +210,16 @@ int poll(struct pollfd *fds, size_t nfds, int timeout) {
       }
       if (!wants_io(pollfd) && event->error == 0) {
         // firebox#XD4 — status entry with a hangup: report only POLLHUP.
+        if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP)
+          pollfd->revents |= POLLHUP;
+        if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_READ_CLOSED)
+          pollfd->revents |= pollfd->events & POLLRDHUP;
+        continue;
+      }
+      if (event->error != __WASI_ERRNO_BADF &&
+          (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY)) {
+        // firebox#2W2 — conditions only: never POLLIN/POLLOUT, and the
+        // EPIPE an older libc reads as POLLERR is carried by the flags.
         if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP)
           pollfd->revents |= POLLHUP;
         if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_READ_CLOSED)
