@@ -12,6 +12,7 @@
 #include <termios.h>
 #include <wasi/libc.h>
 #ifdef __linux__
+#include <fcntl.h>
 #include <stdint.h>
 #include "fbx_variadic.h"
 #endif
@@ -84,6 +85,14 @@ int ioctl(int fildes, int request, ...) {
       }
       return 0;
     }
+#ifdef __linux__
+    // firebox#B67 (SYS): Linux answers FIOCLEX and FIONCLEX for every
+    // descriptor in do_vfs_ioctl, before any driver sees the request; they
+    // are F_SETFD by another name (FD_CLOEXEC is the only descriptor flag).
+    case FIOCLEX:
+    case FIONCLEX:
+      return fcntl(fildes, F_SETFD, request == FIOCLEX ? FD_CLOEXEC : 0);
+#endif
     case TIOCGWINSZ: {
       va_list ap;
       va_start(ap, request);
