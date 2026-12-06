@@ -908,7 +908,11 @@ static long dispatch(long n, union fbx_arg *a, va_list ap)
 #endif
 	case SYS_swapon: return swapon(P(0), I(1));
 	case SYS_swapoff: return swapoff(P(0));
-	case SYS_mprotect: return mprotect(P(0), (size_t)L(1), I(2));
+	/* The kernel refuses a start that is not page-aligned; musl's mprotect()
+	 * rounds it down first, so the raw call checks before handing it on. */
+	case SYS_mprotect:
+		if ((uintptr_t)P(0) & ((uintptr_t)sysconf(_SC_PAGESIZE) - 1)) return fail(EINVAL);
+		return mprotect(P(0), (size_t)L(1), I(2));
 	case SYS_msync: return msync(P(0), (size_t)L(1), I(2));
 	case SYS_mlock: return mlock(P(0), (size_t)L(1));
 	case SYS_munlock: return munlock(P(0), (size_t)L(1));
