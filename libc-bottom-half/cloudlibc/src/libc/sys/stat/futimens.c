@@ -11,7 +11,11 @@
 #include <wasi/libc.h>
 
 int futimens(int fd, const struct timespec *times) {
+#ifndef __linux__
+  // firebox#S66: a successful call must leave errno alone (see fstatat.c).
+  // Legacy only, until its generation bump.
   errno = 0;
+#endif
   // Convert timestamps and extract NOW/OMIT flags.
   __wasi_timestamp_t st_atim;
   __wasi_timestamp_t st_mtim;
