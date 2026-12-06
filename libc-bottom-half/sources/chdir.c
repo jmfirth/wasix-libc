@@ -255,6 +255,14 @@ static const char *make_absolute(const char *path, char *inline_buf, char **heap
         return path;
     }
 
+#ifdef __linux__
+    // firebox#CXW: a relative name is the cwd, a `/`, then the name exactly
+    // as given. The legacy body below spells "." and "./" as the cwd itself
+    // and drops a leading "./", which erases the final `.` the runtime judges
+    // the call by: rmdir(".") removed the cwd (Linux EINVAL), rename(".", x)
+    // moved it (Linux EBUSY), and ".//" lost its dot the same way. An empty
+    // name never reaches here (__wasilibc_find_relpath_alloc: ENOENT).
+#else
 #ifndef _REENTRANT
     // If the path is empty, or points to the current directory, then return
     // the current directory.
@@ -266,6 +274,7 @@ static const char *make_absolute(const char *path, char *inline_buf, char **heap
     // If the path starts with `./` then we won't be appending that to the cwd.
     if (path[0] == '.' && path[1] == '/')
         path += 2;
+#endif
 
     // Otherwise we'll take the current directory, add a `/`, and then add the
     // input `path`. Note that this doesn't do any normalization (like removing
@@ -289,7 +298,7 @@ static const char *make_absolute(const char *path, char *inline_buf, char **heap
     strcpy(make_absolute_buf, __wasilibc_cwd);
     __wasilibc_cwd_unlock();
 
-#ifdef _REENTRANT
+#if defined(_REENTRANT) && !defined(__linux__)
     if (path[0] == 0 || !strcmp(path, ".") || !strcmp(path, "./")) {
         return make_absolute_buf;
     }
