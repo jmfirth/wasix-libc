@@ -3310,6 +3310,29 @@ typedef uint32_t __wasi_join_flags_t;
 #define __WASI_JOIN_FLAGS_WAKE_STOPPED ((__wasi_join_flags_t)+(1 << 1))
 
 /**
+ * firebox#20G: report the event but leave the child waitable (WNOWAIT).
+ * A host that defines these four bits refuses any bit it does not define
+ * (EINVAL); a host that predates them dropped unknown bits unread, so a
+ * guest that sends them needs a host at least as new as its libc.
+ */
+#define __WASI_JOIN_FLAGS_NO_REAP ((__wasi_join_flags_t)+(1 << 2))
+
+/**
+ * firebox#20G: return if a stopped process is continued (WCONTINUED)
+ */
+#define __WASI_JOIN_FLAGS_WAKE_CONTINUED ((__wasi_join_flags_t)+(1 << 3))
+
+/**
+ * firebox#20G: do not report exits (waitid without WEXITED)
+ */
+#define __WASI_JOIN_FLAGS_IGNORE_EXITED ((__wasi_join_flags_t)+(1 << 4))
+
+/**
+ * firebox#20G: the pid names a process group, 0 the caller's own
+ */
+#define __WASI_JOIN_FLAGS_PROCESS_GROUP ((__wasi_join_flags_t)+(1 << 5))
+
+/**
  * What has happened with the proccess when we joined on it
  */
 typedef uint8_t __wasi_join_status_type_t;
@@ -3333,6 +3356,11 @@ typedef uint8_t __wasi_join_status_type_t;
  * The process was stopped by a signal and can be resumed with SIGCONT
  */
 #define __WASI_JOIN_STATUS_TYPE_STOPPED (UINT8_C(3))
+
+/**
+ * firebox#20G: the stopped process was resumed by SIGCONT
+ */
+#define __WASI_JOIN_STATUS_TYPE_CONTINUED (UINT8_C(4))
 
 _Static_assert(sizeof(__wasi_join_status_type_t) == 1, "witx calculated size");
 _Static_assert(_Alignof(__wasi_join_status_type_t) == 1, "witx calculated align");
@@ -8654,6 +8682,29 @@ typedef uint32_t __wasi_join_flags_t;
 #define __WASI_JOIN_FLAGS_WAKE_STOPPED ((__wasi_join_flags_t)+(1 << 1))
 
 /**
+ * firebox#20G: report the event but leave the child waitable (WNOWAIT).
+ * A host that defines these four bits refuses any bit it does not define
+ * (EINVAL); a host that predates them dropped unknown bits unread, so a
+ * guest that sends them needs a host at least as new as its libc.
+ */
+#define __WASI_JOIN_FLAGS_NO_REAP ((__wasi_join_flags_t)+(1 << 2))
+
+/**
+ * firebox#20G: return if a stopped process is continued (WCONTINUED)
+ */
+#define __WASI_JOIN_FLAGS_WAKE_CONTINUED ((__wasi_join_flags_t)+(1 << 3))
+
+/**
+ * firebox#20G: do not report exits (waitid without WEXITED)
+ */
+#define __WASI_JOIN_FLAGS_IGNORE_EXITED ((__wasi_join_flags_t)+(1 << 4))
+
+/**
+ * firebox#20G: the pid names a process group, 0 the caller's own
+ */
+#define __WASI_JOIN_FLAGS_PROCESS_GROUP ((__wasi_join_flags_t)+(1 << 5))
+
+/**
  * What has happened with the proccess when we joined on it
  */
 typedef uint8_t __wasi_join_status_type_t;
@@ -8677,6 +8728,11 @@ typedef uint8_t __wasi_join_status_type_t;
  * The process was stopped by a signal and can be resumed with SIGCONT
  */
 #define __WASI_JOIN_STATUS_TYPE_STOPPED (UINT8_C(3))
+
+/**
+ * firebox#20G: the stopped process was resumed by SIGCONT
+ */
+#define __WASI_JOIN_STATUS_TYPE_CONTINUED (UINT8_C(4))
 
 _Static_assert(sizeof(__wasi_join_status_type_t) == 1, "witx calculated size");
 _Static_assert(_Alignof(__wasi_join_status_type_t) == 1, "witx calculated align");

@@ -373,7 +373,8 @@ FBX_MATH_CLASSIFY_SRCS = $(addprefix $(FBX_TOP)/libc-top-half/musl/src/math/,__f
 # FBX_L5_REPLACED, so the two never both link.
 FBX_L5_DIRS = dirent ipc legacy linux malloc misc network process stat stdio stdlib thread unistd
 FBX_L5_SRCS = $(sort $(wildcard $(addprefix $(abspath $(srcdir))/src/,$(addsuffix /*.c,$(FBX_L5_DIRS)))))
-FBX_L5_REPLACED = %/libc-top-half/musl/src/thread/pthread_setname_np.c
+FBX_L5_REPLACED = %/libc-top-half/musl/src/thread/pthread_setname_np.c \
+	%/libc-top-half/musl/src/process/waitpid.c %/libc-top-half/musl/src/linux/wait4.c
 FBX_TOP_SRCS = $(filter-out $(FBX_L5_REPLACED),$(LIBC_TOP_HALF_MUSL_SOURCES)) $(FBX_MATH_CLASSIFY_SRCS) \
 	$(sort $(wildcard $(FBX_TOP)/libc-top-half/sources/*.[cs])) $(FBX_L5_SRCS)
 # chdir.c last, for the same lld weak-reference reason as the legacy Makefile.

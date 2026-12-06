@@ -187,14 +187,15 @@
 	R(fstflags, FROM, NOSITE, "-", "no import returns fstflags")
 
 #define FBX_CENSUS_join_flags(R) \
-	R(join_flags, TO, NAMED, "waitpid() -> proc_join flags (process/waitpid.c)", \
-	  "WNOHANG -> NON_BLOCKING, WUNTRACED -> WAKE_STOPPED by name; equal numbers in both header sets") \
+	R(join_flags, TO, NAMED, "waitpid, wait4, waitid -> proc_join flags (process/__fbx_wait.c)", \
+	  "WNOHANG -> NON_BLOCKING, WSTOPPED -> WAKE_STOPPED, WCONTINUED -> WAKE_CONTINUED, WNOWAIT -> NO_REAP, " \
+	  "no WEXITED -> IGNORE_EXITED, a group selector -> PROCESS_GROUP, by name (#20G)") \
 	R(join_flags, FROM, NOSITE, "-", "no import returns join flags")
 
 #define FBX_CENSUS_join_status_type(R) \
 	R(join_status_type, NONE, NONE, "proc_join result tag", \
-	  "libc decodes NOTHING/EXIT_NORMAL/EXIT_SIGNAL/STOPPED by name into the Linux wait-status word; the " \
-	  "tag itself never reaches a program")
+	  "libc decodes NOTHING/EXIT_NORMAL/EXIT_SIGNAL/STOPPED/CONTINUED by name into si_code and the Linux " \
+	  "wait-status word; the tag itself never reaches a program")
 
 #define FBX_CENSUS_lookupflags(R) \
 	R(lookupflags, TO, NAMED, "linkat (AT_SYMLINK_FOLLOW -> SYMLINK_FOLLOW); fstatat, utimensat, faccessat (AT_SYMLINK_NOFOLLOW clear -> SYMLINK_FOLLOW); openat (O_NOFOLLOW clear); posix_spawn", \
