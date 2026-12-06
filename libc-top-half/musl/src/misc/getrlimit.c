@@ -59,6 +59,19 @@ int getrlimit(int resource, struct rlimit *rlim)
 		rlim->rlim_max = lim[1];
 		return 0;
 	}
+	// firebox#QM6: RLIMIT_STACK is the host's (__wasilibc_rlimit.h). The table
+	// read RLIM_INFINITY for a main stack that faults at 8 MiB.
+	if (resource == RLIMIT_STACK) {
+		uint64_t lim[2];
+		int32_t e = __wasilibc_resource_get_stack(lim);
+		if (e != __WASI_ERRNO_SUCCESS) {
+			errno = __wasilibc_errno_from_wasi((int)e);
+			return -1;
+		}
+		rlim->rlim_cur = lim[0];
+		rlim->rlim_max = lim[1];
+		return 0;
+	}
 	__wasilibc_get_stored_rlimit(resource, rlim);
 #endif
 	return 0;

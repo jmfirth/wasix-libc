@@ -196,6 +196,20 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 		}
 		return 0;
 	}
+	// firebox#QM6: RLIMIT_STACK goes to the host, which applies Linux's
+	// unprivileged rules itself (EINVAL for soft > hard, EPERM for a hard
+	// raise), sizes the next image's main stack from it at exec, and on the
+	// main thread moves the stack guard to the new soft limit. Kept per
+	// process by the host, so a vfork child's limit is its own (#J13).
+	if (resource == RLIMIT_STACK) {
+		int32_t e = __wasilibc_resource_set_stack((int64_t)rlim->rlim_cur,
+		                                          (int64_t)rlim->rlim_max);
+		if (e != __WASI_ERRNO_SUCCESS) {
+			errno = __wasilibc_errno_from_wasi(e);
+			return -1;
+		}
+		return 0;
+	}
 	if (resource == RLIMIT_MSGQUEUE && __wasilibc_mq_host_supported()) {
 		uint64_t lim[2] = { rlim->rlim_cur, rlim->rlim_max };
 		int32_t e = __wasilibc_mq_rlimit(lim, 0);

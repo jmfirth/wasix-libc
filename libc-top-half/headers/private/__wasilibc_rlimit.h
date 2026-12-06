@@ -32,6 +32,17 @@ void __wasilibc_get_stored_rlimit(int resource, struct rlimit *rlim);
 #endif
 extern int32_t __wasilibc_mq_rlimit(const uint64_t *set, uint64_t *get)
 	__attribute__((__import_module__(RLIMIT_WASIX_MODULE), __import_name__("mq_rlimit")));
+
+// firebox#QM6: RLIMIT_STACK is the host's, as RLIMIT_NOFILE is: the host gives
+// the next image a main stack of the soft limit at exec, so the limit has to
+// outlive this image's memory, and the host knows the stack the running image
+// has, which getrlimit must not overstate. Both return a __wasi_errno_t;
+// resource_get_stack writes out[0] = soft, out[1] = hard. Raw imports, not
+// exported wrappers, so the shared libc's export table does not grow.
+extern int32_t __wasilibc_resource_get_stack(uint64_t *out)
+	__attribute__((__import_module__(RLIMIT_WASIX_MODULE), __import_name__("resource_get_stack")));
+extern int32_t __wasilibc_resource_set_stack(int64_t soft, int64_t hard)
+	__attribute__((__import_module__(RLIMIT_WASIX_MODULE), __import_name__("resource_set_stack")));
 #endif
 
 #endif
