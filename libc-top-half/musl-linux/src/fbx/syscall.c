@@ -593,10 +593,26 @@ static long sys_getpriority(int which, id_t who)
 	return 20 - r;
 }
 
+/* firebox#XSS — the kernel's getcwd(2), not libc's: it never allocates. The
+ * path is measured first, so a size too small for it (0 included) is ERANGE,
+ * and only a size that fits meets the buffer: a NULL one is EFAULT (LTP
+ * getcwd01). getcwd(NULL, size) in libc now allocates, as musl's does, so it
+ * cannot be handed the caller's arguments. */
 static long sys_getcwd(char *buf, size_t size)
 {
-	if (!getcwd(buf, size)) return -1;
-	return (long)strlen(buf) + 1;
+	char tmp[PATH_MAX];
+	if (!getcwd(tmp, sizeof tmp)) return -1;
+	size_t len = strlen(tmp) + 1;
+	if (len > size) {
+		errno = ERANGE;
+		return -1;
+	}
+	if (!buf) {
+		errno = EFAULT;
+		return -1;
+	}
+	memcpy(buf, tmp, len);
+	return (long)len;
 }
 
 static long sys_getcpu(unsigned *cpu, unsigned *node, void *cache)
