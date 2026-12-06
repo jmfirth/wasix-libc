@@ -522,6 +522,14 @@ int __posix_spawn(pid_t *restrict res, const char *restrict path,
 	for (int sig = 1; sig < _NSIG; sig++)
 	{
 		struct sigaction old;
+#ifdef __linux__
+		/* firebox#ZRM: 32..34 are musl's own signals, which sigaction()
+		 * refuses with EINVAL, so a program can never have set them to
+		 * SIG_IGN. Asking anyway left errno = EINVAL behind every
+		 * successful spawn, where Linux musl leaves errno alone. */
+		if (sig - 32U < 3)
+			continue;
+#endif
 		if (sigaction(sig, NULL, &old) == 0)
 		{
 			if (old.sa_handler == SIG_IGN)
