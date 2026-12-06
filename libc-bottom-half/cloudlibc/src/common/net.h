@@ -26,6 +26,19 @@
 #define __WASI_SIFLAGS_SEND_NO_SIGNAL ((__wasi_siflags_t)(1 << 1))
 #endif
 
+// firebox#HA1 — MSG_OOB reaches the host as siflags bit 2 / riflags bit 4,
+// Firebox extensions of the wasix words like bit 1 above. It was dropped, so
+// send(MSG_OOB) sent the byte inline and reported success, and
+// recv(MSG_OOB) read ordinary data: a false success both ways. The host
+// sends and receives TCP urgent data, and refuses MSG_OOB with EOPNOTSUPP
+// on a socket that has none.
+#ifndef __WASI_SIFLAGS_SEND_OOB
+#define __WASI_SIFLAGS_SEND_OOB ((__wasi_siflags_t)(1 << 2))
+#endif
+#ifndef __WASI_RIFLAGS_RECV_OOB
+#define __WASI_RIFLAGS_RECV_OOB ((__wasi_riflags_t)(1 << 4))
+#endif
+
 #ifndef MIN
 #define MIN(a,b) ((a)<(b) ? (a) : (b))
 #endif

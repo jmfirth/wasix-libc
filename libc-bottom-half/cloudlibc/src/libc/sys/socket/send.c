@@ -25,6 +25,7 @@ ssize_t send(int socket, const void *buffer, size_t length, int flags) {
 
   if ((flags & MSG_DONTWAIT) != 0) { si_flags |= __WASI_SIFLAGS_SEND_DONT_WAIT; }
   if ((flags & MSG_NOSIGNAL) != 0) { si_flags |= __WASI_SIFLAGS_SEND_NO_SIGNAL; }
+  if ((flags & MSG_OOB) != 0) { si_flags |= __WASI_SIFLAGS_SEND_OOB; }  // firebox#HA1
 
   // Perform system call.
   __wasi_size_t so_datalen;
