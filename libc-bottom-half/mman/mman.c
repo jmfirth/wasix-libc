@@ -2668,8 +2668,19 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
 // mapping of the same pages had (a lock, a guard, fork behaviour) carries over —
 // and it is locked when mlockall(MCL_FUTURE) is in effect.
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+#ifdef __linux__
+    // firebox#B63: a successful mmap leaves errno as it found it, as Linux's
+    // does. The file-copy path's best-effort steps (the atime futimens, which
+    // is EROFS on a read-only mount and zeroes errno on success, and the probes
+    // around it) used to publish theirs: localtime() under TZ=Asia/Tokyo came
+    // back with errno 30, where musl on Linux leaves it alone.
+    const int saved_errno = errno;
+#endif
     void *p = wasix_mmap_impl(addr, length, prot, flags, fd, offset);
     if (p == MAP_FAILED) return p;
+#ifdef __linux__
+    errno = saved_errno;
+#endif
     const uintptr_t a = (uintptr_t)p;
     const uintptr_t b = a + wasix_posix_extent(length);
     const unsigned set = (wasix_mlock_mode() & MCL_FUTURE) ? WASIX_PG_LOCKED : 0;
