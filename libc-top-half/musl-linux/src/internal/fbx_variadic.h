@@ -390,11 +390,12 @@
  *   SYS_fcntl(64)  arg, by FBX_VA_FCNTL
  *   SYS_ioctl      arg, by FBX_VA_IOCTL (an unlisted request: LONG)
  *   SYS_mremap     new_address, by FBX_VA_FLAGGED's mremap condition
- * A loff_t is one LONG, on wasm64 only: the wasm32 numbers that take one
- * whole (pread64, ftruncate64, fallocate, ...) have no row, for the reason
- * src/fbx/syscall.c gives at its end. The wasm32 numbers that split their
- * offset by name (_llseek's offset_high/offset_low, preadv's pos_l/pos_h)
- * are rows. The width-specific rows are FBX_VA_SYSCALL_WIDTH below. */
+ * A loff_t is one LONG on wasm64. On wasm32 it is two LONGs, (lo, hi), in
+ * argument order with no alignment padding: riscv32's convention, whose
+ * numbers these are, and what arch/wasm32/syscall_arch.h's __SYSCALL_LL_E/_O
+ * write (firebox#B67). The numbers that split their offset by name
+ * (_llseek's offset_high/offset_low, preadv's pos_l/pos_h) follow their own
+ * prototypes. The width-specific rows are FBX_VA_SYSCALL_WIDTH below. */
 #define FBX_VA_SYSCALL_COMMON(X) \
 	X(SYS_setxattr,          PTR,  PTR,  PTR,  LONG, I32,  NONE) \
 	X(SYS_lsetxattr,         PTR,  PTR,  PTR,  LONG, I32,  NONE) \
@@ -615,7 +616,15 @@
 #define FBX_VA_SYSCALL_WIDTH(X) \
 	X(SYS_statfs64,          PTR,  LONG, PTR,  NONE, NONE, NONE) \
 	X(SYS_fstatfs64,         I32,  LONG, PTR,  NONE, NONE, NONE) \
-	X(SYS__llseek,           I32,  LONG, LONG, PTR,  I32,  NONE)
+	X(SYS__llseek,           I32,  LONG, LONG, PTR,  I32,  NONE) \
+	X(SYS_truncate64,        PTR,  LONG, LONG, NONE, NONE, NONE) \
+	X(SYS_ftruncate64,       I32,  LONG, LONG, NONE, NONE, NONE) \
+	X(SYS_fallocate,         I32,  I32,  LONG, LONG, LONG, LONG) \
+	X(SYS_pread64,           I32,  PTR,  LONG, LONG, LONG, NONE) \
+	X(SYS_pwrite64,          I32,  PTR,  LONG, LONG, LONG, NONE) \
+	X(SYS_sync_file_range,   I32,  LONG, LONG, LONG, LONG, I32) \
+	X(SYS_readahead,         I32,  LONG, LONG, LONG, NONE, NONE) \
+	X(SYS_fadvise64_64,      I32,  LONG, LONG, LONG, LONG, I32)
 #endif
 #define FBX_VA_SYSCALL(X) FBX_VA_SYSCALL_L5F(X) FBX_VA_SYSCALL_COMMON(X) FBX_VA_SYSCALL_WIDTH(X)
 /* SYS_futex's row covers only (uaddr, op). The rest depends on
