@@ -1998,7 +1998,20 @@ static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain) {
 	int shape = __fbx_handler_shape[sig];   /* firebox#SGV — the action's handler type */
 	/* SA_RESETHAND: reset handler to SIG_DFL atomically with snapshot,
 	 * so a concurrent sigaction() on another thread sees the reset. */
+#ifdef __linux__
+	/* firebox#BMF — only a handler that RUNS is reset. Linux resets the
+	 * action when it delivers to a handler (`handle_signal` ->
+	 * `signal_setup_done` clears the action under SA_ONESHOT); an ignored
+	 * signal is discarded at generation and never gets there, so
+	 * `sigaction(s, {SIG_IGN, SA_RESETHAND})` stays SIG_IGN however often s
+	 * is raised. SIG_IGN is non-zero (musl's sentinel 1 here), so testing
+	 * `handler != 0` reset it to SIG_DFL, and the next raise killed
+	 * (gnulib test-sigaction; MEASURED both widths, Alpine abbc135a7d39 keeps
+	 * SIG_IGN). The legacy family has the same test; it is left as it was. */
+	if (ksa.handler != 0 && ksa.handler != SIG_IGN && (ksa.flags & SA_RESETHAND)) {
+#else
 	if (ksa.handler != 0 && (ksa.flags & SA_RESETHAND)) {
+#endif
 		const struct k_sigaction ksa_default = { .handler = SIG_DFL };
 		__fbx_replace_action_locked(sig, &ksa_default, 0);
 		__fbx_handler_shape[sig] = __FBX_SHAPE_DECLARED;
