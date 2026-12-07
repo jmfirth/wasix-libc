@@ -28,7 +28,40 @@ const char __utc[] = "UTC";
 static volatile int lock[1];
 volatile int *const __timezone_lockptr = lock;
 
-#ifdef __wasilibc_unmodified_upstream // timezone data
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // timezone data
+#ifndef __wasilibc_unmodified_upstream
+/* firebox#B63: the linux family reads TZ, the zoneinfo files and
+ * /etc/localtime exactly as musl does on Linux. Only the file mapping
+ * differs: this tree has no __mmap/__munmap/__map_file, so the mapping
+ * goes through the libc's own open (no cancellation point, like
+ * sys_open), fstat, mmap and munmap. errno is what musl leaves: a failed
+ * open, fstat or mmap sets it (a missing /etc/localtime leaves ENOENT on
+ * Linux too), and the close never does, because musl closes with
+ * __syscall, which does not touch errno. */
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wasi/libc.h>
+
+static const unsigned char *fbx_map_file(const char *pathname, size_t *size)
+{
+	struct stat st;
+	const unsigned char *map = MAP_FAILED;
+	int fd = __wasilibc_open_nomode(pathname, O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+	if (fd < 0) return 0;
+	if (!fstat(fd, &st)) {
+		map = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+		*size = st.st_size;
+	}
+	int e = errno;
+	close(fd);
+	errno = e;
+	return map == MAP_FAILED ? 0 : map;
+}
+#define __map_file fbx_map_file
+#define __munmap munmap
+#endif
 static int dst_off;
 static int r0[5], r1[5];
 
@@ -161,7 +194,11 @@ static void do_tzset()
 	if (*s == ':' || ((p=strchr(s, '/')) && !memchr(s, ',', p-s))) {
 		if (*s == ':') s++;
 		if (*s == '/' || *s == '.') {
+#ifdef __wasilibc_unmodified_upstream
 			if (!libc.secure || !strcmp(s, "/etc/localtime"))
+#endif
+			/* firebox#B63: no secure mode here: Firebox exec honours
+			 * no set-id bit, so AT_SECURE is 0 (issetugid.c). */
 				map = __map_file(s, &map_size);
 		} else {
 			size_t l = strlen(s);
@@ -425,12 +462,7 @@ static void __tzset()
 
 weak_alias(__tzset, tzset);
 
-#ifdef __linux__
-/* firebox#B16 L4b: musl's long __tm_gmtoff; the same UTC-only body. */
-void __secs_to_zone(long long t, int local, int *isdst, long *offset, long *oppoff, const char **zonename)
-#else
 void __secs_to_zone(long long t, int local, int *isdst, int *offset, long *oppoff, const char **zonename)
-#endif
 {
 	// Minimalist implementation for now.
 	*isdst = 0;
@@ -443,7 +475,7 @@ void __secs_to_zone(long long t, int local, int *isdst, int *offset, long *oppof
 const char *__tm_to_tzname(const struct tm *tm)
 {
 	const void *p = tm->__tm_zone;
-#ifdef __wasilibc_unmodified_upstream // timezone data
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // timezone data
 	LOCK(lock);
 	do_tzset();
 	if (p != __utc && p != __tzname[0] && p != __tzname[1] &&
