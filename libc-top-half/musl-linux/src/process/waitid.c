@@ -1,19 +1,22 @@
 /*
- * firebox#B16 L5 (#R5H): waitid over waitpid (the proc_join import).
+ * firebox#B16 L5 (#R5H), firebox#20G: waitid over __fbx_wait (proc_join).
  *
- * waitpid reports exits and, with WUNTRACED, stops: that covers WEXITED,
- * WSTOPPED and WNOHANG, for P_PID, P_PGID and P_ALL. The status is decoded
- * into the siginfo_t Linux fills (SIGCHLD, CLD_EXITED/KILLED/DUMPED/STOPPED,
- * si_status, si_pid, si_uid); with WNOHANG and nothing ready the call
- * succeeds with si_pid 0, as Linux zeroes it.
+ * Every option Linux takes: WEXITED, WSTOPPED, WCONTINUED, WNOHANG, WNOWAIT
+ * and the three __W* modifiers (as waitpid.c reads them), for P_ALL, P_PID
+ * and P_PGID (id 0: the caller's group, as Linux since 5.4). The siginfo_t is
+ * Linux's: SIGCHLD, CLD_EXITED/KILLED/STOPPED/CONTINUED, si_status, si_pid,
+ * si_uid; with WNOHANG and nothing to report the call succeeds with the
+ * whole siginfo_t zeroed, as Linux writes it. A NULL info is allowed.
  *
- * Two requests have no join behind them: WNOWAIT (report a child but leave
- * it waitable) and WCONTINUED (the join reports no continue events), and
- * P_PIDFD names a descriptor kind this libc has no pidfd for. Satisfying any
- * of them through waitpid would reap a child the caller meant to leave, or
- * wait for an event that is never reported, so they fail EINVAL, the
- * waitid(2) errno for options or idtype it does not accept, as does a call
- * asking for no event at all.
+ * WNOWAIT reports and leaves the child waitable (the host's NO_REAP join):
+ * the next wait reports the same child again. Rust's shared_child, under
+ * duct, waits with WEXITED|WNOWAIT so a concurrent kill() cannot reach a
+ * recycled pid; with WNOWAIT refused (the #R5H shape), every such wait
+ * failed EINVAL.
+ *
+ * P_PIDFD: this libc has no pidfd (pidfd_open is ENOSYS), so no descriptor
+ * names a process. A negative id is EINVAL and any other is EBADF, which is
+ * exactly what Linux answers for a descriptor that is not a pidfd.
  */
 #define _GNU_SOURCE
 #include <sys/wait.h>
@@ -21,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include "fbx_wait.h"
 
 #ifndef P_PIDFD
 #define P_PIDFD 3
@@ -28,56 +32,48 @@
 
 int waitid(idtype_t type, id_t id, siginfo_t *info, int options)
 {
-	pid_t pid;
-	int st = 0, wopt = 0;
 	if (!(options & (WEXITED | WSTOPPED | WCONTINUED)) ||
 	    (options & ~(WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT | __WNOTHREAD | __WALL | __WCLONE))) {
 		errno = EINVAL;
 		return -1;
 	}
-	if (options & (WNOWAIT | WCONTINUED) || !(options & WEXITED)) {
-		errno = EINVAL;
-		return -1;
-	}
 	switch (type) {
-	case P_ALL: pid = -1; break;
+	case P_ALL:
+		break;
 	case P_PID:
 		if ((pid_t)id <= 0) {
 			errno = EINVAL;
 			return -1;
 		}
-		pid = id;
 		break;
 	case P_PGID:
 		if ((pid_t)id < 0) {
 			errno = EINVAL;
 			return -1;
 		}
-		pid = id ? -(pid_t)id : 0;
 		break;
+	case P_PIDFD:
+		errno = (int)id < 0 ? EINVAL : EBADF;
+		return -1;
 	default:
 		errno = EINVAL;
 		return -1;
 	}
-	if (options & WNOHANG) wopt |= WNOHANG;
-	if (options & WSTOPPED) wopt |= WUNTRACED;
-	pid_t r = waitpid(pid, &st, wopt);
+	if ((options & __WCLONE) && !(options & __WALL)) {
+		errno = ECHILD;
+		return -1;
+	}
+	struct __fbx_wait_event ev;
+	pid_t r = __fbx_wait(type, id, options & (WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT), &ev);
 	if (r < 0) return -1;
 	if (info) {
 		memset(info, 0, sizeof *info);
-		if (r == 0) return 0;
-		info->si_signo = SIGCHLD;
-		info->si_pid = r;
-		info->si_uid = getuid();
-		if (WIFEXITED(st)) {
-			info->si_code = CLD_EXITED;
-			info->si_status = WEXITSTATUS(st);
-		} else if (WIFSIGNALED(st)) {
-			info->si_code = WCOREDUMP(st) ? CLD_DUMPED : CLD_KILLED;
-			info->si_status = WTERMSIG(st);
-		} else if (WIFSTOPPED(st)) {
-			info->si_code = CLD_STOPPED;
-			info->si_status = WSTOPSIG(st);
+		if (r > 0) {
+			info->si_signo = SIGCHLD;
+			info->si_code = ev.code;
+			info->si_pid = r;
+			info->si_uid = getuid();
+			info->si_status = ev.status;
 		}
 	}
 	return 0;
