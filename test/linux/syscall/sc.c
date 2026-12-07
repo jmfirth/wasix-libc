@@ -54,6 +54,8 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -864,6 +866,55 @@ static void dispatch_rows(void)
 	close(fd);
 }
 
+/* ---- the SYS lane: argument checks Linux makes before it acts ------------- */
+
+/* Each row is the raw number, whose answer is the libc function's: a check
+ * the function skipped was a false success (pipe2, socketpair), a wrong errno
+ * (fcntl, ioctl) or a trap (ppoll) at both. mprotect is the one where the raw
+ * call and musl's function differ on Linux too: musl rounds the start down. */
+static void sys_rows(void)
+{
+	int p[2] = { -1, -1 };
+	FAILS("sys.pipe2_bad_flag", syscall(SYS_pipe2, p, 0x1), EINVAL);
+	ROW("sys.pipe2_bad_flag_no_pipe", (WHY("= {%d, %d}", p[0], p[1]), p[0] == -1 && p[1] == -1));
+	FAILS("sys.pipe2_null", syscall(SYS_pipe2, (int *)0, 0), EFAULT);
+	pipe(p);
+	RETURNS("sys.ioctl_fioclex", syscall(SYS_ioctl, p[0], FIOCLEX), 0);
+	ROW("sys.ioctl_fioclex_effect", fcntl(p[0], F_GETFD) == FD_CLOEXEC);
+	RETURNS("sys.ioctl_fionclex", syscall(SYS_ioctl, p[0], FIONCLEX), 0);
+	ROW("sys.ioctl_fionclex_effect", fcntl(p[0], F_GETFD) == 0);
+	FAILS("sys.ioctl_fioclex_badf", syscall(SYS_ioctl, -1, FIOCLEX), EBADF);
+#ifdef SYS_fcntl64
+	long fn = SYS_fcntl64;
+#else
+	long fn = SYS_fcntl;
+#endif
+	struct rlimit rl;
+	getrlimit(RLIMIT_NOFILE, &rl);
+	FAILS("sys.fcntl_dupfd_negative", syscall(fn, p[0], F_DUPFD, -1), EINVAL);
+	FAILS("sys.fcntl_dupfd_at_rlimit", syscall(fn, p[0], F_DUPFD, (int)rl.rlim_cur), EINVAL);
+	FAILS("sys.fcntl_dupfd_badf_first", syscall(fn, 9999, F_DUPFD, -1), EBADF);
+	struct pollfd pf = { p[0], POLLIN, 0 };
+	struct timespec z = { 0, 0 };
+#ifdef SYS_ppoll_time64
+	long pn = SYS_ppoll_time64;
+#else
+	long pn = SYS_ppoll;
+#endif
+	FAILS("sys.ppoll_nfds_over_rlimit", syscall(pn, &pf, (unsigned long)rl.rlim_cur + 1, &z, (void *)0, (size_t)8), EINVAL);
+	FAILS("sys.ppoll_nfds_int_max", syscall(pn, &pf, 0x7fffffffUL, &z, (void *)0, (size_t)8), EINVAL);
+	close(p[0]);
+	close(p[1]);
+	int sv[2];
+	FAILS("sys.socketpair_inet", syscall(SYS_socketpair, AF_INET, SOCK_STREAM, 0, sv), EOPNOTSUPP);
+	FAILS("sys.socketpair_inet6", syscall(SYS_socketpair, AF_INET6, SOCK_DGRAM, 0, sv), EOPNOTSUPP);
+	long pg = sysconf(_SC_PAGESIZE);
+	char *m = mmap(0, (size_t)pg * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	FAILS("sys.mprotect_unaligned", syscall(SYS_mprotect, m + 1, (size_t)pg, PROT_READ), EINVAL);
+	RETURNS("sys.mprotect_libc_rounds_down", mprotect(m + 1, (size_t)pg, PROT_READ), 0);
+	munmap(m, (size_t)pg * 2);
+}
+
 /* ---- getauxval (a libc function, not a number) ---------------------------- */
 
 static void auxv_rows(void)
@@ -946,6 +997,7 @@ int main(int argc, char **argv)
 	copy_rows();
 	unimpl_rows();
 	dispatch_rows();
+	sys_rows();
 	auxv_rows();
 
 	printf("# %d failed\n", failures);

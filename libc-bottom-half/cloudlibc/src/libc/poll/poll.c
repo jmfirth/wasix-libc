@@ -10,6 +10,9 @@
 #include <string.h>
 #include <time.h>
 #include <wasi/libc.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 // firebox#XD4 — does this entry ask for input or output readiness at all?
 static bool wants_io(const struct pollfd *pollfd) {
@@ -17,6 +20,17 @@ static bool wants_io(const struct pollfd *pollfd) {
 }
 
 int poll(struct pollfd *fds, size_t nfds, int timeout) {
+#ifdef __linux__
+  // firebox#B67 (SYS): Linux refuses more entries than RLIMIT_NOFILE with
+  // EINVAL before it reads one. Here the arrays below are sized by nfds on
+  // the stack, so an absurd count (ppoll(fds, INT_MAX, ...)) trapped the
+  // process out of bounds instead of failing the call.
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && nfds > rl.rlim_cur) {
+    errno = EINVAL;
+    return -1;
+  }
+#endif
   // firebox#XD4 — an entry whose `events` asks for NEITHER input nor output
   // (events == 0 — the idiom for parking an entry in a pollfd array — or a
   // POLLPRI-only request) used to fail the WHOLE call with ENOSYS. Linux polls

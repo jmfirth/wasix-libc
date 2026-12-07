@@ -262,8 +262,10 @@ static long sys_futex(uint32_t *uaddr, int op, va_list ap)
 
 /* ---- firebox#B67: the kernel conventions the libc functions do not share ---- */
 
-/* A loff_t argument, on wasm64 one LONG (see fbx_variadic.h for wasm32). */
+/* A loff_t argument: on wasm64 one LONG; on wasm32 two, lo at x and hi at
+ * x + 1 (fbx_variadic.h). */
 #define FBX_OFF(a, x) ((off_t)(a)[x].l)
+#define FBX_LL(a, x) ((off_t)((uint64_t)(unsigned long)(a)[x].l | (uint64_t)(unsigned long)(a)[(x) + 1].l << 32))
 /* preadv/pwritev/preadv2/pwritev2 pass pos as (pos_l, pos_h) at both widths;
  * the kernel's pos_from_hilo shifts pos_h out entirely on 64-bit. */
 #ifdef __LP64__
@@ -908,7 +910,11 @@ static long dispatch(long n, union fbx_arg *a, va_list ap)
 #endif
 	case SYS_swapon: return swapon(P(0), I(1));
 	case SYS_swapoff: return swapoff(P(0));
-	case SYS_mprotect: return mprotect(P(0), (size_t)L(1), I(2));
+	/* The kernel refuses a start that is not page-aligned; musl's mprotect()
+	 * rounds it down first, so the raw call checks before handing it on. */
+	case SYS_mprotect:
+		if ((uintptr_t)P(0) & ((uintptr_t)sysconf(_SC_PAGESIZE) - 1)) return fail(EINVAL);
+		return mprotect(P(0), (size_t)L(1), I(2));
 	case SYS_msync: return msync(P(0), (size_t)L(1), I(2));
 	case SYS_mlock: return mlock(P(0), (size_t)L(1));
 	case SYS_munlock: return munlock(P(0), (size_t)L(1));
@@ -969,6 +975,16 @@ static long dispatch(long n, union fbx_arg *a, va_list ap)
 		*(int64_t *)P(3) = r;
 		return 0;
 	}
+	/* firebox#B67: riscv32's 64-bit arguments, each (lo, hi) in argument
+	 * order with no padding (FBX_LL; the end of this file says why). */
+	case SYS_truncate64: return truncate(P(0), FBX_LL(a, 1));
+	case SYS_ftruncate64: return ftruncate(I(0), FBX_LL(a, 1));
+	case SYS_fallocate: return fallocate(I(0), I(1), FBX_LL(a, 2), FBX_LL(a, 4));
+	case SYS_pread64: return pread(I(0), P(1), (size_t)UL(2), FBX_LL(a, 3));
+	case SYS_pwrite64: return pwrite(I(0), P(1), (size_t)UL(2), FBX_LL(a, 3));
+	case SYS_sync_file_range: return sync_file_range(I(0), FBX_LL(a, 1), FBX_LL(a, 3), U(5));
+	case SYS_readahead: return readahead(I(0), FBX_LL(a, 1), (size_t)UL(3));
+	case SYS_fadvise64_64: return eret(posix_fadvise(I(0), FBX_LL(a, 1), FBX_LL(a, 3), I(5)));
 #endif
 	default:
 		/* Unreachable: every row has its case. */
@@ -1018,16 +1034,16 @@ long syscall(long n, ...)
  *   msgctl, semctl, shmctl
  *                  the raw calls carry IPC_64 command bits and, for semctl,
  *                  the union by value; the libc functions take neither.
- *   truncate64, ftruncate64, fallocate, pread64, pwrite64, readahead,
- *   sync_file_range, fadvise64_64 (wasm32)
- *                  each takes a 64-bit offset whole, which a wasm32 caller of
- *                  syscall() passes as one 8-byte, 8-aligned variadic slot,
- *                  while riscv32's kernel convention (whose numbers these
- *                  are) is two 4-byte halves with no alignment, as glibc's
- *                  riscv32 wrappers split them. A caller written either way
- *                  would be read wrongly by a decoder written for the other,
- *                  and a misread offset is a silent wrong write; refused,
- *                  callers use the libc functions, which take off_t.
+ * (truncate64, ftruncate64, fallocate, pread64, pwrite64, readahead,
+ * sync_file_range and fadvise64_64 are answered at both widths. On wasm32 each
+ * 64-bit argument is read as riscv32's kernel takes it: two longs, (lo, hi),
+ * in argument order with no alignment padding, as __SYSCALL_LL_E/_O write it
+ * (arch/wasm32/syscall_arch.h) and as a 32-bit Linux caller splits it by
+ * hand. A caller that passes one whole long long instead is misread, as it is
+ * on riscv32 Linux: there it lands by register alignment for every one of
+ * these but fallocate; here wasm's variadic buffer aligns the 8-byte slot
+ * from the first variadic argument, so the read is wrong for all of them.)
+ *
  *   nanosleep (wasm32)
  *                  riscv32 has no 32-bit-time nanosleep (the number exists
  *                  in the table, the kernel lacks it): clock_nanosleep_time64.

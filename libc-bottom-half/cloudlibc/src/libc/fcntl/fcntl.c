@@ -17,6 +17,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <wasi/libc.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 /* Map our advisory-lock cmds onto fd_lock_range op codes that the
  * WASIX runtime understands. Keeping the libc-side constants close
@@ -169,6 +172,21 @@ int fcntl(int fildes, int cmd, ...) {
       va_start(ap, cmd);
       int min_res_fd = va_arg(ap, int);
       va_end(ap);
+#ifdef __linux__
+      // firebox#B67 (SYS): the kernel's f_dupfd reads the lowest acceptable
+      // descriptor as unsigned and refuses one at or above RLIMIT_NOFILE
+      // with EINVAL (so a negative one too), after it has looked the
+      // descriptor up (EBADF first). The host answered EMFILE, which says
+      // the table is full when the argument is what is wrong.
+      struct rlimit rl;
+      if (min_res_fd < 0 || (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+                             (rlim_t)min_res_fd >= rl.rlim_cur)) {
+        __wasi_fdstat_t st;
+        __wasi_errno_t e = __wasi_fd_fdstat_get(fildes, &st);
+        errno = e ? __wasilibc_errno_from_wasi(e) : EINVAL;
+        return -1;
+      }
+#endif
 
       int fd;
       __wasi_bool_t cloexec = cmd == F_DUPFD_CLOEXEC;

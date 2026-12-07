@@ -21,6 +21,15 @@ int socketpair(int domain, int ty, int protocol, int *restrict socket_vector) {
   // the protocol-defaulting switch below.
   int flags = ty & (SOCK_CLOEXEC | SOCK_NONBLOCK);
   ty &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+#ifdef __linux__
+  // firebox#B67 (SYS): the inet families have no socketpair operation on
+  // Linux (sock_no_socketpair: EOPNOTSUPP); only AF_UNIX makes a pair. The
+  // host made a connected pair anyway, a success Linux never gives.
+  if (domain == AF_INET || domain == AF_INET6) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+#endif
 
   if(!protocol) {
     switch (ty)

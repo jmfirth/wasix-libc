@@ -8,6 +8,22 @@ int pipe2(int fd[2], int flag)
 {
 	int fd1;
 	int fd2;
+#ifdef __linux__
+    // firebox#B67 (SYS): pipe2(2) checks its arguments before it makes a
+    // pipe. A flag outside O_CLOEXEC|O_NONBLOCK is EINVAL: the host has no
+    // packet-mode pipe (O_DIRECT) or notification pipe, and ignoring the
+    // flag made a pipe that is not the one asked for. Linux never maps page
+    // 0, so a NULL array is EFAULT; in wasm address 0 is ordinary memory,
+    // and the two descriptors were written there and leaked.
+    if (flag & ~(O_CLOEXEC | O_NONBLOCK)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!fd) {
+        errno = EFAULT;
+        return -1;
+    }
+#endif
     __wasi_errno_t error = __wasi_fd_pipe(&fd1, &fd2);
     if (error != 0) {
         errno = __wasilibc_errno_from_wasi(error);
