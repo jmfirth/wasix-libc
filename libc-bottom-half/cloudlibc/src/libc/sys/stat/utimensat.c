@@ -21,12 +21,22 @@ int __wasilibc_nocwd_utimensat(int fd, const char *path, const struct timespec t
     errno = EINVAL;
     return -1;
   }
+#ifndef __linux__
+  // firebox#S66: a successful call must leave errno alone (see fstatat.c).
+  // Legacy only, until its generation bump.
   errno = 0;
+#endif
   // Convert timestamps and extract NOW/OMIT flags.
   __wasi_timestamp_t st_atim;
   __wasi_timestamp_t st_mtim;
   __wasi_fstflags_t flags;
   if (!utimens_get_timestamps(times, &st_atim, &st_mtim, &flags)) {
+#ifdef __linux__
+    // firebox#S66: this failure set no errno of its own (upstream since 2019),
+    // so the zeroing above was all it reported. A time WASI cannot carry (before
+    // the Epoch, or past u64 nanoseconds) is EINVAL, as futimens says for it.
+    errno = EINVAL;
+#endif
     return -1;
   }
 

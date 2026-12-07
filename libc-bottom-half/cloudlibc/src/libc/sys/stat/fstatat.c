@@ -21,7 +21,16 @@ int __wasilibc_nocwd_fstatat(int fd, const char *restrict path, struct stat *res
     errno = EINVAL;
     return -1;
   }
+#ifndef __linux__
+  // firebox#S66: this zeroed the caller's errno on every SUCCESSFUL call,
+  // which POSIX forbids ("No function in this volume of POSIX.1-2017 shall set
+  // errno to 0") and Linux never does. It was a defensive line from the #162
+  // hunt, whose real cause was Rust std's errno TLS (runtime-gotchas 3.4); no
+  // path below relies on it, since every failure sets errno itself. Gone from
+  // the linux family; the legacy family keeps it until a generation bump can
+  // take its new bytes.
   errno = 0;
+#endif
   // Create lookup properties.
   __wasi_lookupflags_t lookup_flags = 0;
   if ((flag & AT_SYMLINK_NOFOLLOW) == 0)
