@@ -54,7 +54,9 @@ ssize_t sendmsg(int socket, const struct msghdr* msg, int flags) {
 
   if ((flags & MSG_DONTWAIT) != 0) { si_flags |= __WASI_SIFLAGS_SEND_DONT_WAIT; }
   if ((flags & MSG_NOSIGNAL) != 0) { si_flags |= __WASI_SIFLAGS_SEND_NO_SIGNAL; }
+#ifdef __linux__  // firebox#HA1 is linux-family only: legacy frozen (#B16 RET, firebox#9VQ)
   if ((flags & MSG_OOB) != 0) { si_flags |= __WASI_SIFLAGS_SEND_OOB; }  // firebox#HA1
+#endif
 
   if (msg->msg_name == NULL) {
     // firebox#TWX — POSIX XSH 2.9.5 cancellation point. Observe an

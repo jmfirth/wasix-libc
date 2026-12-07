@@ -31,7 +31,9 @@ ssize_t sendto(int socket, const void *restrict buffer, size_t length, int flags
 
   if ((flags & MSG_DONTWAIT) != 0) { si_flags |= __WASI_SIFLAGS_SEND_DONT_WAIT; }
   if ((flags & MSG_NOSIGNAL) != 0) { si_flags |= __WASI_SIFLAGS_SEND_NO_SIGNAL; }
+#ifdef __linux__  // firebox#HA1 is linux-family only: legacy frozen (#B16 RET, firebox#9VQ)
   if ((flags & MSG_OOB) != 0) { si_flags |= __WASI_SIFLAGS_SEND_OOB; }  // firebox#HA1
+#endif
 
   __wasi_addr_port_t peer_addr;
   // firebox#EK0 — sockaddr_to_wasi diagnoses ENTIRELY IN THE GUEST and returns
