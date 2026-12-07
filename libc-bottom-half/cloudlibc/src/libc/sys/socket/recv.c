@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include <common/cancel.h>
+#include <common/net.h>
 #include <errno.h>
 #include <sys/socket.h>
 
@@ -23,6 +24,7 @@ ssize_t recv(int socket, void *restrict buffer, size_t length, int flags) {
   if ((flags & MSG_WAITALL) != 0) { ri_flags |= __WASI_RIFLAGS_RECV_WAITALL; }
   if ((flags & MSG_TRUNC) != 0) { ri_flags |= __WASI_RIFLAGS_RECV_DATA_TRUNCATED; }
   if ((flags & MSG_DONTWAIT) != 0) { ri_flags |= __WASI_RIFLAGS_RECV_DONT_WAIT; }
+  if ((flags & MSG_OOB) != 0) { ri_flags |= __WASI_RIFLAGS_RECV_OOB; }  // firebox#HA1
 
   // Perform system call.
   __wasi_size_t ro_datalen;

@@ -26,6 +26,19 @@
 #define __WASI_SIFLAGS_SEND_NO_SIGNAL ((__wasi_siflags_t)(1 << 1))
 #endif
 
+// firebox#HA1 — MSG_OOB reaches the host as siflags bit 2 / riflags bit 4,
+// Firebox extensions of the wasix words like bit 1 above. It was dropped, so
+// send(MSG_OOB) sent the byte inline and reported success, and
+// recv(MSG_OOB) read ordinary data: a false success both ways. The host
+// sends and receives TCP urgent data, and refuses MSG_OOB with EOPNOTSUPP
+// on a socket that has none.
+#ifndef __WASI_SIFLAGS_SEND_OOB
+#define __WASI_SIFLAGS_SEND_OOB ((__wasi_siflags_t)(1 << 2))
+#endif
+#ifndef __WASI_RIFLAGS_RECV_OOB
+#define __WASI_RIFLAGS_RECV_OOB ((__wasi_riflags_t)(1 << 4))
+#endif
+
 #ifndef MIN
 #define MIN(a,b) ((a)<(b) ? (a) : (b))
 #endif
@@ -154,8 +167,19 @@ static inline int wasi_to_sockaddr(const struct __wasi_addr_port_t *restrict pee
     // Truncation follows Linux's move_addr_to_user: copy what fits, and
     // still report the UNTRUNCATED length, which is how a caller detects
     // that it got a short address.
-    socklen_t unix_addrlen =
-        (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addrun.sun_path));
+    //
+    // firebox#GN5 — A PATHNAME ADDRESS'S LENGTH COUNTS ITS NUL. Linux's
+    // unix_mkname_bsd stores `offsetof + strlen + 1` for every bound path,
+    // and getsockname/getpeername/accept/recvfrom report that. This omitted
+    // the terminator, and Rust's std (`SocketAddr::as_pathname`) drops the
+    // last byte of the length as the NUL it must be, so every Rust
+    // getsockname() lost the path's final character: mio connected to
+    // "/tmp/mio_tests/unix_stream_smok" and got ENOENT (all ten of its
+    // unix_stream failures). The unnamed address (empty path) is
+    // `sizeof(sa_family_t)` alone.
+    size_t unix_pathlen = strlen(addrun.sun_path);
+    socklen_t unix_addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                         unix_pathlen + (unix_pathlen != 0));
     memcpy(addr, &addrun, MIN((size_t)unix_addrlen, (size_t)*addrlen));
     *addrlen = unix_addrlen;
   } else {
