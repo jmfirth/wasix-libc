@@ -177,9 +177,17 @@ static inline int wasi_to_sockaddr(const struct __wasi_addr_port_t *restrict pee
     // "/tmp/mio_tests/unix_stream_smok" and got ENOENT (all ten of its
     // unix_stream failures). The unnamed address (empty path) is
     // `sizeof(sa_family_t)` alone.
+    //
+    // LINUX FAMILY ONLY (#ifdef __linux__): the legacy family is frozen
+    // (#B16 RET), so its objects keep the old length (firebox#9VQ).
+#ifdef __linux__
     size_t unix_pathlen = strlen(addrun.sun_path);
     socklen_t unix_addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
                                          unix_pathlen + (unix_pathlen != 0));
+#else
+    socklen_t unix_addrlen =
+        (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addrun.sun_path));
+#endif
     memcpy(addr, &addrun, MIN((size_t)unix_addrlen, (size_t)*addrlen));
     *addrlen = unix_addrlen;
   } else {
