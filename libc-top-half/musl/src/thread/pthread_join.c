@@ -87,7 +87,19 @@ static int __pthread_timedjoin_np(pthread_t t, void **res, const struct timespec
 	 * A timed join (at != NULL) still keeps the pure guest path so the caller's
 	 * deadline is honored; only the unbounded join takes the host wait here.
 	 */
+#ifdef __linux__
+	/*
+	 * firebox#T08 — a TIMED join frees the same block, so it needs the same
+	 * host-completion wait, or it reopens the #GMC use-after-free. The #VTS
+	 * deadline argument above is about waiting BEFORE the joinee commits to
+	 * exit; by here the detach_state loop has seen DT_EXITED, so the joinee is
+	 * in its exit tail and the wait is bounded by that tail, not by the
+	 * program. The deadline was met when DT_EXITED was observed.
+	 */
+	if (t->firebox_join_tid)
+#else
 	if (!at && t->firebox_join_tid)
+#endif
 		(void)__wasi_thread_join((__wasi_tid_t)t->firebox_join_tid);
 	if (t->map_base) free(t->map_base);
 #endif

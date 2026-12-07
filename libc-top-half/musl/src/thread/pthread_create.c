@@ -98,6 +98,53 @@ static void firebox_pthread_exit_sweep_wake(pthread_t self)
 	}
 	self->firebox_held_locks_count = 0;
 }
+
+#ifdef __linux__
+/*
+ * firebox#T08 — a DETACHED thread cannot free its own allocation. map_base
+ * holds its stack, its struct pthread and its TLS block, and the thread keeps
+ * running on that stack and reading that struct until __wasi_thread_exit. Once
+ * free() returns, the next malloc may hand the block to another thread while
+ * the exiting one is still writing to it. Upstream musl avoids this with
+ * __unmapself, which unmaps the stack and exits without touching it again;
+ * wasm has no way to do that.
+ *
+ * So the exiting thread queues itself here as its very last write, and the
+ * next pthread_create frees the block after __wasi_thread_join has confirmed
+ * that the thread is off its stack, as pthread_join does (#GMC). The queue is
+ * linked through `prev`: by this point the thread is unlinked from the thread
+ * list (prev == next == self), and nothing reads a detached thread's struct
+ * once it has exited.
+ *
+ * Every pthread_create reaps the whole queue, so the number of unreaped blocks
+ * never exceeds the number of detached threads that have exited since the last
+ * pthread_create.
+ */
+static struct pthread *volatile fbx_exited_detached;
+
+static void fbx_queue_exited_detached(struct pthread *self)
+{
+	struct pthread *head;
+	do {
+		head = fbx_exited_detached;
+		self->prev = head;
+	} while (a_cas_p(&fbx_exited_detached, head, self) != head);
+}
+
+static void fbx_reap_exited_detached(void)
+{
+	struct pthread *t;
+	do t = fbx_exited_detached;
+	while (t && a_cas_p(&fbx_exited_detached, t, 0) != t);
+	while (t) {
+		struct pthread *next = t->prev;
+		if (t->firebox_join_tid)
+			(void)__wasi_thread_join((__wasi_tid_t)t->firebox_join_tid);
+		free(t->map_base);
+		t = next;
+	}
+}
+#endif
 #endif
 
 _Noreturn void __pthread_exit(void *result)
@@ -231,12 +278,21 @@ _Noreturn void __pthread_exit(void *result)
 		// __syscall(SYS_exit) would unlock the thread, list
 		// do it manually here
 		__tl_unlock();
+#ifdef __linux__
+		/* firebox#456 Phase 9 — wake any waiters on locks this thread
+		 * acquired but did not release through a normal __unlock.
+		 * DETACHED-exit path. Then hand the allocation to the next
+		 * pthread_create (firebox#T08): nothing below touches it. */
+		firebox_pthread_exit_sweep_wake(self);
+		fbx_queue_exited_detached(self);
+#else
 		free(self->map_base);
 		/* firebox#456 Phase 9 — wake any waiters on locks this thread
 		 * acquired but did not release through a normal __unlock
 		 * (e.g. because the asyncify-rewound continuation skipped the
 		 * release). DETACHED-exit path. */
 		firebox_pthread_exit_sweep_wake(self);
+#endif
 		for (;;) __wasi_thread_exit(0);
 	}
 #endif
@@ -540,6 +596,11 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 #endif
 	if (attrp && !c11) attr = *attrp;
 	self = __pthread_self();
+#if !defined(__wasilibc_unmodified_upstream) && defined(__linux__)
+	/* firebox#T08: free the blocks of detached threads that have exited,
+	 * before allocating this one, so they can be reused for it. */
+	fbx_reap_exited_detached();
+#endif
 #ifndef __wasilibc_unmodified_upstream
 	/* The WASI spawn ABI has no scheduling argument. Refuse an explicit
 	 * policy the guest cannot grant before allocating or starting a child.
