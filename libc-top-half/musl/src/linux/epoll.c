@@ -215,6 +215,26 @@ int epoll_pwait(int fd, struct epoll_event *ev, int cnt, int to, const sigset_t 
                 ev[c].events |= EPOLLET;
             if ((ev2[c].events & __WASI_EPOLL_TYPE_EPOLLONESHOT) != 0)
                 ev[c].events |= EPOLLONESHOT;
+#ifdef __linux__
+            /* firebox#3GK — epoll_data COMES BACK AS THE CALLER STORED IT.
+             *
+             * Linux treats epoll_data as an opaque 64-bit value: epoll_wait
+             * returns exactly what epoll_ctl was given, whichever union member
+             * the caller wrote. The legacy arm below guesses the member
+             * (ptr if non-zero, else fd, else u32, else u64), and every guess
+             * alters the value: data.u64 = 0 comes back as the registered fd,
+             * and at wasm32 a non-zero ptr writes only the low 32 bits, leaving
+             * the caller's stale high half. tokio's IO driver stores Token(0)
+             * for its waker and a pointer for every other token, so it read a
+             * wake as a pointer to address 6 and aborted (mio's own tests
+             * fail the same way). A fail-open: the altered value is
+             * indistinguishable from a real one.
+             *
+             * epoll_ctl stores all 64 bits in data2 and the host returns them
+             * unchanged at both widths, so the whole union is data2. The
+             * legacy family keeps its decoding (frozen). */
+            ev[c].data.u64 = ev2[c].data.data2;
+#else
             if (ev2[c].data.ptr)
             {
                 ev[c].data.ptr = (void *)ev2[c].data.ptr;
@@ -231,6 +251,7 @@ int epoll_pwait(int fd, struct epoll_event *ev, int cnt, int to, const sigset_t 
             {
                 ev[c].data.u64 = ev2[c].data.data2;
             }
+#endif
         }
         return (int)ret_val;
     }
