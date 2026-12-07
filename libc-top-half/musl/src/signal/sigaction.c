@@ -2434,7 +2434,9 @@ void __wasm_deliver_pending_rt_inline(void) {
  * SA_RESTART (signal(7): one handler without it makes the call fail EINTR).
  * The flags are sampled BEFORE the dispatch, which may SA_RESETHAND them. RT
  * signals drained by __wasm_deliver_pending_rt_inline do not vote — a restart
- * that depends only on them is conservatively refused (EINTR, as before). */
+ * that depends only on them is conservatively refused (EINTR, as before).
+ * The linux family no longer takes this vote's answer: firebox#HQB, see
+ * __wasm_inline_delivery_end_restart. */
 static int __wasm_deliver_pending_inline_vote(void) {
 	struct pthread *self = __pthread_self();
 	if (!self) return 0;
@@ -2477,7 +2479,19 @@ void __wasm_deliver_pending_inline(void) {
  * wrapper brackets its host call with begin()/end() to take ownership of
  * dispatching any signal that arrives during the call. See
  * __fbx_inline_delivery_depth for the whole argument. */
+#ifdef __linux__
+/* firebox#HQB — this thread's sigdispatch_tick when its OUTERMOST bracket
+ * opened. See __wasm_inline_delivery_end_restart. */
+static __FBX_THREAD_LOCAL int __fbx_inline_delivery_tick;
+#endif
+
 void __wasm_inline_delivery_begin(void) {
+#ifdef __linux__
+	if (__fbx_inline_delivery_depth == 0) {
+		struct pthread *self = __pthread_self();
+		__fbx_inline_delivery_tick = self ? self->sigdispatch_tick : 0;
+	}
+#endif
 	__fbx_inline_delivery_depth++;
 }
 
@@ -2506,12 +2520,39 @@ void __wasm_inline_delivery_end(void) {
  * restart list (waitpid) re-issues its call when this is nonzero and the call
  * failed EINTR, which is the restart Linux performs in the kernel. Only the
  * OUTERMOST bracket drains, so a nested one answers 0 and leaves the decision
- * to the frame that actually dispatched. */
+ * to the frame that actually dispatched.
+ *
+ * firebox#HQB (linux family) — the answer counts EVERY handler that ran on
+ * this thread since the outermost bracket opened, not only those the drain's
+ * own scan dispatched. The drain runs with the window closed (see above), so
+ * another delivery path can run the pended signal's handler before the scan
+ * reaches its number: the scan is a loop, its header polls the host whenever
+ * the signal-poll epoch moved (wasmer #MXX moves it for every queued signal),
+ * and a signal the poll dispatches ends in the post-handler drain, which
+ * claims every pending bit. The scan then found the bit gone and voted "no
+ * handler ran", so a waitpid whose every handler had SA_RESTART returned
+ * EINTR (#HQB, LTP wait02 TBROK; MEASURED on a diagnostic provider: in every
+ * escape one or two SA_RESTART handlers ran inside this call, none before the
+ * bracket). signal(7): Linux restarts it. __fbx_dispatch_signal counts each
+ * handler it runs in sigdispatch_tick (low 16 bits: without SA_RESTART; high
+ * bits: with it, #JIT) whichever path ran it, so the delta over the window is
+ * the whole set. RT handlers count too: one with SA_RESTART restarts, as on
+ * Linux. */
 int __wasm_inline_delivery_end_restart(void) {
 	if (__fbx_inline_delivery_depth > 0)
 		__fbx_inline_delivery_depth--;
-	if (__fbx_inline_delivery_depth == 0)
+	if (__fbx_inline_delivery_depth == 0) {
+#ifdef __linux__
+		(void)__wasm_deliver_pending_inline_vote();
+		struct pthread *self = __pthread_self();
+		if (!self) return 0;
+		unsigned ran = (unsigned)self->sigdispatch_tick
+		             - (unsigned)__fbx_inline_delivery_tick;
+		return ran != 0 && (ran & 0xffffu) == 0;
+#else
 		return __wasm_deliver_pending_inline_vote();
+#endif
+	}
 	return 0;
 }
 
