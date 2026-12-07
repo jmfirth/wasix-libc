@@ -227,6 +227,42 @@ int __wasilibc_find_abspath(const char *path,
 // WebAssembly should only preopen files once
 volatile int __wasilibc_populate_preopens_init __attribute__((__weak__)) = (int)0;
 
+#ifdef __linux__
+/* firebox#X60 — where this process's preopens are, after asking the host to
+ * move them out of the descriptor space.
+ *
+ * On Linux a freshly exec'd process has 0, 1 and 2 open and nothing else: its
+ * first open() returns 3, `ulimit -n 10` leaves it seven descriptors, and
+ * `exec 3>&2` binds a free number. The WASI startup protocol parks the
+ * preopens at 3 and up instead, which is where the legacy family's scan finds
+ * them. So the linux family asks the host first: `preopen_hide` moves every
+ * preopen, in table order, to a contiguous range above the hard RLIMIT_NOFILE
+ * (no allocation, dup2 or F_DUPFD can reach it) and reports its first slot.
+ * The scan below starts there and stops at the first EBADF, as the protocol's
+ * does. An exec gives the next image the protocol's layout again, so a legacy
+ * child still finds its preopens from 3, and a linux child hides them anew.
+ *
+ * If the host refuses, the table is where the protocol put it, and the scan
+ * starts at 3 as before. LINUX FAMILY ONLY (#ifdef __linux__): the legacy
+ * objects are byte-identical to the ones built without this, so no legacy
+ * provider generation moves. Host: lib/wasix/src/syscalls/wasix/preopen_hide.rs
+ * in the wasmer fork. */
+#ifdef __wasm64__
+#define FBX_PREOPEN_WASIX_V1 "wasix_64v1"
+#else
+#define FBX_PREOPEN_WASIX_V1 "wasix_32v1"
+#endif
+int32_t __imported_wasix_fbx_preopen_hide(intptr_t)
+    __attribute__((__import_module__(FBX_PREOPEN_WASIX_V1), __import_name__("preopen_hide")));
+
+static __wasi_fd_t preopen_scan_start(void) {
+    __wasi_fd_t base = 3;
+    if ((uint16_t)__imported_wasix_fbx_preopen_hide((intptr_t)&base) != __WASI_ERRNO_SUCCESS)
+        return 3;
+    return base;
+}
+#endif
+
 /// This is referenced by weak reference from crt1.c and lives in the same
 /// source file as `__wasilibc_find_relpath` so that it's linked in when it's
 /// needed.
@@ -239,7 +275,12 @@ static void __wasilibc_populate_preopens(void) {
 
         // Skip stdin, stdout, and stderr, and count up until we reach an invalid
         // file descriptor.
+#ifdef __linux__
+        // firebox#X60: from where the host moved them (see preopen_scan_start).
+        for (__wasi_fd_t fd = preopen_scan_start(); fd != 0; ++fd) {
+#else
         for (__wasi_fd_t fd = 3; fd != 0; ++fd) {
+#endif
             __wasi_prestat_t prestat;
             __wasi_errno_t ret = __wasi_fd_prestat_get(fd, &prestat);
             if (ret == __WASI_ERRNO_BADF)
