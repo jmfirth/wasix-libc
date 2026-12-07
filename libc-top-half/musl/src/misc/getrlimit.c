@@ -59,6 +59,7 @@ int getrlimit(int resource, struct rlimit *rlim)
 		rlim->rlim_max = lim[1];
 		return 0;
 	}
+#ifdef __linux__ // firebox#QM6 is linux-family only: legacy frozen (#B16 RET, firebox#9VQ)
 	// firebox#QM6: RLIMIT_STACK is the host's (__wasilibc_rlimit.h). The table
 	// read RLIM_INFINITY for a main stack that faults at 8 MiB.
 	if (resource == RLIMIT_STACK) {
@@ -72,6 +73,7 @@ int getrlimit(int resource, struct rlimit *rlim)
 		rlim->rlim_max = lim[1];
 		return 0;
 	}
+#endif
 	__wasilibc_get_stored_rlimit(resource, rlim);
 #endif
 	return 0;

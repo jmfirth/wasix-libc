@@ -196,6 +196,7 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 		}
 		return 0;
 	}
+#ifdef __linux__ // firebox#QM6 is linux-family only: legacy frozen (#B16 RET, firebox#9VQ)
 	// firebox#QM6: RLIMIT_STACK goes to the host, which applies Linux's
 	// unprivileged rules itself (EINVAL for soft > hard, EPERM for a hard
 	// raise), sizes the next image's main stack from it at exec, and on the
@@ -210,6 +211,7 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 		}
 		return 0;
 	}
+#endif
 	if (resource == RLIMIT_MSGQUEUE && __wasilibc_mq_host_supported()) {
 		uint64_t lim[2] = { rlim->rlim_cur, rlim->rlim_max };
 		int32_t e = __wasilibc_mq_rlimit(lim, 0);
