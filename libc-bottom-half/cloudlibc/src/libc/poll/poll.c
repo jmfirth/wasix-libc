@@ -230,6 +230,8 @@ int poll(struct pollfd *fds, size_t nfds, int timeout) {
           pollfd->revents |= pollfd->events & POLLRDHUP;
         continue;
       }
+#ifdef __linux__
+      // Linux family only: legacy frozen (#B16 RET, firebox#9VQ).
       if (event->error != __WASI_ERRNO_BADF &&
           (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY)) {
         // firebox#2W2 — conditions only: never POLLIN/POLLOUT, and the
@@ -240,6 +242,7 @@ int poll(struct pollfd *fds, size_t nfds, int timeout) {
           pollfd->revents |= pollfd->events & POLLRDHUP;
         continue;
       }
+#endif
       if (event->error == __WASI_ERRNO_BADF) {
         // Invalid file descriptor.
         pollfd->revents |= POLLNVAL;

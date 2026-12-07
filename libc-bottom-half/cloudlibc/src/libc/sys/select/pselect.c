@@ -227,6 +227,8 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
     // firebox#2W2 — a conditions-only event (see poll.c) marks the set
     // Linux's select marks for that condition: POLLIN_SET holds POLLHUP and
     // POLLERR, POLLOUT_SET holds POLLERR. A hangup is not writability.
+    // Linux family only: legacy frozen (#B16 RET, firebox#9VQ).
+#ifdef __linux__
     if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY) {
       __wasi_eventrwflags_t f = event->fd_readwrite.flags;
       bool counts = (f & __WASI_EVENTRWFLAGS_FD_READWRITE_ERROR) ||
@@ -234,6 +236,7 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
       if (!counts)
         continue;
     }
+#endif
     int fd = (int)(intptr_t)event->userdata;
     unsigned long bit = 1UL << (fd % FDMASK_BITS);
     unsigned long *word = &set->fds_bits[fd / FDMASK_BITS];
