@@ -43,7 +43,9 @@ FILE *popen(const char *cmd, const char *mode)
 #endif
 		return NULL;
 	}
+#ifndef __linux__
 	FLOCK(f);
+#endif
 
 	/* If the child's end of the pipe happens to already be on the final
 	 * fd number to which it will be assigned (either 0 or 1), it must
@@ -66,6 +68,23 @@ FILE *popen(const char *cmd, const char *mode)
 
 	e = ENOMEM;
 	if (!posix_spawn_file_actions_init(&fa)) {
+#ifdef __linux__
+		/* firebox#2XE: POSIX popen() "shall ensure that any streams from
+		 * previous popen() calls that remain open in the parent process are
+		 * closed in the new child process". musl does it with this loop
+		 * (upstream 1.2.6 popen.c); this copy predates it, so a second
+		 * popen's sh inherited the first stream's fd, which popen leaves
+		 * without FD_CLOEXEC (mode "r"/"w"). Alpine closes it (MEASURED).
+		 * The open-file list lock is held until the new stream's pipe_pid
+		 * is set, so a concurrent popen sees it, and it replaces FLOCK(f)
+		 * as upstream does: fflush(NULL) takes the list lock, then each
+		 * stream's, so holding FLOCK(f) while waiting on the list lock
+		 * would invert that order. Linux family only: the legacy objects
+		 * stay byte-identical. */
+		for (FILE *l = *__ofl_lock(); l; l=l->next)
+			if (l->pipe_pid && posix_spawn_file_actions_addclose(&fa, l->fd))
+				goto fail_ofl;
+#endif
 		if (!posix_spawn_file_actions_adddup2(&fa, p[1-op], 1-op)) {
 			if (!(e = posix_spawn(&pid, "/bin/sh", &fa, 0,
 			    (char *[]){ "sh", "-c", (char *)cmd, 0 }, __environ))) {
@@ -78,10 +97,18 @@ FILE *popen(const char *cmd, const char *mode)
 #else
 				close(p[1-op]);
 #endif
+#ifdef __linux__
+				__ofl_unlock();
+#else
 				FUNLOCK(f);
+#endif
 				return f;
 			}
 		}
+#ifdef __linux__
+fail_ofl:
+		__ofl_unlock();
+#endif
 		posix_spawn_file_actions_destroy(&fa);
 	}
 fail:

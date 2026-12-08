@@ -49,6 +49,18 @@ FILE *freopen(const char *restrict filename, const char *restrict mode, FILE *re
 		if (f2->fd == f->fd) f2->fd = -1; /* avoid closing in fclose */
 #ifdef __wasilibc_unmodified_upstream // WASI has no dup
 		else if (__dup3(f2->fd, f->fd, fl&O_CLOEXEC)<0) goto fail2;
+#elif defined(__linux__)
+		/* firebox#2XE: upstream's dup3, and fclose(f2) below closes the
+		 * temporary descriptor. The branch below was written for WASI's
+		 * fd_renumber, which MOVES a descriptor; wasix's is dup2 (the
+		 * source stays open), so with f2->fd = -1 the temporary leaked:
+		 * freopen(path, "r", stdin) left the new file open at fd 3 too,
+		 * where Linux leaves nothing, and every child the process then
+		 * spawned inherited it (a legacy /bin/sh child then registered no
+		 * preopens). dup3 also honours the "e" mode's O_CLOEXEC on f->fd,
+		 * which the renumber dropped. Linux family only: the legacy
+		 * objects stay byte-identical. */
+		else if (dup3(f2->fd, f->fd, fl&O_CLOEXEC)<0) goto fail2;
 #else
 		// WASI doesn't have dup3, but does have a way to renumber
 		// an existing file descriptor.
