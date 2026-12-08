@@ -4,7 +4,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#ifdef __linux__
+// firebox#2XE: libc's own callers (freopen) use __dup3, and dup3 is its weak
+// alias, as in upstream musl's src/unistd/dup3.c: a program that defines its
+// own dup3 replaces the public name only.
+int __dup3(int fd, int newfd, int flags) {
+#else
 int dup3(int fd, int newfd, int flags) {
+#endif
     // POSIX/Linux: unlike dup2, dup3(fd, fd, ...) is an error.
     if (fd == newfd) {
         errno = EINVAL;
@@ -34,3 +41,6 @@ int dup3(int fd, int newfd, int flags) {
     }
     return newfd;
 }
+#ifdef __linux__
+extern __typeof(__dup3) dup3 __attribute__((__weak__, __alias__("__dup3")));
+#endif

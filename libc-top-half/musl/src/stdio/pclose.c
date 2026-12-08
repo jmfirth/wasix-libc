@@ -19,7 +19,14 @@ int pclose(FILE *f)
 	 * Alpine abbc135a7d39: 1756 of 12000 popens EBADF with four threads
 	 * in popen/pclose); glibc does not (0 of 12000 on Debian 37e6c80085f8).
 	 * Taking the stream off popen's list under the same lock, before its
-	 * fd closes, removes the window. Linux family only. */
+	 * fd closes, removes the window. Linux family only.
+	 *
+	 * Flush first, as glibc's pclose does: for a "w" stream the flush can
+	 * block until the child drains the pipe, and a stream already off the
+	 * list with its fd still open (and not FD_CLOEXEC) would leak that
+	 * write end into a concurrent popen's child, so the first child never
+	 * sees EOF. The fclose below then has nothing left to flush. */
+	fflush(f);
 	__ofl_lock();
 	f->pipe_pid = 0;
 	__ofl_unlock();
@@ -30,7 +37,14 @@ int pclose(FILE *f)
 	if (r<0) return __syscall_ret(r);
 #else
 	while((r=waitpid(pid, &status, 0))<0 && errno==EINTR);
+#ifdef __linux__
+	/* firebox#2XE: -1 with errno set, as upstream's __syscall_ret and
+	 * POSIX say. A positive errno reads as a wait status: ECHILD (10)
+	 * under SIGCHLD=SIG_IGN looked like "killed by signal 10". */
+	if (r<0) return -1;
+#else
 	if (r<0) return errno;
+#endif
 #endif
 	return status;
 }

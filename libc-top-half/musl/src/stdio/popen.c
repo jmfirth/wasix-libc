@@ -80,9 +80,15 @@ FILE *popen(const char *cmd, const char *mode)
 		 * as upstream does: fflush(NULL) takes the list lock, then each
 		 * stream's, so holding FLOCK(f) while waiting on the list lock
 		 * would invert that order. Linux family only: the legacy objects
-		 * stay byte-identical. */
+		 * stay byte-identical.
+		 *
+		 * A stream whose fd the program closed itself (close(fileno(fp)))
+		 * stays listed with a stale number, which this pipe may now hold.
+		 * The new child's own end is skipped, as glibc's popen skips it;
+		 * closing it before the dup2 failed the spawn with EBADF. */
 		for (FILE *l = *__ofl_lock(); l; l=l->next)
-			if (l->pipe_pid && posix_spawn_file_actions_addclose(&fa, l->fd))
+			if (l->pipe_pid && l->fd != p[1-op]
+			    && posix_spawn_file_actions_addclose(&fa, l->fd))
 				goto fail_ofl;
 #endif
 		if (!posix_spawn_file_actions_adddup2(&fa, p[1-op], 1-op)) {

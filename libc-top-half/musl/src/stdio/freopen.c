@@ -59,8 +59,9 @@ FILE *freopen(const char *restrict filename, const char *restrict mode, FILE *re
 		 * spawned inherited it (a legacy /bin/sh child then registered no
 		 * preopens). dup3 also honours the "e" mode's O_CLOEXEC on f->fd,
 		 * which the renumber dropped. Linux family only: the legacy
-		 * objects stay byte-identical. */
-		else if (dup3(f2->fd, f->fd, fl&O_CLOEXEC)<0) goto fail2;
+		 * objects stay byte-identical. __dup3, as upstream, so a program
+		 * that defines its own dup3 does not replace freopen's. */
+		else if (__dup3(f2->fd, f->fd, fl&O_CLOEXEC)<0) goto fail2;
 #else
 		// WASI doesn't have dup3, but does have a way to renumber
 		// an existing file descriptor.
@@ -79,6 +80,13 @@ FILE *freopen(const char *restrict filename, const char *restrict mode, FILE *re
 		fclose(f2);
 	}
 
+#ifdef __linux__
+	/* firebox#2XE: upstream's reset. "A successful call to freopen removes
+	 * any orientation" (C11 7.21.2p4), so fwide reports 0 again, and no
+	 * wide-conversion locale stays bound to the stream. */
+	f->mode = 0;
+	f->locale = 0;
+#endif
 	FUNLOCK(f);
 	return f;
 
