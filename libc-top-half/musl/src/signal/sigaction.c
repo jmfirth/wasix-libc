@@ -31,7 +31,7 @@
 int32_t __imported_fbx_sigchld_action_changed(void)
 	__attribute__((__import_module__(__FBX_HOST_MODULE),
 	               __import_name__("__fbx_sigchld_action_changed")));
-int32_t __fbx_sigchld_action_changed(void)
+hidden int32_t __fbx_sigchld_action_changed(void)
 {
 	return __imported_fbx_sigchld_action_changed();
 }
@@ -2775,6 +2775,12 @@ hidden void *__fbx_sig_vfork_end(void)
 		__fbx_handler_shape[sig] = u->shape[sig];
 	}
 	UNLOCK(__eintr_handler_lock);
+#ifdef __linux__
+	/* firebox#HJK — the parent's SIGCHLD action is back; the host's mirror
+	 * of it may hold the child's. */
+	if (u->dirty[(SIGCHLD-1)/(8*sizeof(long))] & 1UL<<(SIGCHLD-1)%(8*sizeof(long)))
+		(void)__fbx_sigchld_action_changed();
+#endif
 	/* The child registered the dispatcher with ITS host process; a parent
 	 * that had not asks again at its next sigaction(). */
 	if (!u->callback_registered)
