@@ -18,6 +18,24 @@
 #include "atomic.h"
 #include "firebox_altstack.h"  /* firebox#9PX — per-thread alt-stack TLS state */
 #endif
+#ifdef __linux__
+/* The contract's shapes, so a definition here that drifts from it is a
+ * conflicting-types error. */
+#include "fbx_host_contract.h"
+/* firebox#HJK — the host end of __fbx_sigchld_action_changed (group 2). */
+#ifdef __wasm64__
+#define __FBX_HOST_MODULE "wasix_64v1"
+#else
+#define __FBX_HOST_MODULE "wasix_32v1"
+#endif
+int32_t __imported_fbx_sigchld_action_changed(void)
+	__attribute__((__import_module__(__FBX_HOST_MODULE),
+	               __import_name__("__fbx_sigchld_action_changed")));
+int32_t __fbx_sigchld_action_changed(void)
+{
+	return __imported_fbx_sigchld_action_changed();
+}
+#endif
 
 /* firebox#C44 — WEAK reference to pthread_exit so a NON-threaded program is not
  * force-pulled into the thread-start machinery.
@@ -2857,6 +2875,14 @@ int __libc_sigaction(int sig, const struct sigaction *restrict sa, struct sigact
 		__fbx_handler_shape[sig] = (unsigned char)shape;
 	}
 	UNLOCK(__eintr_handler_lock);
+#ifdef __linux__
+	/* firebox#HJK: Linux decides at a child's exit whether it is autoreaped
+	 * (SIG_IGN or SA_NOCLDWAIT), and the exiting child's side of the host
+	 * reads its parent's action from a mirror. Refresh it now, with the new
+	 * action published, so an exit after this call is decided by it and an
+	 * exit before it by the old one. */
+	if (sa && sig == SIGCHLD) (void)__fbx_sigchld_action_changed();
+#endif
 #endif
 	if (old && !r) {
 		old->sa_handler = ksa_old.handler;

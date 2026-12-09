@@ -13,8 +13,9 @@
  * conflicting-types error in the provider's own build.
  *
  * The 14 names are the `__fbx_*` string literals the host names (wasmer, pinned
- * rev 79265411; the S0 census counted the same 14 at d5cce4ab). There are
- * three groups.
+ * rev 79265411; the S0 census counted the same 14 at d5cce4ab). firebox#HJK
+ * adds a 15th, __fbx_sigchld_action_changed, which only this family imports.
+ * There are three groups.
  *
  * Every shape below assumes _NSIG == 65 in BOTH families. The legacy headers
  * have it (MEASURED), and musl's generic <signal.h> has it, which the frozen
@@ -99,7 +100,7 @@ extern volatile uint32_t __fbx_disposition_gen;
  * signal. */
 void __fbx_sigjmp_unwinds_handlers(void);
 
-/* ---- group 2: host functions the guest imports (2) ------------------------
+/* ---- group 2: host functions the guest imports (3) ------------------------
  * The import module is "wasix_32v1" on wasm32 and "wasix_64v1" on wasm64. The
  * signature is () -> i32 (a WASI errno). These are the namespace invariant 8
  * fixes, so the linux family imports them unchanged.
@@ -107,8 +108,16 @@ void __fbx_sigjmp_unwinds_handlers(void);
  *                               poll; the compiler's loop middleware calls the
  *                               module's import of it)
  *   __fbx_signal_poll_asyncify  inserted by the toolchain before Asyncify;
- *                               libc never declares or defines it */
+ *                               libc never declares or defines it
+ *   __fbx_sigchld_action_changed  linux family only (firebox#HJK). sigaction
+ *                               calls it after it publishes a new SIGCHLD
+ *                               action, and the host refreshes its mirror of
+ *                               the action there. A child's exit is decided
+ *                               against that mirror (Linux decides autoreap
+ *                               at the exit), and signal() otherwise makes no
+ *                               host call. Always returns 0. */
 int32_t __fbx_signal_poll(void);
+int32_t __fbx_sigchld_action_changed(void);
 
 /* ---- group 3: names the HOST appends to a module (3) ----------------------
  * The host's compiler middleware adds these as mutable exported globals:

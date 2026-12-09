@@ -403,6 +403,7 @@
 	R(__fbx_disposition_gen, "signal/sigaction.c") \
 	R(__fbx_sigjmp_unwinds_handlers, "signal/sigaction.c (capability export); the linux setjmp payload move keeps the guarantee") \
 	R(__fbx_signal_poll, "imported from wasix_{32,64}v1, unchanged") \
+	R(__fbx_sigchld_action_changed, "signal/sigaction.c, __linux__ only: imported from wasix_{32,64}v1 (firebox#HJK)") \
 	R(__fbx_signal_poll_asyncify, "toolchain-inserted; libc never names it") \
 	R(__fbx_signal_poll_budget, "host-appended; reserved, never defined") \
 	R(__fbx_stack_guard_lo, "host-appended; reserved, never defined") \
