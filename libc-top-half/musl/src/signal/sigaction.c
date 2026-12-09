@@ -2027,13 +2027,24 @@ static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain) {
 	 * (gnulib test-sigaction; MEASURED both widths, Alpine abbc135a7d39 keeps
 	 * SIG_IGN). The legacy family has the same test; it is left as it was. */
 	if (ksa.handler != 0 && ksa.handler != SIG_IGN && (ksa.flags & SA_RESETHAND)) {
+		/* firebox#HJK — and only the handler. Linux's get_signal resets
+		 * `ka->sa.sa_handler = SIG_DFL` under SA_ONESHOT and leaves sa_flags
+		 * and sa_mask as they were, so {handler, SA_RESETHAND|SA_NOCLDWAIT}
+		 * keeps autoreaping after the first delivery, and sigaction(s, 0,
+		 * &old) still reports the flags. */
+		struct k_sigaction ksa_default = ksa;
+		ksa_default.handler = SIG_DFL;
+		__fbx_replace_action_locked(sig, &ksa_default, __fbx_sa_flags[sig]);
+		__fbx_handler_shape[sig] = __FBX_SHAPE_DECLARED;
+		if (sig == SIGCHLD) (void)__fbx_sigchld_action_changed();
+	}
 #else
 	if (ksa.handler != 0 && (ksa.flags & SA_RESETHAND)) {
-#endif
 		const struct k_sigaction ksa_default = { .handler = SIG_DFL };
 		__fbx_replace_action_locked(sig, &ksa_default, 0);
 		__fbx_handler_shape[sig] = __FBX_SHAPE_DECLARED;
 	}
+#endif
 	UNLOCK(__eintr_handler_lock);
 	/* This dispatch already owns the callback. Restore only the mask here:
 	 * pending frames must be prepared AFTER applying this action's sa_mask,
@@ -2774,13 +2785,13 @@ hidden void *__fbx_sig_vfork_end(void)
 		__fbx_replace_action_locked(sig, &ksa, u->flags[sig]);
 		__fbx_handler_shape[sig] = u->shape[sig];
 	}
-	UNLOCK(__eintr_handler_lock);
 #ifdef __linux__
 	/* firebox#HJK — the parent's SIGCHLD action is back; the host's mirror
-	 * of it may hold the child's. */
+	 * of it may hold the child's. Under the lock, as in __libc_sigaction. */
 	if (u->dirty[(SIGCHLD-1)/(8*sizeof(long))] & 1UL<<(SIGCHLD-1)%(8*sizeof(long)))
 		(void)__fbx_sigchld_action_changed();
 #endif
+	UNLOCK(__eintr_handler_lock);
 	/* The child registered the dispatcher with ITS host process; a parent
 	 * that had not asks again at its next sigaction(). */
 	if (!u->callback_registered)
@@ -2880,15 +2891,17 @@ int __libc_sigaction(int sig, const struct sigaction *restrict sa, struct sigact
 		__fbx_replace_action_locked(sig, &ksa, sa->sa_flags);
 		__fbx_handler_shape[sig] = (unsigned char)shape;
 	}
-	UNLOCK(__eintr_handler_lock);
 #ifdef __linux__
 	/* firebox#HJK: Linux decides at a child's exit whether it is autoreaped
 	 * (SIG_IGN or SA_NOCLDWAIT), and the exiting child's side of the host
 	 * reads its parent's action from a mirror. Refresh it now, with the new
 	 * action published, so an exit after this call is decided by it and an
-	 * exit before it by the old one. */
+	 * exit before it by the old one. Under the lock, so no sibling's
+	 * sigaction(SIGCHLD, 0, &old) sees the action before the host does;
+	 * every signal is blocked here, and the call only reads. */
 	if (sa && sig == SIGCHLD) (void)__fbx_sigchld_action_changed();
 #endif
+	UNLOCK(__eintr_handler_lock);
 #endif
 	if (old && !r) {
 		old->sa_handler = ksa_old.handler;
