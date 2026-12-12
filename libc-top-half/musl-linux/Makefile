@@ -465,16 +465,7 @@ $(FBX_O)/fbx/%.o: $(srcdir)/src/fbx/%.S
 	@mkdir -p $(@D)
 	$(CC) $(FBX_TARGET) -fwasm-exceptions -c $< -o $@
 
-# The start path's last resort for `main`, for the static libc.a only: the
-# shared provider must never define __main_argc_argv, which it imports from
-# the main module. A dynamic link gets the same resolution from the loader
-# stub (FBX_SYS_STUB). firebox#J38; see crt/fbx_static_main.c.
-FBX_MAIN_OBJ = $(FBX_O)/crt/fbx_static_main.o
-$(FBX_MAIN_OBJ): $(srcdir)/crt/fbx_static_main.c
-	@mkdir -p $(@D)
-	$(CC) $(FBX_CFLAGS) -c $< -o $@
-
-lib/fbx/libc.a: $(FBX_LIBC_OBJS) $(FBX_TAG_OBJ) $(FBX_MAIN_OBJ)
+lib/fbx/libc.a: $(FBX_LIBC_OBJS) $(FBX_TAG_OBJ)
 	@mkdir -p $(@D)
 	rm -f $@
 	$(FBX_AR) crs $@ $(sort $^)
@@ -606,19 +597,35 @@ $(FBX_SYS_EMPTY):
 # either shape out of an archive. crt1's weak __main_void bridge references
 # __main_argc_argv: that pulls an archive's two-argument main, and leaves an
 # archive's main(void) alone when the program has a main of its own (#EEA).
-# The stub line is the rest. Only when __main_argc_argv is still undefined
-# after every input does wasm-ld require `main` and extract the archive
-# member that defines it (libssh2's librunner.a(runner.o)); that member's
-# strong __main_void replaces the bridge, the bridge is collected, and the
-# name the line would import is referenced by nothing: each of
-# test/linux/main-link's links that succeeded without the line is
-# byte-identical with it (MEASURED, both widths). With no main anywhere the link fails "undefined symbol: main", as
-# on Linux. One shape stays unfaithful: a `main` that is not clang's C main
-# defines no __main_void, so the bridge is live and the name IS imported, and
-# the program fails at load ("undefined symbol: __main_argc_argv") instead of
-# at link; closing it needs one name every main defines (#J38). The static
-# libc.a carries the same resolution as a member (crt/fbx_static_main.c),
-# where that shape runs.
+# The stub line is the rest. wasm-ld applies a stub entry after every input
+# has been read, wherever the user put -lc, and only to a symbol still
+# undefined then: it requires `main` and extracts the archive member that
+# defines it (libssh2's librunner.a(runner.o)). That member's strong
+# __main_void replaces the bridge, the bridge is collected, and the name the
+# line would import is referenced by nothing. With no main anywhere the link
+# fails "undefined symbol: main. Required by main", as on Linux.
+#
+# What else the line does (MEASURED, both widths, test/linux/main-link):
+# - wasm-ld exports a stub entry's dependencies, so a main(void) PIE exports
+#   `main`. At default visibility under the driver's --export-dynamic it
+#   already did, and the module is byte-identical; with -fvisibility=hidden
+#   or --no-export-dynamic it now exports `main`, and dlsym finds it where
+#   Linux's returns NULL.
+# - A main of no standard shape (`int main(int)`, `void main(void)`; clang
+#   refuses four parameters for this triple) defines `main` and neither
+#   __main_argc_argv nor a strong __main_void, so the bridge stays live and
+#   the name IS imported: the PIE links and fails at load, "undefined symbol:
+#   __main_argc_argv", exit 127. It failed the link before. Linux runs it.
+# - A program whose only entry is a strong __main_void, and a -shared module
+#   that references __main_argc_argv, now fail the link "undefined symbol:
+#   main", as a program or library needing a main it lacks does on Linux.
+# It is PIE-only. The driver puts no stub on a -static line, and a libc.a
+# member cannot stand in for it: --export-if-defined=__main_argc_argv
+# extracts any lazy definition of that name, and a user's -lc can precede
+# the archive holding main. A -static program whose only main is an
+# archive's main(void) still fails the link "undefined symbol: main". Both
+# that and the non-standard mains close only when every main defines one
+# name, in clang (#J38).
 FBX_SYS_STUB = $(FBX_SYS_LIB)/firebox-loader.stub
 $(FBX_SYS_STUB):
 	@mkdir -p $(@D)
