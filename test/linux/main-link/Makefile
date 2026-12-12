@@ -44,10 +44,7 @@
 # A row Firebox is known to fail carries the failure it must fail with (the
 # XF_* variables): `xfail` when that text ends a line of the output, `not
 # ok` (counted) when the row fails any other way, `XPASS` when it gives
-# Linux's answer. Two are known:
-# - foreign-main fails the link "undefined symbol: main". A `main` that no
-#   clang C front end compiled (Rust's #![no_main], assembly, LLVM IR)
-#   defines no __main_argc_argv (#XF5). The failure is loud and at the link.
+# Linux's answer. One is known:
 # - nostart and reactor as PIEs fail the link "__wasm_call_dtors must be a
 #   function", at the pinned sysroot too (cause not investigated); -static
 #   links them.
@@ -80,14 +77,13 @@ NOMAIN_ERR := $(if $(WASM),crt1.o:+undefined+symbol:+main,undefined+reference+to
 # GNU ld ends the line after naming main: "multiple definition of `main';
 # pv.o:pv.c:(.text+0x0): first defined here".
 DUP_ERR := $(if $(WASM),duplicate+symbol:+main,first+defined+here)
-XF_FOREIGN := $(if $(WASM),$(NOMAIN_ERR),-)
 XF_NOSTART := $(if $(WASM),$(if $(STATIC),-,__wasm_call_dtors+must+be+a+function),-)
 ROW_REACTOR = reactor@-nostartfiles+-Wl,--no-entry+-Wl,--export=libfn@reactor.o@LINKED@$(XF_NOSTART)
 ROW_SHARED = shared-callmain@-shared@callmain.pic.o@LINKED@-
 
 # row@link flags@inputs@what Linux does@failure text. What Linux does: the
-# one line the program prints, and exit 0 (a leading `?`: exit status not
-# checked); LINKFAIL, Linux refuses the link, and the failure text is the
+# first lines the program prints, `/` between them, and exit 0 (a leading
+# `?`: exit status not checked); LINKFAIL, Linux refuses the link, and the failure text is the
 # error it must refuse it with; LINKED, link and do not run. Otherwise the
 # failure text is the known Firebox failure.
 ROWS = obj-void@-@pv.o@prog-main-void@- \
@@ -104,7 +100,7 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	own-envp@-@pe.o+librv.a@prog-main-envp=2,set@- \
 	own-void-ar-argv@-@pv.o+librx.a@prog-main-void@- \
 	no-main@-@t.o@LINKFAIL@$(NOMAIN_ERR) \
-	foreign-main@-@fm.o@foreign-main=2@$(XF_FOREIGN) \
+	foreign-main@-@fm.o@foreign-main=2@- \
 	dup-main@-@pv.o+pa.o@LINKFAIL@$(DUP_ERR) \
 	weak-argv@-@wv.o+pa.o@prog-main-argc=2,x@- \
 	weak-one-arg@-@wv.o+m1.o@one-arg-main=2@- \
@@ -113,7 +109,7 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	foreign-weak@-@fm.o+wv.o@foreign-main=2@- \
 	char-weak@-@cm.o+wv.o@char-main@- \
 	dup-shape@-@m1.o+fm.o@LINKFAIL@$(DUP_ERR) \
-	caller@-@wv.o+m1c.o+callm.o@strong-one-arg=2|strong-one-arg=7@- \
+	caller@-@wv.o+m1c.o+callm.o@strong-one-arg=2/strong-one-arg=7@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -145,9 +141,11 @@ check: $(INPUTS)
 	    [ -f $(O)/$$name ] && pass=1; \
 	  elif [ -f $(O)/$$name ]; then \
 	    out=$$($(RUN) $(O)/$$name x 2>&1; echo " exit=$$?"); \
+	    w=$$(printf '%s\n' "$${want#\?}" | tr / '\n'); \
+	    got=$$(printf '%s\n' "$$out" | head -n $$(printf '%s\n' "$$w" | wc -l)); \
 	    case "$$want" in \
-	      "?"*) [ "$$(printf '%s\n' "$$out" | head -1)" = "$${want#?}" ] && pass=1;; \
-	      *) [ "$$(printf '%s\n' "$$out" | head -1)" = "$$want" ] && endl "$$out" " exit=0" && pass=1;; \
+	      "?"*) [ "$$got" = "$$w" ] && pass=1;; \
+	      *) [ "$$got" = "$$w" ] && endl "$$out" " exit=0" && pass=1;; \
 	    esac; \
 	  fi; \
 	  if [ -n "$$pass" ]; then \
