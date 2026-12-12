@@ -465,7 +465,16 @@ $(FBX_O)/fbx/%.o: $(srcdir)/src/fbx/%.S
 	@mkdir -p $(@D)
 	$(CC) $(FBX_TARGET) -fwasm-exceptions -c $< -o $@
 
-lib/fbx/libc.a: $(FBX_LIBC_OBJS) $(FBX_TAG_OBJ)
+# The start path's last resort for `main`, for the static libc.a only: the
+# shared provider must never define __main_argc_argv, which it imports from
+# the main module. A dynamic link gets the same resolution from the loader
+# stub (FBX_SYS_STUB). firebox#J38; see crt/fbx_static_main.c.
+FBX_MAIN_OBJ = $(FBX_O)/crt/fbx_static_main.o
+$(FBX_MAIN_OBJ): $(srcdir)/crt/fbx_static_main.c
+	@mkdir -p $(@D)
+	$(CC) $(FBX_CFLAGS) -c $< -o $@
+
+lib/fbx/libc.a: $(FBX_LIBC_OBJS) $(FBX_TAG_OBJ) $(FBX_MAIN_OBJ)
 	@mkdir -p $(@D)
 	rm -f $@
 	$(FBX_AR) crs $@ $(sort $^)
@@ -589,10 +598,31 @@ $(FBX_SYS_EMPTY):
 # driver puts on a PIE's link line (firebox#B16 L10): wasm-ld binds no tag
 # through a shared library, so without it a PIE using setjmp or C++ EH fails
 # `undefined symbol: __c_longjmp`, and only these names become imports.
+#
+# firebox#J38: plus the start path's reference to `main`, which Linux's crt1
+# makes and the wasm names of main cannot. A main(int, char **) defines only
+# __main_argc_argv (clang's wasm name for it), and a main(void) defines main
+# and __main_void but not that, so no one undefined name pulls a main of
+# either shape out of an archive. crt1's weak __main_void bridge references
+# __main_argc_argv: that pulls an archive's two-argument main, and leaves an
+# archive's main(void) alone when the program has a main of its own (#EEA).
+# The stub line is the rest. Only when __main_argc_argv is still undefined
+# after every input does wasm-ld require `main` and extract the archive
+# member that defines it (libssh2's librunner.a(runner.o)); that member's
+# strong __main_void replaces the bridge, the bridge is collected, and the
+# name the line would import is referenced by nothing: each of
+# test/linux/main-link's links that succeeded without the line is
+# byte-identical with it (MEASURED, both widths). With no main anywhere the link fails "undefined symbol: main", as
+# on Linux. One shape stays unfaithful: a `main` that is not clang's C main
+# defines no __main_void, so the bridge is live and the name IS imported, and
+# the program fails at load ("undefined symbol: __main_argc_argv") instead of
+# at link; closing it needs one name every main defines (#J38). The static
+# libc.a carries the same resolution as a member (crt/fbx_static_main.c),
+# where that shape runs.
 FBX_SYS_STUB = $(FBX_SYS_LIB)/firebox-loader.stub
 $(FBX_SYS_STUB):
 	@mkdir -p $(@D)
-	printf '#STUB\n__c_longjmp\n__cpp_exception\n' > $@
+	printf '#STUB\n__c_longjmp\n__cpp_exception\n__main_argc_argv: main\n' > $@
 
 # musl's install-headers rules, aimed at the sysroot (install-uapi excepted).
 FBX_SYS_HEADERS = $(ALL_INCLUDES:include/%=$(FBX_SYS_INC)/%)
