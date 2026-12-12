@@ -589,47 +589,12 @@ $(FBX_SYS_EMPTY):
 # driver puts on a PIE's link line (firebox#B16 L10): wasm-ld binds no tag
 # through a shared library, so without it a PIE using setjmp or C++ EH fails
 # `undefined symbol: __c_longjmp`, and only these names become imports.
-#
-# firebox#J38: plus the start path's reference to `main`, which Linux's crt1
-# makes and the wasm names of main cannot. A main(int, char **) defines only
-# __main_argc_argv (clang's wasm name for it), and a main(void) defines main
-# and __main_void but not that, so no one undefined name pulls a main of
-# either shape out of an archive. crt1's weak __main_void bridge references
-# __main_argc_argv: that pulls an archive's two-argument main, and leaves an
-# archive's main(void) alone when the program has a main of its own (#EEA).
-# The stub line is the rest. wasm-ld applies a stub entry after every input
-# has been read, wherever the user put -lc, and only to a symbol still
-# undefined then: it requires `main` and extracts the archive member that
-# defines it (libssh2's librunner.a(runner.o)). That member's strong
-# __main_void replaces the bridge, the bridge is collected, and the name the
-# line would import is referenced by nothing. With no main anywhere the link
-# fails "undefined symbol: main. Required by main", as on Linux.
-#
-# What else the line does (MEASURED, both widths, test/linux/main-link):
-# - wasm-ld exports a stub entry's dependencies, so a main(void) PIE exports
-#   `main`. At default visibility under the driver's --export-dynamic it
-#   already did, and the module is byte-identical; with -fvisibility=hidden
-#   or --no-export-dynamic it now exports `main`, and dlsym finds it where
-#   Linux's returns NULL.
-# - A main of no standard shape (`int main(int)`, `void main(void)`; clang
-#   refuses four parameters for this triple) defines `main` and neither
-#   __main_argc_argv nor a strong __main_void, so the bridge stays live and
-#   the name IS imported: the PIE links and fails at load, "undefined symbol:
-#   __main_argc_argv", exit 127. It failed the link before. Linux runs it.
-# - A program whose only entry is a strong __main_void, and a -shared module
-#   that references __main_argc_argv, now fail the link "undefined symbol:
-#   main", as a program or library needing a main it lacks does on Linux.
-# It is PIE-only. The driver puts no stub on a -static line, and a libc.a
-# member cannot stand in for it: --export-if-defined=__main_argc_argv
-# extracts any lazy definition of that name, and a user's -lc can precede
-# the archive holding main. A -static program whose only main is an
-# archive's main(void) still fails the link "undefined symbol: main". Both
-# that and the non-standard mains close only when every main defines one
-# name, in clang (#J38).
 FBX_SYS_STUB = $(FBX_SYS_LIB)/firebox-loader.stub
-$(FBX_SYS_STUB):
+# Its content is this recipe, so it is remade when this file changes: an
+# existing sysroot dir must not keep a stale stub.
+$(FBX_SYS_STUB): $(srcdir)/Makefile
 	@mkdir -p $(@D)
-	printf '#STUB\n__c_longjmp\n__cpp_exception\n__main_argc_argv: main\n' > $@
+	printf '#STUB\n__c_longjmp\n__cpp_exception\n' > $@
 
 # musl's install-headers rules, aimed at the sysroot (install-uapi excepted).
 FBX_SYS_HEADERS = $(ALL_INCLUDES:include/%=$(FBX_SYS_INC)/%)

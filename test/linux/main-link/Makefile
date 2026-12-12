@@ -2,46 +2,49 @@
 #
 # Linux's crt1 references `main`: an archive member that defines main is
 # extracted exactly when the program defines none, whatever main's shape or
-# where -lc sits. On wasm the shapes have no name in common (main(int, char **)
-# is __main_argc_argv; main(void) is main, __main_void and __original_main),
-# so the linux family resolves them in two places: crt1's weak __main_void
-# bridge, and, on a dynamic link, the sysroot's firebox-loader.stub. Every
-# row asserts what Linux does, so the matrix is its own oracle: on the pinned
-# Alpine abbc135a7d39 every row prints `ok`.
+# where -lc sits. On wasm the shapes once had no name in common, so the linux
+# family's clang gives every C main shape the one name its start file
+# references, __main_argc_argv (#68Y for argc/argv/envp, #J38 for the rest).
+# Every row asserts what Linux does, so the matrix is its own oracle: on the
+# pinned Alpine abbc135a7d39 every row prints `ok`.
 #
-#   row                program inputs           Linux
-#   obj-void           pv.o                     runs the program's main(void)
-#   obj-argv           pa.o                     runs the program's main(argc, argv)
-#   obj-envp           pe.o                     runs the program's main(argc, argv, envp)
-#   ar-void            t.o librv.a              extracts the archive's main(void) (libssh2 librunner.a)
-#   ar-argv            libra.a                  extracts the archive's main(argc, argv) (flex -lfl)
-#   own-argv           pa.o librv.a             the archive's main(void) is not extracted (#EEA)
-#   own-void           pv.o librv.a             the archive's main(void) is not extracted
-#   own-envp           pe.o librv.a             the archive's main(void) is not extracted
-#   own-void-ar-argv   pv.o librx.a             the archive's main(argc, argv) is not extracted
-#   no-main            t.o                      the link fails: undefined main
-#   lc-ar-argv         t.o -lc libra.a          as ar-argv, with -lc ahead of the archive
-#   lc-ar-void         t.o -lc librv.a          as ar-void, with -lc ahead of the archive
-#   lc-own-nogc        -lc pa.o, --no-gc-sections   runs the program's main(argc, argv)
-#   nostart            -nostartfiles nostart.o  runs the program's own _start
-#   main-one-arg       m1.o                     runs `int main(int)`
-#   reactor (WASM=1)   -nostartfiles --no-entry reactor.o   links (wasm only)
+#   row              program inputs             Linux
+#   obj-void         pv.o                       runs the program's main(void)
+#   obj-argv         pa.o                       runs the program's main(argc, argv)
+#   obj-envp         pe.o                       runs the program's main(argc, argv, envp)
+#   obj-one-arg      m1.o                       runs `int main(int)`
+#   obj-void-ret     vm.o                       runs `void main(void)` (exit status not checked)
+#   obj-weak-void    wv.o                       runs a weak main(void)
+#   ar-void          t.o librv.a                extracts the archive's main(void) (libssh2 librunner.a)
+#   ar-weak-void     t.o librw.a                extracts the archive's weak main(void)
+#   ar-argv          libra.a                    extracts the archive's main(argc, argv) (flex -lfl)
+#   own-argv         pa.o librv.a               the archive's main(void) is not extracted (#EEA)
+#   own-void         pv.o librv.a               the archive's main(void) is not extracted
+#   own-envp         pe.o librv.a               the archive's main(void) is not extracted
+#   own-void-ar-argv pv.o librx.a               the archive's main(argc, argv) is not extracted
+#   no-main          t.o                        the link fails: undefined main
+#   foreign-main     fm.o                       runs a `main` no C front end named (Rust #![no_main])
+#   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
+#   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
+#   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
+#   lc-own-nogc      -lc pa.o, --no-gc-sections runs the program's main(argc, argv)
+#   nostart          -nostartfiles nostart.o    runs the program's own _start
+#   shared-callmain  -shared callmain.pic.o     links a library that calls main(argc, argv)
+#   reactor (WASM=1) -nostartfiles --no-entry reactor.o   links (wasm only)
 #
 # A row Firebox is known to fail carries the failure it must fail with (the
-# XFAIL_* variables): `xfail` when the output contains it, `not ok` (counted)
-# when the row fails any other way, `XPASS` when it gives Linux's answer.
-# Known failures, each closed only when every main shape defines one name in
-# clang (#J38):
-# - own-void-ar-argv: crt1's bridge references __main_argc_argv, which a
-#   main(void) does not define, so the archive's main is extracted and its
-#   undefined `missing` fails the link.
-# - ar-void, lc-ar-void under -static: no stub reaches a -static link, and
-#   nothing else asks for `main`.
-# - main-one-arg: it defines `main` only. A PIE links and fails at load on the
-#   imported __main_argc_argv; -static fails the link.
-# And one that is not about main: nostart and reactor as PIEs fail the link
-# "__wasm_call_dtors must be a function", at the pinned sysroot too
-# (cause not investigated); -static links them.
+# XF_* variables): `xfail` when that text ends a line of the output, `not
+# ok` (counted) when the row fails any other way, `XPASS` when it gives
+# Linux's answer. Two are known:
+# - foreign-main fails the link "undefined symbol: main". A `main` that clang
+#   did not compile as main (Rust's #![no_main], assembly) defines no
+#   __main_argc_argv. The failure is loud and at the link.
+# - nostart and reactor as PIEs fail the link "__wasm_call_dtors must be a
+#   function", at the pinned sysroot too (cause not investigated); -static
+#   links them.
+# Objects from a clang without #J38 fail obj-one-arg, obj-void-ret,
+# obj-weak-void, ar-void, ar-weak-void, own-void-ar-argv, nogc-void and
+# lc-ar-void.
 #
 # Usage (one width, one link mode per run; the exit status is the number of
 # rows `not ok`):
@@ -49,6 +52,7 @@
 #   Firebox: make -f <this> O=<dir> WASM=1 AR=<llvm-ar> CC=<clang> \
 #              CFLAGS='--target=wasm32-unknown-linux-muslfirebox --sysroot=<root>/usr -resource-dir <rt>' \
 #              RUN='timeout -s KILL 60 firebox run'         [LDFLAGS=-static]
+#   shared-callmain is skipped under -static.
 
 srcdir := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 CC = cc
@@ -59,64 +63,86 @@ RUN =
 O = out
 WASM =
 
-# In row fields `+` is a space and `-` is empty.
+# In row fields `+` is a space, `~` a backquote, `^` a single quote, and `-`
+# empty. A failure text matches only as the END of a line of the output or
+# link log, so "undefined symbol: missing" does not match missing_too.
 STATIC := $(filter -static,$(LDFLAGS))
-XF_AR_VOID := $(if $(WASM),$(if $(STATIC),crt1.o:+undefined+symbol:+main,-),-)
-XF_ONE_ARG := $(if $(WASM),$(if $(STATIC),crt1.o:+undefined+symbol:+main,undefined+symbol:+__main_argc_argv),-)
-XF_AR_ARGV := $(if $(WASM),undefined+symbol:+missing,-)
+NOMAIN_ERR := $(if $(WASM),crt1.o:+undefined+symbol:+main,undefined+reference+to+~main^)
+XF_FOREIGN := $(if $(WASM),$(NOMAIN_ERR),-)
 XF_NOSTART := $(if $(WASM),$(if $(STATIC),-,__wasm_call_dtors+must+be+a+function),-)
 ROW_REACTOR = reactor@-nostartfiles+-Wl,--no-entry+-Wl,--export=libfn@reactor.o@LINKED@$(XF_NOSTART)
+ROW_SHARED = shared-callmain@-shared@callmain.pic.o@LINKED@-
 
-# row@link flags@inputs@the first line Linux prints (LINKFAIL: Linux refuses
-# the link; LINKED: wasm only, link and do not run)@the known Firebox failure
+# row@link flags@inputs@what Linux does@failure text. What Linux does: the
+# one line the program prints, and exit 0 (a leading `?`: exit status not
+# checked); LINKFAIL, Linux refuses the link, and the failure text is the
+# error it must refuse it with; LINKED, link and do not run. Otherwise the
+# failure text is the known Firebox failure.
 ROWS = obj-void@-@pv.o@prog-main-void@- \
 	obj-argv@-@pa.o@prog-main-argc=2,x@- \
 	obj-envp@-@pe.o@prog-main-envp=2,set@- \
-	ar-void@-@t.o+librv.a@archive-main-void,test@$(XF_AR_VOID) \
+	obj-one-arg@-@m1.o@one-arg-main=2@- \
+	obj-void-ret@-@vm.o@?void-main@- \
+	obj-weak-void@-@wv.o@weak-main-void@- \
+	ar-void@-@t.o+librv.a@archive-main-void,test@- \
+	ar-weak-void@-@t.o+librw.a@archive-main-void,test@- \
 	ar-argv@-@libra.a@archive-main-argc=2@- \
 	own-argv@-@pa.o+librv.a@prog-main-argc=2,x@- \
 	own-void@-@pv.o+librv.a@prog-main-void@- \
 	own-envp@-@pe.o+librv.a@prog-main-envp=2,set@- \
-	own-void-ar-argv@-@pv.o+librx.a@prog-main-void@$(XF_AR_ARGV) \
-	no-main@-@t.o@LINKFAIL@- \
+	own-void-ar-argv@-@pv.o+librx.a@prog-main-void@- \
+	no-main@-@t.o@LINKFAIL@$(NOMAIN_ERR) \
+	foreign-main@-@fm.o@foreign-main=2@$(XF_FOREIGN) \
+	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
-	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@$(XF_AR_VOID) \
+	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
 	lc-own-nogc@-Wl,--no-gc-sections@-lc+pa.o@prog-main-argc=2,x@- \
 	nostart@-nostartfiles@nostart.o@nostart@$(XF_NOSTART) \
-	main-one-arg@-@m1.o@one-arg-main=2@$(XF_ONE_ARG) \
+	$(if $(STATIC),,$(ROW_SHARED)) \
 	$(if $(WASM),$(ROW_REACTOR))
 
-INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o nostart.o librv.a libra.a librx.a) \
-	$(if $(WASM),$(O)/reactor.o)
+INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o nostart.o callmain.pic.o \
+	librv.a librw.a libra.a librx.a) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
-	@fail=0; for r in $(ROWS); do \
+	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
+	  'length($$0) >= length(p) && substr($$0, length($$0) - length(p) + 1) == p { f = 1 } END { exit !f }'; }; \
+	fail=0; for r in $(ROWS); do \
 	  name=$${r%%@*}; r=$${r#*@}; lf=$${r%%@*}; r=$${r#*@}; ins=$${r%%@*}; r=$${r#*@}; \
 	  want=$${r%%@*}; xf=$${r#*@}; \
 	  [ "$$lf" = - ] && lf=; lf=$$(echo "$$lf" | tr + ' '); ins=$$(echo "$$ins" | tr + ' '); \
-	  [ "$$xf" = - ] && xf=; xf=$$(echo "$$xf" | tr + ' '); \
+	  [ "$$xf" = - ] && xf=; xf=$$(printf '%s' "$$xf" | tr '+~^' " \`'"); \
 	  rm -f $(O)/$$name; \
 	  (cd $(O) && $(CC) $(CFLAGS) $(LDFLAGS) $$lf $$ins -o $$name) > $(O)/$$name.log 2>&1; \
+	  pass=; out=$$(cat $(O)/$$name.log); \
 	  if [ "$$want" = LINKFAIL ]; then \
-	    if [ -f $(O)/$$name ]; then got=linked; else got=LINKFAIL; fi; \
+	    if [ ! -f $(O)/$$name ] && endl "$$out" "$$xf"; then echo "ok $$name"; \
+	    else echo "not ok $$name: $$(printf '%s' "$$out" | tr '\n' ' ' | cut -c1-300) (want the link to fail: $$xf)"; \
+	      fail=$$((fail + 1)); fi; \
+	    continue; \
 	  elif [ "$$want" = LINKED ]; then \
-	    if [ -f $(O)/$$name ]; then got=LINKED; else got="link failed: $$(cat $(O)/$$name.log)"; fi; \
+	    [ -f $(O)/$$name ] && pass=1; \
 	  elif [ -f $(O)/$$name ]; then \
-	    got=$$($(RUN) $(O)/$$name x 2>&1; echo " exit=$$?"); \
-	    case "$$got" in "$$want"*" exit=0") got=$$want;; esac; \
-	  else got="link failed: $$(cat $(O)/$$name.log)"; fi; \
-	  got=$$(printf '%s' "$$got" | tr '\n' ' '); \
-	  if [ "$$got" = "$$want" ]; then \
+	    out=$$($(RUN) $(O)/$$name x 2>&1; echo " exit=$$?"); \
+	    case "$$want" in \
+	      "?"*) [ "$$(printf '%s\n' "$$out" | head -1)" = "$${want#?}" ] && pass=1;; \
+	      *) [ "$$(printf '%s\n' "$$out" | head -1)" = "$$want" ] && endl "$$out" " exit=0" && pass=1;; \
+	    esac; \
+	  fi; \
+	  if [ -n "$$pass" ]; then \
 	    if [ -n "$$xf" ]; then echo "XPASS $$name"; else echo "ok $$name"; fi; \
-	  elif [ -n "$$xf" ] && case "$$got" in *"$$xf"*) true;; *) false;; esac; then \
-	    echo "xfail $$name: $$xf"; \
-	  else echo "not ok $$name: $$(echo "$$got" | cut -c1-300) (want $$want$${xf:+, or the known failure: $$xf})"; \
+	  elif [ -n "$$xf" ] && endl "$$out" "$$xf"; then echo "xfail $$name: $$xf"; \
+	  else echo "not ok $$name: $$(printf '%s' "$$out" | tr '\n' ' ' | cut -c1-300) (want $$want$${xf:+, or the known failure: $$xf})"; \
 	    fail=$$((fail + 1)); fi; \
 	done; exit $$fail
 
 $(O)/%.o: $(srcdir)/%.c
 	@mkdir -p $(O)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(O)/%.pic.o: $(srcdir)/%.c
+	@mkdir -p $(O)
+	$(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 $(O)/lib%.a: $(O)/%.o
 	rm -f $@
