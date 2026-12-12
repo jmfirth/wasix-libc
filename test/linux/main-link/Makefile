@@ -23,7 +23,12 @@
 #   own-envp         pe.o librv.a               the archive's main(void) is not extracted
 #   own-void-ar-argv pv.o librx.a               the archive's main(argc, argv) is not extracted
 #   no-main          t.o                        the link fails: undefined main
-#   foreign-main     fm.o                       runs a `main` no C front end named (Rust #![no_main])
+#   foreign-main     fm.o                       runs a `main` no C front end compiled (Rust #![no_main]; fm.ll on wasm)
+#   dup-main         pv.o pa.o                  the link fails: main defined twice
+#   weak-argv        wv.o pa.o                  runs the strong main(argc, argv), not the weak main(void)
+#   weak-one-arg     wv.o m1.o                  runs the strong `int main(int)`
+#   weak-void-ret    wv.o vm.o                  runs the strong `void main(void)`
+#   weak-envp        wv.o pe.o                  runs the strong main(argc, argv, envp)
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
@@ -36,15 +41,15 @@
 # XF_* variables): `xfail` when that text ends a line of the output, `not
 # ok` (counted) when the row fails any other way, `XPASS` when it gives
 # Linux's answer. Two are known:
-# - foreign-main fails the link "undefined symbol: main". A `main` that clang
-#   did not compile as main (Rust's #![no_main], assembly) defines no
-#   __main_argc_argv. The failure is loud and at the link.
+# - foreign-main fails the link "undefined symbol: main". A `main` that no
+#   clang C front end compiled (Rust's #![no_main], assembly, LLVM IR)
+#   defines no __main_argc_argv (#XF5). The failure is loud and at the link.
 # - nostart and reactor as PIEs fail the link "__wasm_call_dtors must be a
 #   function", at the pinned sysroot too (cause not investigated); -static
 #   links them.
 # Objects from a clang without #J38 fail obj-one-arg, obj-void-ret,
-# obj-weak-void, ar-void, ar-weak-void, own-void-ar-argv, nogc-void and
-# lc-ar-void.
+# obj-weak-void, ar-void, ar-weak-void, own-void-ar-argv, nogc-void,
+# lc-ar-void, dup-main, weak-one-arg, weak-void-ret and weak-envp.
 #
 # Usage (one width, one link mode per run; the exit status is the number of
 # rows `not ok`):
@@ -68,6 +73,9 @@ WASM =
 # link log, so "undefined symbol: missing" does not match missing_too.
 STATIC := $(filter -static,$(LDFLAGS))
 NOMAIN_ERR := $(if $(WASM),crt1.o:+undefined+symbol:+main,undefined+reference+to+~main^)
+# GNU ld ends the line after naming main: "multiple definition of `main';
+# pv.o:pv.c:(.text+0x0): first defined here".
+DUP_ERR := $(if $(WASM),duplicate+symbol:+main,first+defined+here)
 XF_FOREIGN := $(if $(WASM),$(NOMAIN_ERR),-)
 XF_NOSTART := $(if $(WASM),$(if $(STATIC),-,__wasm_call_dtors+must+be+a+function),-)
 ROW_REACTOR = reactor@-nostartfiles+-Wl,--no-entry+-Wl,--export=libfn@reactor.o@LINKED@$(XF_NOSTART)
@@ -93,6 +101,11 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	own-void-ar-argv@-@pv.o+librx.a@prog-main-void@- \
 	no-main@-@t.o@LINKFAIL@$(NOMAIN_ERR) \
 	foreign-main@-@fm.o@foreign-main=2@$(XF_FOREIGN) \
+	dup-main@-@pv.o+pa.o@LINKFAIL@$(DUP_ERR) \
+	weak-argv@-@wv.o+pa.o@prog-main-argc=2,x@- \
+	weak-one-arg@-@wv.o+m1.o@one-arg-main=2@- \
+	weak-void-ret@-@wv.o+vm.o@?void-main@- \
+	weak-envp@-@wv.o+pe.o@prog-main-envp=2,set@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -139,6 +152,14 @@ check: $(INPUTS)
 $(O)/%.o: $(srcdir)/%.c
 	@mkdir -p $(O)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# On wasm, foreign-main's `main` comes from LLVM IR, as rustc emits it; an
+# asm label in C is still compiled by clang as main (fm.c is for Linux).
+ifneq ($(WASM),)
+$(O)/fm.o: $(srcdir)/fm.ll
+	@mkdir -p $(O)
+	$(CC) $(CFLAGS) -c $< -o $@
+endif
 
 $(O)/%.pic.o: $(srcdir)/%.c
 	@mkdir -p $(O)
