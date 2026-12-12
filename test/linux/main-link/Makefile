@@ -29,6 +29,10 @@
 #   weak-one-arg     wv.o m1.o                  runs the strong `int main(int)`
 #   weak-void-ret    wv.o vm.o                  runs the strong `void main(void)`
 #   weak-envp        wv.o pe.o                  runs the strong main(argc, argv, envp)
+#   foreign-weak     fm.o wv.o                  runs the strong foreign main, not the weak main(void)
+#   char-weak        cm.o wv.o                  runs the strong `char main(void)`
+#   dup-shape        m1.o fm.o                  the link fails: main defined twice, in two shapes
+#   caller           wv.o m1c.o callm.o         a call to main by name reaches the strong main
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
@@ -106,6 +110,10 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	weak-one-arg@-@wv.o+m1.o@one-arg-main=2@- \
 	weak-void-ret@-@wv.o+vm.o@?void-main@- \
 	weak-envp@-@wv.o+pe.o@prog-main-envp=2,set@- \
+	foreign-weak@-@fm.o+wv.o@foreign-main=2@- \
+	char-weak@-@cm.o+wv.o@char-main@- \
+	dup-shape@-@m1.o+fm.o@LINKFAIL@$(DUP_ERR) \
+	caller@-@wv.o+m1c.o+callm.o@strong-one-arg=2|strong-one-arg=7@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -114,7 +122,7 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	$(if $(STATIC),,$(ROW_SHARED)) \
 	$(if $(WASM),$(ROW_REACTOR))
 
-INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o nostart.o callmain.pic.o \
+INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o callm.o nostart.o callmain.pic.o \
 	librv.a librw.a libra.a librx.a) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
