@@ -88,6 +88,15 @@
 #   shared-wrap      -shared sowrap.pic.o pv.pic.o, --wrap=main  links a library whose call to main(void) is wrapped
 #   shared-wrap-argv -shared sowrap.pic.o pa.pic.o, --wrap=main  as shared-wrap, its main a main(argc, argv)
 #   reactor (WASM=1) -nostartfiles --no-entry reactor.o   links (wasm only)
+#   ov-<main>-<v>    <main>.<v>.o               the optimisation x visibility x LTO axis (#MFJ): each main
+#                                               shape compiled at <v> runs as at -O0. <main> is ov0, ovt,
+#                                               ovk, ov1 (mains with no effects, whose call the optimiser
+#                                               may delete; a constructor prints their name), pv, pa, pe,
+#                                               vm, wv; <v> is o2 (-O2), o2h o2p (-O2, hidden, protected),
+#                                               o1h o3h osh ozh (hidden at -O1 -O3 -Os -Oz), o2l o2hl
+#                                               o2pl (as o2 o2h o2p, -flto), o2ht (as o2h, ThinLTO)
+#   ovw-<main>-<v>   wrapm.<v>.o <main>.<v>.o, --wrap=main  as wrap-void, on the same axis (<v>: o2h o2hl
+#                                               o2ht; every <main> but pe): __real_main reaches main
 #
 # A row Firebox is known to fail carries the failure it must fail with (the
 # XF_* variables): `xfail` when that text ends a line of the output, `not
@@ -134,6 +143,50 @@ DUP_ERR := $(if $(WASM),duplicate+symbol:+main,first+defined+here)
 THIN := $(if $(WASM),-flto=thin,-flto)
 XF_NOSTART := $(if $(WASM),$(if $(STATIC),-,__wasm_call_dtors+must+be+a+function),-)
 ROW_REACTOR = reactor@-nostartfiles+-Wl,--no-entry+-Wl,--export=libfn@reactor.o@LINKED@$(XF_NOSTART)
+# The optimisation x visibility x LTO axis: compile flags per variant, the
+# link's flags (LTO variants link with their LTO flag), and each shape's output.
+OV_SHAPES = ov0 ovt ovk ov1 pv pa pe vm wv
+OV_VARIANTS = o2 o2h o2p o1h o3h osh ozh o2l o2hl o2pl o2ht
+OVF_o2 = -O2
+OVF_o2h = -O2 -fvisibility=hidden
+OVF_o2p = -O2 -fvisibility=protected
+OVF_o1h = -O1 -fvisibility=hidden
+OVF_o3h = -O3 -fvisibility=hidden
+OVF_osh = -Os -fvisibility=hidden
+OVF_ozh = -Oz -fvisibility=hidden
+OVF_o2l = -O2 -flto
+OVF_o2hl = -O2 -fvisibility=hidden -flto
+OVF_o2pl = -O2 -fvisibility=protected -flto
+OVF_o2ht = -O2 -fvisibility=hidden $(THIN)
+OVL_o2l = -O2+-flto
+OVL_o2hl = -O2+-flto
+OVL_o2pl = -O2+-flto
+OVL_o2ht = -O2+$(THIN)
+OVW_ov0 = ov0
+OVW_ovt = ?ovt
+OVW_ovk = ovk
+OVW_ov1 = ov1
+OVW_pv = prog-main-void
+OVW_pa = prog-main-argc=2,x
+OVW_pe = prog-main-envp=2,set
+OVW_vm = ?void-main
+OVW_wv = weak-main-void
+ROW_OV = $(foreach s,$(OV_SHAPES),$(foreach v,$(OV_VARIANTS),ov-$(s)-$(v)@$(or $(OVL_$(v)),-)@$(s).$(v).o@$(OVW_$(s))@-))
+# And under --wrap=main, beside wrapm.c compiled alike: the constructors of the
+# mains with no effects print before __wrap_main runs.
+# (pe is left out: wrapm.c's __real_main passes no envp, which Linux would
+# leave unset too.)
+OVWRAP_SHAPES = ov0 ovt ovk ov1 pv pa vm wv
+OVWRAP_VARIANTS = o2h o2hl o2ht
+OVWW_ov0 = ov0/wrap-main
+OVWW_ovt = ?ovt/wrap-main
+OVWW_ovk = ovk/wrap-main
+OVWW_ov1 = ov1/wrap-main
+OVWW_pv = wrap-main/prog-main-void
+OVWW_pa = wrap-main/prog-main-argc=2,x
+OVWW_vm = ?wrap-main/void-main
+OVWW_wv = wrap-main/weak-main-void
+ROW_OVWRAP = $(foreach s,$(OVWRAP_SHAPES),$(foreach v,$(OVWRAP_VARIANTS),ovw-$(s)-$(v)@$(if $(OVL_$(v)),$(OVL_$(v))+)-Wl,--wrap=main@wrapm.$(v).o+$(s).$(v).o@$(OVWW_$(s))@-))
 ROW_SHARED = shared-callmain@-shared@callmain.pic.o@LINKED@- \
 	shared-wrap@-shared+-Wl,--wrap=main@sowrap.pic.o+pv.pic.o@LINKED@- \
 	shared-wrap-argv@-shared+-Wl,--wrap=main@sowrap.pic.o+pa.pic.o@LINKED@-
@@ -213,14 +266,16 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	lc-own-nogc@-Wl,--no-gc-sections@-lc+pa.o@prog-main-argc=2,x@- \
 	nostart@-nostartfiles@nostart.o@nostart@$(XF_NOSTART) \
 	$(if $(STATIC),,$(ROW_SHARED)) \
-	$(if $(WASM),$(ROW_REACTOR))
+	$(if $(WASM),$(ROW_REACTOR)) \
+	$(ROW_OV) $(ROW_OVWRAP)
 
 INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o callm.o nostart.o callmain.pic.o \
 	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a \
 	wv.thin.o pu.thin.o usev.thin.o wvaddr.thin.o pc.thin.o callm.thin.o r-wv-cm.o r-cm-wv.o r-wv-pu.o \
 	wrapm.o dm.o wrapm.thin.o pv.thin.o wrapnr.o r-rl1-rl2.o r-wa-wv.o r-wv-wa.o wrape.o wrape.thin.o \
 	pe.thin.o sowrap.pic.o pv.pic.o pa.pic.o genv.thin.o libgenv.thin.a fdef.o fwrap.o fcv.o faddr.o fad2.o \
-	wa.o wuw.o wfw.o wuw2.o am.o ac.o ap.o abar.o wkm.o wkv.o wkw.o) $(if $(WASM),$(O)/reactor.o)
+	wa.o wuw.o wfw.o wuw2.o am.o ac.o ap.o abar.o wkm.o wkv.o wkw.o) $(if $(WASM),$(O)/reactor.o) \
+	$(foreach s,$(OV_SHAPES) wrapm,$(foreach v,$(OV_VARIANTS),$(O)/$(s).$(v).o))
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
@@ -271,6 +326,13 @@ endif
 $(O)/%.thin.o: $(srcdir)/%.c
 	@mkdir -p $(O)
 	$(CC) $(CFLAGS) $(THIN) -c $< -o $@
+
+define OV_RULE
+$$(O)/%.$(1).o: $$(srcdir)/%.c
+	@mkdir -p $$(O)
+	$$(CC) $$(CFLAGS) $$(OVF_$(1)) -c $$< -o $$@
+endef
+$(foreach v,$(OV_VARIANTS),$(eval $(call OV_RULE,$(v))))
 
 # Partial links (ld -r): one object holding two TUs' mains.
 $(O)/r-wv-cm.o: $(O)/wv.o $(O)/cm.o
