@@ -40,6 +40,16 @@
 #   argv-caller-weak wv.o pc.o callm.o          as argv-caller, beside a weak main(void): main(7) keeps its 7
 #   ar-first-main    libcm.a libpa.a            the first archive's main is the one extracted
 #   variadic-envp    va2.o                      `int main(int, char **, ...)` reads envp with va_arg
+#   thin-proto-caller, thin-addr-caller, thin-argv-caller
+#                    as proto-caller, addr-caller and argv-caller-weak, every input ThinLTO (-flto on Linux)
+#   r-char-weak      (wv.o cm.o, ld -r)         a weak main(void) and a strong `char main(void)` in one -r object
+#   r-weak-char      (cm.o wv.o, ld -r)         as r-char-weak, in the other order
+#   r-proto-caller   (wv.o pu.o, ld -r) usev.o  as proto-caller, with the two mains in one -r object
+#   wrap-argv        wrapm.o pa.o, --wrap=main  crt1 calls __wrap_main, whose __real_main is main(argc, argv)
+#   wrap-void        wrapm.o pv.o, --wrap=main  as wrap-argv, main(void)
+#   wrap-char        wrapm.o cm.o, --wrap=main  as wrap-argv, `char main(void)`
+#   wrap-foreign     wrapm.o fm.o, --wrap=main  as wrap-argv, a foreign main
+#   data-main        dm.o pa.o                  the link fails: `int main = 3;` and main() are two mains
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
@@ -64,7 +74,8 @@
 #   Linux:   make -f <this> O=<dir>                         [LDFLAGS=-static]
 #   Firebox: make -f <this> O=<dir> WASM=1 AR=<llvm-ar> CC=<clang> \
 #              CFLAGS='--target=wasm32-unknown-linux-muslfirebox --sysroot=<root>/usr -resource-dir <rt>' \
-#              RUN='timeout -s KILL 60 firebox run'         [LDFLAGS=-static]
+#              RUN='timeout -s KILL 60 firebox run' \
+#              LDR='<wasm-ld> -r -m wasm32'                 [LDFLAGS=-static]
 #   shared-callmain is skipped under -static.
 
 srcdir := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
@@ -73,6 +84,10 @@ AR = ar
 CFLAGS =
 LDFLAGS =
 RUN =
+# The partial link (`ld -r`). The Firebox Linux clang driver cannot make one
+# (it passes --shared-memory with -r, which wasm-ld refuses), so a Firebox
+# run passes wasm-ld itself, as a build system calling `ld -r` would.
+LDR = $(CC) $(CFLAGS) -r -nostdlib
 O = out
 WASM =
 
@@ -84,6 +99,8 @@ NOMAIN_ERR := $(if $(WASM),crt1.o:+undefined+symbol:+main,undefined+reference+to
 # GNU ld ends the line after naming main: "multiple definition of `main';
 # pv.o:pv.c:(.text+0x0): first defined here".
 DUP_ERR := $(if $(WASM),duplicate+symbol:+main,first+defined+here)
+# ThinLTO where the compiler has it; GCC's LTO on Linux.
+THIN := $(if $(WASM),-flto=thin,-flto)
 XF_NOSTART := $(if $(WASM),$(if $(STATIC),-,__wasm_call_dtors+must+be+a+function),-)
 ROW_REACTOR = reactor@-nostartfiles+-Wl,--no-entry+-Wl,--export=libfn@reactor.o@LINKED@$(XF_NOSTART)
 ROW_SHARED = shared-callmain@-shared@callmain.pic.o@LINKED@-
@@ -124,6 +141,17 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	argv-caller-weak@-@wv.o+pc.o+callm.o@argc=2/argc=7@- \
 	ar-first-main@-@libcm.a+libpa.a@char-main@- \
 	variadic-envp@-@va2.o@va2+argc=2+envp=set@- \
+	thin-proto-caller@$(THIN)@wv.thin.o+pu.thin.o+usev.thin.o@pu-main/pu-main@- \
+	thin-addr-caller@$(THIN)@wvaddr.thin.o+pu.thin.o@pu-main/pu-main@- \
+	thin-argv-caller@$(THIN)@wv.thin.o+pc.thin.o+callm.thin.o@argc=2/argc=7@- \
+	r-char-weak@-@r-wv-cm.o@char-main@- \
+	r-weak-char@-@r-cm-wv.o@char-main@- \
+	r-proto-caller@-@r-wv-pu.o+usev.o@pu-main/pu-main@- \
+	wrap-argv@-Wl,--wrap=main@wrapm.o+pa.o@wrap-main/prog-main-argc=2,x@- \
+	wrap-void@-Wl,--wrap=main@wrapm.o+pv.o@wrap-main/prog-main-void@- \
+	wrap-char@-Wl,--wrap=main@wrapm.o+cm.o@wrap-main/char-main@- \
+	wrap-foreign@-Wl,--wrap=main@wrapm.o+fm.o@wrap-main/foreign-main=2@- \
+	data-main@-@dm.o+pa.o@LINKFAIL@$(DUP_ERR) \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -133,7 +161,9 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	$(if $(WASM),$(ROW_REACTOR))
 
 INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o callm.o nostart.o callmain.pic.o \
-	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a) $(if $(WASM),$(O)/reactor.o)
+	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a \
+	wv.thin.o pu.thin.o usev.thin.o wvaddr.thin.o pc.thin.o callm.thin.o r-wv-cm.o r-cm-wv.o r-wv-pu.o \
+	wrapm.o dm.o) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
@@ -180,6 +210,18 @@ $(O)/fm.o: $(srcdir)/fm.ll
 	@mkdir -p $(O)
 	$(CC) $(CFLAGS) -c $< -o $@
 endif
+
+$(O)/%.thin.o: $(srcdir)/%.c
+	@mkdir -p $(O)
+	$(CC) $(CFLAGS) $(THIN) -c $< -o $@
+
+# Partial links (ld -r): one object holding two TUs' mains.
+$(O)/r-wv-cm.o: $(O)/wv.o $(O)/cm.o
+	$(LDR) $^ -o $@
+$(O)/r-cm-wv.o: $(O)/cm.o $(O)/wv.o
+	$(LDR) $^ -o $@
+$(O)/r-wv-pu.o: $(O)/wv.o $(O)/pu.o
+	$(LDR) $^ -o $@
 
 $(O)/%.pic.o: $(srcdir)/%.c
 	@mkdir -p $(O)
