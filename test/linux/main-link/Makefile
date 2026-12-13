@@ -33,6 +33,12 @@
 #   char-weak        cm.o wv.o                  runs the strong `char main(void)`
 #   dup-shape        m1.o fm.o                  the link fails: main defined twice, in two shapes
 #   caller           wv.o m1c.o callm.o         a call to main by name reaches the strong main
+#   proto-caller     wv.o pu.o usev.o           a call through `int main(void)` reaches the strong main(argc, argv)
+#   proto-call       pu.o usev.o                as proto-caller, with no weak main
+#   addr-caller      wvaddr.o pu.o              &main taken through `int main(void)` is the strong main
+#   argv-caller      pc.o callm.o               a call to main(7) reaches main(argc, argv)
+#   ar-first-main    libcm.a libpa.a            the first archive's main is the one extracted
+#   variadic-envp    va2.o                      `int main(int, char **, ...)` reads envp with va_arg
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
@@ -110,6 +116,12 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	char-weak@-@cm.o+wv.o@char-main@- \
 	dup-shape@-@m1.o+fm.o@LINKFAIL@$(DUP_ERR) \
 	caller@-@wv.o+m1c.o+callm.o@strong-one-arg=2/strong-one-arg=7@- \
+	proto-caller@-@wv.o+pu.o+usev.o@pu-main/pu-main@- \
+	proto-call@-@pu.o+usev.o@pu-main/pu-main@- \
+	addr-caller@-@wvaddr.o+pu.o@pu-main/pu-main@- \
+	argv-caller@-@pc.o+callm.o@argc=2/argc=7@- \
+	ar-first-main@-@libcm.a+libpa.a@char-main@- \
+	variadic-envp@-@va2.o@va2+argc=2+envp=set@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -119,7 +131,7 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	$(if $(WASM),$(ROW_REACTOR))
 
 INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o callm.o nostart.o callmain.pic.o \
-	librv.a librw.a libra.a librx.a) $(if $(WASM),$(O)/reactor.o)
+	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
@@ -127,7 +139,7 @@ check: $(INPUTS)
 	fail=0; for r in $(ROWS); do \
 	  name=$${r%%@*}; r=$${r#*@}; lf=$${r%%@*}; r=$${r#*@}; ins=$${r%%@*}; r=$${r#*@}; \
 	  want=$${r%%@*}; xf=$${r#*@}; \
-	  [ "$$lf" = - ] && lf=; lf=$$(echo "$$lf" | tr + ' '); ins=$$(echo "$$ins" | tr + ' '); \
+	  [ "$$lf" = - ] && lf=; lf=$$(echo "$$lf" | tr + ' '); ins=$$(echo "$$ins" | tr + ' '); want=$$(printf '%s' "$$want" | tr + ' '); \
 	  [ "$$xf" = - ] && xf=; xf=$$(printf '%s' "$$xf" | tr '+~^' " \`'"); \
 	  rm -f $(O)/$$name; \
 	  (cd $(O) && $(CC) $(CFLAGS) $(LDFLAGS) $$lf $$ins -o $$name) > $(O)/$$name.log 2>&1; \
