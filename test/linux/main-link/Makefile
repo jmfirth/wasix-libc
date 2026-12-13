@@ -50,6 +50,13 @@
 #   wrap-char        wrapm.o cm.o, --wrap=main  as wrap-argv, `char main(void)`
 #   wrap-foreign     wrapm.o fm.o, --wrap=main  as wrap-argv, a foreign main
 #   data-main        dm.o pa.o                  the link fails: `int main = 3;` and main() are two mains
+#   wrap-proto-argv  wrapm.o usev.o pa.o, --wrap=main  as wrap-argv, beside a reference through `int main(void)`:
+#                                               __real_main still passes argc and argv
+#   wrap-weak-argv   wrapm.o wv.o pa.o, --wrap=main  as wrap-argv, beside a weak main(void)
+#   wrap-thin-void   wrapm.o pv.o, ThinLTO, --wrap=main  as wrap-void, every input ThinLTO (-flto on Linux)
+#   wrap-noreal      wrapnr.o, --wrap=main      no main, and __wrap_main never calls __real_main: links and runs
+#   r-alias-weak     (rl1.o rl2.o, ld -r)       a weak main(argc, argv) calling through a local alias and another
+#                                               TU's strong `char main(void)` in one -r object: the strong one runs
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
@@ -152,6 +159,11 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	wrap-char@-Wl,--wrap=main@wrapm.o+cm.o@wrap-main/char-main@- \
 	wrap-foreign@-Wl,--wrap=main@wrapm.o+fm.o@wrap-main/foreign-main=2@- \
 	data-main@-@dm.o+pa.o@LINKFAIL@$(DUP_ERR) \
+	wrap-proto-argv@-Wl,--wrap=main@wrapm.o+usev.o+pa.o@wrap-main/prog-main-argc=2,x@- \
+	wrap-weak-argv@-Wl,--wrap=main@wrapm.o+wv.o+pa.o@wrap-main/prog-main-argc=2,x@- \
+	wrap-thin-void@$(THIN)+-Wl,--wrap=main@wrapm.thin.o+pv.thin.o@wrap-main/prog-main-void@- \
+	wrap-noreal@-Wl,--wrap=main@wrapnr.o@wrap-main-noreal@- \
+	r-alias-weak@-@r-rl1-rl2.o@rl2-char-main/shared-fn@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -163,7 +175,7 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o callm.o nostart.o callmain.pic.o \
 	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a \
 	wv.thin.o pu.thin.o usev.thin.o wvaddr.thin.o pc.thin.o callm.thin.o r-wv-cm.o r-cm-wv.o r-wv-pu.o \
-	wrapm.o dm.o) $(if $(WASM),$(O)/reactor.o)
+	wrapm.o dm.o wrapm.thin.o pv.thin.o wrapnr.o r-rl1-rl2.o) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
@@ -221,6 +233,8 @@ $(O)/r-wv-cm.o: $(O)/wv.o $(O)/cm.o
 $(O)/r-cm-wv.o: $(O)/cm.o $(O)/wv.o
 	$(LDR) $^ -o $@
 $(O)/r-wv-pu.o: $(O)/wv.o $(O)/pu.o
+	$(LDR) $^ -o $@
+$(O)/r-rl1-rl2.o: $(O)/rl1.o $(O)/rl2.o
 	$(LDR) $^ -o $@
 
 $(O)/%.pic.o: $(srcdir)/%.c
