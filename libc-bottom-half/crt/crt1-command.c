@@ -32,6 +32,18 @@ void __fbx_linux_static(void) {}
 // replaces this one. The bridge is the provider's own source, so the two
 // cannot diverge.
 #include "../sources/__main_void.c"
+
+// firebox#J38 — the mark of the linux family's start file. Linux's crt1
+// references `main`; this one references `__main_argc_argv`, which clang
+// defines for the C mains it compiles. wasm-ld, finding this mark among its
+// inputs, resolves the two names as Linux resolves its one: a main that
+// defines only `main` (Rust's #![no_main], assembly) gets a
+// `__main_argc_argv` that calls it, and a weak main loses to a strong one of
+// another shape (lld/wasm SymbolTable::isProgramMainLink). Keying that on the
+// start file covers every way a family program is linked, by cc, rustc, or
+// wasm-ld under any name, with nothing on the command line. Hidden: it is
+// read at link time only, never exported, and never referenced.
+__attribute__((visibility("hidden"))) const char __fbx_linux_crt1 = 1;
 #endif
 
 __attribute__((export_name("_start")))
