@@ -37,6 +37,7 @@
 #   proto-call       pu.o usev.o                as proto-caller, with no weak main
 #   addr-caller      wvaddr.o pu.o              &main taken through `int main(void)` is the strong main
 #   argv-caller      pc.o callm.o               a call to main(7) reaches main(argc, argv)
+#   argv-caller-weak wv.o pc.o callm.o          as argv-caller, beside a weak main(void): main(7) keeps its 7
 #   ar-first-main    libcm.a libpa.a            the first archive's main is the one extracted
 #   variadic-envp    va2.o                      `int main(int, char **, ...)` reads envp with va_arg
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
@@ -120,6 +121,7 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	proto-call@-@pu.o+usev.o@pu-main/pu-main@- \
 	addr-caller@-@wvaddr.o+pu.o@pu-main/pu-main@- \
 	argv-caller@-@pc.o+callm.o@argc=2/argc=7@- \
+	argv-caller-weak@-@wv.o+pc.o+callm.o@argc=2/argc=7@- \
 	ar-first-main@-@libcm.a+libpa.a@char-main@- \
 	variadic-envp@-@va2.o@va2+argc=2+envp=set@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
