@@ -73,6 +73,9 @@
 #   addr-call-first  am.o ac.o ap.o abar.o      &abar is abar's though a call through another prototype is
 #                                               linked first; a call through its own type runs it
 #   addr-def-first   am.o abar.o ap.o ac.o      as addr-call-first, the definition linked first
+#   weak-variants    wkm.o wkv.o                weak references to wk of two signatures, wk defined nowhere:
+#                                               each is null
+#   weak-variants-wrap wkm.o wkv.o wkw.o, --wrap=wk  as weak-variants, both reach __wrap_wk
 #   weak-argv-ref-ar wa.o usev.o libcm.a        a reference to main extracts no archive main beside a weak
 #                                               main(argc, argv): the weak one runs
 #   argv-ref-ar      pa.o usev.o libcm.a        as weak-argv-ref-ar, the main(argc, argv) strong
@@ -200,6 +203,8 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	wrap-real-weak@-Wl,--wrap=foo@wuw.o+wfw.o+wuw2.o@ctor+real-void=null+foo=set/wrap-foo+real=null/ret=-1@- \
 	addr-call-first@-@am.o+ac.o+ap.o+abar.o@addr=1,via=7@- \
 	addr-def-first@-@am.o+abar.o+ap.o+ac.o@addr=1,via=7@- \
+	weak-variants@-@wkm.o+wkv.o@wk=null,wkv=null,same=1,wkvcall=0@- \
+	weak-variants-wrap@-Wl,--wrap=wk@wkm.o+wkv.o+wkw.o@wk=set,wkv=set,same=1,wk3=-1,wkvcall=1@- \
 	weak-argv-ref-ar@-@wa.o+usev.o+libcm.a@weak-main-argc=2@- \
 	argv-ref-ar@-@pa.o+usev.o+libcm.a@prog-main-argc=2,x@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
@@ -215,7 +220,7 @@ INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o cal
 	wv.thin.o pu.thin.o usev.thin.o wvaddr.thin.o pc.thin.o callm.thin.o r-wv-cm.o r-cm-wv.o r-wv-pu.o \
 	wrapm.o dm.o wrapm.thin.o pv.thin.o wrapnr.o r-rl1-rl2.o r-wa-wv.o r-wv-wa.o wrape.o wrape.thin.o \
 	pe.thin.o sowrap.pic.o pv.pic.o pa.pic.o genv.thin.o libgenv.thin.a fdef.o fwrap.o fcv.o faddr.o fad2.o \
-	wa.o wuw.o wfw.o wuw2.o am.o ac.o ap.o abar.o) $(if $(WASM),$(O)/reactor.o)
+	wa.o wuw.o wfw.o wuw2.o am.o ac.o ap.o abar.o wkm.o wkv.o wkw.o) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
