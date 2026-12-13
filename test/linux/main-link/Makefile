@@ -63,7 +63,15 @@
 #   wrap-envp        wrape.o pe.o, --wrap=main  a __wrap_main(argc, argv, envp) gets the environment, and passes it on
 #   wrap-envp-argv   wrape.o pa.o, --wrap=main  as wrap-envp, to a main(argc, argv)
 #   wrap-envp-thin   wrape.o pe.o, ThinLTO, --wrap=main  as wrap-envp, every input ThinLTO (-flto on Linux)
-#   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
+#   wrap-envp-bcprov wrape.o pa.o genv.thin.o, ThinLTO, --wrap=main  as wrap-envp-argv, beside the program's own
+#                                               __wasilibc_get_environ in bitcode
+#   wrap-envp-bcprov-ar  as wrap-envp-bcprov, that bitcode in an archive
+#   wrap-foo-variant fdef.o fwrap.o fcv.o, --wrap=foo  a call to foo through another prototype reaches __wrap_foo
+#   wrap-foo-addr    faddr.o fad2.o fwrap.o fdef.o, --wrap=foo  &foo is __wrap_foo's address in every TU
+#   weak-argv-ref-ar wa.o usev.o libcm.a        a reference to main extracts no archive main beside a weak
+#                                               main(argc, argv): the weak one runs
+#   argv-ref-ar      pa.o usev.o libcm.a        as weak-argv-ref-ar, the main(argc, argv) strong
+#   nogc-void       pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
 #   lc-own-nogc      -lc pa.o, --no-gc-sections runs the program's main(argc, argv)
@@ -180,6 +188,12 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	wrap-envp@-Wl,--wrap=main@wrape.o+pe.o@wrap-envp=set/prog-main-envp=2,set@- \
 	wrap-envp-argv@-Wl,--wrap=main@wrape.o+pa.o@wrap-envp=set/prog-main-argc=2,x@- \
 	wrap-envp-thin@$(THIN)+-Wl,--wrap=main@wrape.thin.o+pe.thin.o@wrap-envp=set/prog-main-envp=2,set@- \
+	wrap-envp-bcprov@$(THIN)+-Wl,--wrap=main@wrape.o+pa.o+genv.thin.o@wrap-envp=set/prog-main-argc=2,x@- \
+	wrap-envp-bcprov-ar@$(THIN)+-Wl,--wrap=main@wrape.o+pa.o+libgenv.thin.a@wrap-envp=set/prog-main-argc=2,x@- \
+	wrap-foo-variant@-Wl,--wrap=foo@fdef.o+fwrap.o+fcv.o@wrap-foo=3/foo=3/after@- \
+	wrap-foo-addr@-Wl,--wrap=foo@faddr.o+fad2.o+fwrap.o+fdef.o@addr-a1-a2=1,a2-wrap=1@- \
+	weak-argv-ref-ar@-@wa.o+usev.o+libcm.a@weak-main-argc=2@- \
+	argv-ref-ar@-@pa.o+usev.o+libcm.a@prog-main-argc=2,x@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -192,7 +206,8 @@ INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o cal
 	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a \
 	wv.thin.o pu.thin.o usev.thin.o wvaddr.thin.o pc.thin.o callm.thin.o r-wv-cm.o r-cm-wv.o r-wv-pu.o \
 	wrapm.o dm.o wrapm.thin.o pv.thin.o wrapnr.o r-rl1-rl2.o r-wa-wv.o r-wv-wa.o wrape.o wrape.thin.o \
-	pe.thin.o sowrap.pic.o pv.pic.o pa.pic.o) $(if $(WASM),$(O)/reactor.o)
+	pe.thin.o sowrap.pic.o pv.pic.o pa.pic.o genv.thin.o libgenv.thin.a fdef.o fwrap.o fcv.o faddr.o fad2.o \
+	wa.o) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
