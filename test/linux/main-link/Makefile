@@ -57,12 +57,20 @@
 #   wrap-noreal      wrapnr.o, --wrap=main      no main, and __wrap_main never calls __real_main: links and runs
 #   r-alias-weak     (rl1.o rl2.o, ld -r)       a weak main(argc, argv) calling through a local alias and another
 #                                               TU's strong `char main(void)` in one -r object: the strong one runs
+#   r-weak-weak      (wa.o wv.o, ld -r)         two weak mains in one -r object: the first runs
+#   r-weak-weak2     (wv.o wa.o, ld -r)         as r-weak-weak, in the other order
+#   r-weak-weak-pv   (wa.o wv.o, ld -r) pv.o    as r-weak-weak, beside a strong main(void), which runs
+#   wrap-envp        wrape.o pe.o, --wrap=main  a __wrap_main(argc, argv, envp) gets the environment, and passes it on
+#   wrap-envp-argv   wrape.o pa.o, --wrap=main  as wrap-envp, to a main(argc, argv)
+#   wrap-envp-thin   wrape.o pe.o, ThinLTO, --wrap=main  as wrap-envp, every input ThinLTO (-flto on Linux)
 #   nogc-void        pv.o, --no-gc-sections     runs the program's main(void)
 #   lc-ar-argv       t.o -lc libra.a            as ar-argv, with -lc ahead of the archive
 #   lc-ar-void       t.o -lc librv.a            as ar-void, with -lc ahead of the archive
 #   lc-own-nogc      -lc pa.o, --no-gc-sections runs the program's main(argc, argv)
 #   nostart          -nostartfiles nostart.o    runs the program's own _start
 #   shared-callmain  -shared callmain.pic.o     links a library that calls main(argc, argv)
+#   shared-wrap      -shared sowrap.pic.o pv.pic.o, --wrap=main  links a library whose call to main(void) is wrapped
+#   shared-wrap-argv -shared sowrap.pic.o pa.pic.o, --wrap=main  as shared-wrap, its main a main(argc, argv)
 #   reactor (WASM=1) -nostartfiles --no-entry reactor.o   links (wasm only)
 #
 # A row Firebox is known to fail carries the failure it must fail with (the
@@ -83,7 +91,7 @@
 #              CFLAGS='--target=wasm32-unknown-linux-muslfirebox --sysroot=<root>/usr -resource-dir <rt>' \
 #              RUN='timeout -s KILL 60 firebox run' \
 #              LDR='<wasm-ld> -r -m wasm32'                 [LDFLAGS=-static]
-#   shared-callmain is skipped under -static.
+#   shared-callmain, shared-wrap and shared-wrap-argv are skipped under -static.
 
 srcdir := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 CC = cc
@@ -110,7 +118,9 @@ DUP_ERR := $(if $(WASM),duplicate+symbol:+main,first+defined+here)
 THIN := $(if $(WASM),-flto=thin,-flto)
 XF_NOSTART := $(if $(WASM),$(if $(STATIC),-,__wasm_call_dtors+must+be+a+function),-)
 ROW_REACTOR = reactor@-nostartfiles+-Wl,--no-entry+-Wl,--export=libfn@reactor.o@LINKED@$(XF_NOSTART)
-ROW_SHARED = shared-callmain@-shared@callmain.pic.o@LINKED@-
+ROW_SHARED = shared-callmain@-shared@callmain.pic.o@LINKED@- \
+	shared-wrap@-shared+-Wl,--wrap=main@sowrap.pic.o+pv.pic.o@LINKED@- \
+	shared-wrap-argv@-shared+-Wl,--wrap=main@sowrap.pic.o+pa.pic.o@LINKED@-
 
 # row@link flags@inputs@what Linux does@failure text. What Linux does: the
 # first lines the program prints, `/` between them, and exit 0 (a leading
@@ -164,6 +174,12 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 	wrap-thin-void@$(THIN)+-Wl,--wrap=main@wrapm.thin.o+pv.thin.o@wrap-main/prog-main-void@- \
 	wrap-noreal@-Wl,--wrap=main@wrapnr.o@wrap-main-noreal@- \
 	r-alias-weak@-@r-rl1-rl2.o@rl2-char-main/shared-fn@- \
+	r-weak-weak@-@r-wa-wv.o@weak-main-argc=2@- \
+	r-weak-weak2@-@r-wv-wa.o@weak-main-void@- \
+	r-weak-weak-pv@-@r-wa-wv.o+pv.o@prog-main-void@- \
+	wrap-envp@-Wl,--wrap=main@wrape.o+pe.o@wrap-envp=set/prog-main-envp=2,set@- \
+	wrap-envp-argv@-Wl,--wrap=main@wrape.o+pa.o@wrap-envp=set/prog-main-argc=2,x@- \
+	wrap-envp-thin@$(THIN)+-Wl,--wrap=main@wrape.thin.o+pe.thin.o@wrap-envp=set/prog-main-envp=2,set@- \
 	nogc-void@-Wl,--no-gc-sections@pv.o@prog-main-void@- \
 	lc-ar-argv@-@t.o+-lc+libra.a@archive-main-argc=2@- \
 	lc-ar-void@-@t.o+-lc+librv.a@archive-main-void,test@- \
@@ -175,7 +191,8 @@ ROWS = obj-void@-@pv.o@prog-main-void@- \
 INPUTS = $(addprefix $(O)/,pv.o pa.o pe.o t.o m1.o vm.o wv.o fm.o cm.o m1c.o callm.o nostart.o callmain.pic.o \
 	pu.o usev.o wvaddr.o pc.o va2.o librv.a librw.a libra.a librx.a libcm.a libpa.a \
 	wv.thin.o pu.thin.o usev.thin.o wvaddr.thin.o pc.thin.o callm.thin.o r-wv-cm.o r-cm-wv.o r-wv-pu.o \
-	wrapm.o dm.o wrapm.thin.o pv.thin.o wrapnr.o r-rl1-rl2.o) $(if $(WASM),$(O)/reactor.o)
+	wrapm.o dm.o wrapm.thin.o pv.thin.o wrapnr.o r-rl1-rl2.o r-wa-wv.o r-wv-wa.o wrape.o wrape.thin.o \
+	pe.thin.o sowrap.pic.o pv.pic.o pa.pic.o) $(if $(WASM),$(O)/reactor.o)
 
 check: $(INPUTS)
 	@endl() { printf '%s\n' "$$1" | awk -v p="$$2" \
@@ -235,6 +252,10 @@ $(O)/r-cm-wv.o: $(O)/cm.o $(O)/wv.o
 $(O)/r-wv-pu.o: $(O)/wv.o $(O)/pu.o
 	$(LDR) $^ -o $@
 $(O)/r-rl1-rl2.o: $(O)/rl1.o $(O)/rl2.o
+	$(LDR) $^ -o $@
+$(O)/r-wa-wv.o: $(O)/wa.o $(O)/wv.o
+	$(LDR) $^ -o $@
+$(O)/r-wv-wa.o: $(O)/wv.o $(O)/wa.o
 	$(LDR) $^ -o $@
 
 $(O)/%.pic.o: $(srcdir)/%.c
