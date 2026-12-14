@@ -2739,13 +2739,20 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
             return wasix_mmap_fixed_window(addr, length, prot, flags, fd, offset);
         return wasix_mmap_fixed(addr, length, prot, flags, fd, offset);
     }
-    // Check for unsupported flags.
+    // Check for unsupported flags. firebox#NMM: MAP_NORESERVE is not one. On
+    // Linux it only waives swap reservation for the mapping, and every mapping
+    // here is backed without a reservation to waive, so it is accepted and
+    // ignored, as Linux accepts it on every mapping kind. Refusing it with
+    // EINVAL made LLVM's FileOutputBuffer (mapped_file_region adds the flag to
+    // every mapping) fall back to an in-place O_TRUNC write for every output
+    // lld, llvm-objcopy and llvm-ar write in-guest: no atomic replace, an
+    // existing output kept its old mode (#8ZH), and a read-only one could not
+    // be replaced at all. MAP_POPULATE, MAP_NONBLOCK, MAP_LOCKED, MAP_STACK,
+    // MAP_DENYWRITE and MAP_EXECUTABLE are hints this check never refused
+    // (MEASURED against Alpine with the same probe).
     if ((flags & (MAP_PRIVATE | MAP_SHARED)) == 0 ||
 #ifdef MAP_SHARED_VALIDATE
         (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE ||
-#endif
-#ifdef MAP_NORESERVE
-        (flags & MAP_NORESERVE) != 0 ||
 #endif
 #ifdef MAP_GROWSDOWN
         (flags & MAP_GROWSDOWN) != 0 ||
