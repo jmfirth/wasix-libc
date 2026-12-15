@@ -12,6 +12,11 @@
  * refuses one fails a portable program at its first mmap (#NMM: MAP_NORESERVE
  * was refused with EINVAL).
  *
+ * The validate, type, fixed0 and noreplace0 rows are firebox#8G8: the
+ * mapping-type field as Linux's do_mmap reads it (MAP_SHARED_VALIDATE checks
+ * its flags against the legacy set), and a fixed request at address 0, which
+ * Linux refuses and which once succeeded here at another address.
+ *
  * The fob rows replay llvm/lib/Support/FileOutputBuffer.cpp's on-disk path
  * onto an existing read-only output, as `wasm-ld -o out` does when `out` is
  * 0444: create <out>.tmpNNNNNNN, ftruncate it, map it
@@ -29,6 +34,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -108,6 +114,131 @@ static void flag_rows(void)
 	unlink(path);
 }
 
+static int mapfile = -1;
+
+/* The mmap must fail with `want`. */
+static int map_fails(void *addr, int flags, int fd, size_t len, int want)
+{
+	errno = 0;
+	void *p = mmap(addr, len, PROT_READ | PROT_WRITE, flags, fd, 0);
+	if (p != MAP_FAILED) {
+		WHY("mapped at %p, want errno=%d (%s)", p, want, strerror(want));
+		munmap(p, len);
+		return 0;
+	}
+	if (errno != want) WHY("errno=%d (%s), want %d (%s)", errno, strerror(errno), want, strerror(want));
+	return errno == want;
+}
+
+/* Map 8 KiB of `mapfile` with `flags` (at `addr`, which a fixed request must
+ * get), store through the mapping, unmap, and read the file back: a shared
+ * mapping's store reaches it. */
+static int map_shares(void *addr, int flags)
+{
+	char zero[8192] = {0}, c = 0;
+	if (pwrite(mapfile, zero, sizeof zero, 0) != (ssize_t)sizeof zero) {
+		WHY("pwrite errno=%d", errno);
+		return 0;
+	}
+	errno = 0;
+	char *p = mmap(addr, 8192, PROT_READ | PROT_WRITE, flags, mapfile, 0);
+	if (p == MAP_FAILED) {
+		WHY("mmap failed errno=%d (%s)", errno, strerror(errno));
+		return 0;
+	}
+	int at = addr == NULL || (void *)p == addr;
+	if (!at) WHY("mapped at %p, asked for %p", (void *)p, addr);
+	p[0] = 'x';
+	int unmapped = munmap(p, 8192) == 0;
+	int shared = pread(mapfile, &c, 1, 0) == 1 && c == 'x';
+	if (at && !unmapped) WHY("munmap errno=%d", errno);
+	else if (at && !shared) WHY("the store did not reach the file");
+	return at && unmapped && shared;
+}
+
+/* A free, 64 KiB-aligned address: map a megabyte, unmap it, use its middle. */
+static void *hole(void)
+{
+	char *p = mmap(NULL, 1 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED) return NULL;
+	munmap(p, 1 << 20);
+	return (void *)(((uintptr_t)p + (1 << 19)) & ~(uintptr_t)0xffff);
+}
+
+/*
+ * firebox#8G8: MAP_SHARED_VALIDATE is MAP_SHARED that refuses, EOPNOTSUPP,
+ * any flag outside the kernel's legacy set (MAP_SYNC, MAP_FIXED_NOREPLACE,
+ * unknown bits), and is EINVAL on an anonymous mapping. Plain MAP_SHARED
+ * ignores unknown bits. A type that is neither shared nor private is EINVAL.
+ */
+static void validate_rows(void)
+{
+	static const struct { const char *name; int flag; } hints[] = {
+		{"none", 0},
+		{"NORESERVE", MAP_NORESERVE},
+		{"POPULATE", MAP_POPULATE},
+		{"NONBLOCK", MAP_NONBLOCK},
+		{"LOCKED", MAP_LOCKED},
+		{"STACK", MAP_STACK},
+		{"DENYWRITE", MAP_DENYWRITE},
+		{"EXECUTABLE", MAP_EXECUTABLE},
+		/* MAP_UNINITIALIZED, unnamed in musl's header: in the legacy set. */
+		{"UNINITIALIZED", 0x4000000},
+	};
+	for (unsigned h = 0; h < sizeof hints / sizeof hints[0]; h++) {
+		char row[96];
+		snprintf(row, sizeof row, "validate.%s.shares", hints[h].name);
+		ROW(row, map_shares(NULL, MAP_SHARED_VALIDATE | hints[h].flag));
+	}
+	ROW("validate.anon", map_fails(NULL, MAP_SHARED_VALIDATE | MAP_ANONYMOUS, -1, 8192, EINVAL));
+	ROW("validate.SYNC", map_fails(NULL, MAP_SHARED_VALIDATE | MAP_SYNC, mapfile, 8192, EOPNOTSUPP));
+	ROW("validate.FIXED_NOREPLACE",
+	    map_fails(hole(), MAP_SHARED_VALIDATE | MAP_FIXED_NOREPLACE, mapfile, 8192, EOPNOTSUPP));
+	static const int unknown[] = {0x200000, 0x400000, 0x800000};
+	for (unsigned u = 0; u < sizeof unknown / sizeof unknown[0]; u++) {
+		char row[96];
+		snprintf(row, sizeof row, "validate.bit-%#x", unknown[u]);
+		ROW(row, map_fails(NULL, MAP_SHARED_VALIDATE | unknown[u], mapfile, 8192, EOPNOTSUPP));
+		snprintf(row, sizeof row, "shared.bit-%#x.shares", unknown[u]);
+		ROW(row, map_shares(NULL, MAP_SHARED | unknown[u]));
+	}
+	ROW("type.none", map_fails(NULL, MAP_ANONYMOUS, -1, 8192, EINVAL));
+	ROW("type.0xf", map_fails(NULL, 0x0f | MAP_ANONYMOUS, -1, 8192, EINVAL));
+}
+
+/*
+ * firebox#8G8: a fixed request at address 0 is below mmap_min_addr: EPERM,
+ * which musl's mmap rewrites to ENOMEM for an anonymous request without
+ * MAP_FIXED (MAP_FIXED_NOREPLACE alone); glibc passes the kernel's EPERM on.
+ * It must never succeed at another address. The control maps MAP_FIXED at a
+ * free address and gets it.
+ */
+static void fixed0_rows(void)
+{
+#ifdef __GLIBC__
+	const int anon_noreplace = EPERM;
+#else
+	const int anon_noreplace = ENOMEM;
+#endif
+	ROW("fixed.hole.file-shared.shares", map_shares(hole(), MAP_SHARED | MAP_FIXED));
+	static const struct { const char *name; int flags; int file; } kinds[] = {
+		{"anon-private", MAP_PRIVATE | MAP_ANONYMOUS, 0},
+		{"anon-shared", MAP_SHARED | MAP_ANONYMOUS, 0},
+		{"file-private", MAP_PRIVATE, 1},
+		{"file-shared", MAP_SHARED, 1},
+	};
+	for (unsigned k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+		int fd = kinds[k].file ? mapfile : -1;
+		char row[96];
+		snprintf(row, sizeof row, "fixed0.%s", kinds[k].name);
+		ROW(row, map_fails(NULL, kinds[k].flags | MAP_FIXED, fd, 8192, EPERM));
+		snprintf(row, sizeof row, "noreplace0.%s", kinds[k].name);
+		ROW(row, map_fails(NULL, kinds[k].flags | MAP_FIXED_NOREPLACE, fd, 8192,
+		                   kinds[k].file ? EPERM : anon_noreplace));
+	}
+	ROW("fixed0.length0", map_fails(NULL, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0, EINVAL));
+}
+
 static void fob_rows(void)
 {
 	char out[512], tmp[512];
@@ -175,6 +306,17 @@ int main(int argc, char **argv)
 	}
 	scratch = argv[1];
 	flag_rows();
+	char path[512];
+	snprintf(path, sizeof path, "%s/mf_map", scratch);
+	mapfile = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (mapfile < 0 || ftruncate(mapfile, 8192)) WHY("setup %s errno=%d", path, errno);
+	ROW("map.setup", mapfile >= 0);
+	if (mapfile >= 0) {
+		validate_rows();
+		fixed0_rows();
+		close(mapfile);
+		unlink(path);
+	}
 	fob_rows();
 	printf("# %d failed\n", failures);
 	return failures;

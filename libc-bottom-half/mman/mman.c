@@ -2695,6 +2695,18 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
     return p;
 }
 
+// firebox#8G8: Linux's mapping-type field and LEGACY_MAP_MASK
+// (include/linux/mman.h), the flags MAP_SHARED_VALIDATE accepts on a file
+// that declares no others: SHARED PRIVATE FIXED ANONYMOUS GROWSDOWN DENYWRITE
+// EXECUTABLE LOCKED NORESERVE POPULATE NONBLOCK STACK HUGETLB UNINITIALIZED
+// (0x4000000, which musl's header does not name; MEASURED accepted on Alpine
+// and Debian). MAP_SYNC, MAP_FIXED_NOREPLACE and every unknown bit are
+// outside it.
+#define WASIX_MAP_TYPE 0x0f
+#define WASIX_LEGACY_MAP_MASK                                                  \
+    (0x01 | 0x02 | 0x10 | 0x20 | 0x0100 | 0x0800 | 0x1000 | 0x2000 | 0x4000 | \
+     0x8000 | 0x10000 | 0x20000 | 0x40000 | 0x4000000)
+
 static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
                              int fd, off_t offset) {
     // firebox#796: a fixed-address request (blink's wasm64 linear mapping) is
@@ -2710,10 +2722,46 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
     // allowed (blink maps executable guest segments PROT_READ|PROT_EXEC; on wasm
     // the page is data either way — the JIT executes via the host, not guest
     // page perms).
+    //
+    // firebox#8G8: the mapping type first, as Linux's do_mmap reads it.
+    // MAP_SHARED_VALIDATE is MAP_SHARED that refuses, with EOPNOTSUPP, any flag
+    // outside the kernel's LEGACY_MAP_MASK (MAP_SYNC, MAP_FIXED_NOREPLACE,
+    // unknown bits); on an anonymous mapping it is EINVAL. Any other type is
+    // EINVAL. Every path below sees MAP_SHARED or MAP_PRIVATE, never both bits.
+    switch (flags & WASIX_MAP_TYPE) {
+    case MAP_SHARED:
+    case MAP_PRIVATE:
+        break;
+#ifdef MAP_SHARED_VALIDATE
+    case MAP_SHARED_VALIDATE:
+        if ((flags & MAP_ANON) != 0) {
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        if ((flags & ~WASIX_LEGACY_MAP_MASK) != 0) {
+            errno = EOPNOTSUPP;
+            return MAP_FAILED;
+        }
+        flags = (flags & ~WASIX_MAP_TYPE) | MAP_SHARED;
+        break;
+#endif
+    default:
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
     int fixed_req = (flags & MAP_FIXED) != 0;
 #ifdef MAP_FIXED_NOREPLACE
     fixed_req = fixed_req || (flags & MAP_FIXED_NOREPLACE) != 0;
 #endif
+    // firebox#8G8: a fixed request at address 0 is below Linux's mmap_min_addr
+    // and fails EPERM; musl's mmap rewrites that to ENOMEM for an anonymous
+    // request without MAP_FIXED (MAP_FIXED_NOREPLACE alone). It used to fall
+    // through to an ordinary placement and return another address: a false
+    // success for MAP_FIXED, whose contract is the address asked for.
+    if (fixed_req && addr == NULL && length != 0) {
+        errno = ((flags & MAP_ANON) != 0 && (flags & MAP_FIXED) == 0) ? ENOMEM : EPERM;
+        return MAP_FAILED;
+    }
     if (fixed_req && addr != NULL && length != 0) {
         // firebox#7C5/#QAB: POSIX mmap(2) — "If MAP_FIXED is set ... and addr is
         // not a multiple of the page size ... mmap() shall fail [EINVAL]"
@@ -2749,19 +2797,18 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
     // existing output kept its old mode (#8ZH), and a read-only one could not
     // be replaced at all. MAP_POPULATE, MAP_NONBLOCK, MAP_LOCKED, MAP_STACK,
     // MAP_DENYWRITE and MAP_EXECUTABLE are hints this check never refused
-    // (MEASURED against Alpine with the same probe).
-    if ((flags & (MAP_PRIVATE | MAP_SHARED)) == 0 ||
-#ifdef MAP_SHARED_VALIDATE
-        (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE ||
-#endif
+    // (MEASURED against Alpine with the same probe). The mapping type was
+    // checked above, and a fixed request with length 0 fails below.
+    // firebox#8G8: MAP_GROWSDOWN stays refused. Linux accepts it on an
+    // anonymous private mapping, and its meaning is growth on a fault below
+    // the mapping, which needs an MMU this host does not have. Accepting it
+    // would be a partial success; EINVAL is the unsupported-feature answer.
+    if (
 #ifdef MAP_GROWSDOWN
         (flags & MAP_GROWSDOWN) != 0 ||
 #endif
 #ifdef MAP_HUGETLB
         (flags & MAP_HUGETLB) != 0 ||
-#endif
-#ifdef MAP_FIXED_NOREPLACE
-        (flags & MAP_FIXED_NOREPLACE) != 0 ||
 #endif
         0)
     {
