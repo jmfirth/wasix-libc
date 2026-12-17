@@ -2,18 +2,37 @@
 #include <sched.h>
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 #include "pthread_impl.h"
 #include "sched_impl.h"
 
-/* firebox#QAF — CPU affinity for the single-logical-CPU substrate. The only
- * online CPU is #0, so the affinity mask is always exactly {0} — precisely what
- * an unprivileged Linux process pinned to a one-CPU cpuset reports. get returns
- * that mask; set succeeds when the requested mask includes CPU 0 (Linux requires
- * the mask to intersect the set of online CPUs) and fails EINVAL otherwise.
- * (Upstream drove these through SYS_sched_{get,set}affinity, absent under WASI.)
- * No Open POSIX row exercises affinity — affinity.h in the suite is __linux__-
- * gated — but the header declares these (sched.h), so shipping them faithfully
- * closes a latent undefined-symbol gap rather than leaving a promise unmet. */
+/* #QAF's original one-CPU mask predates thread_parallelism. The host
+ * schedules each thread across all CPUs exposed to this guest. Use the
+ * same count as sysconf so affinity consumers (e.g. Linux libuv) see the
+ * whole set. Neither API can pin a thread to a proper subset. */
+static int get_mask(size_t size, cpu_set_t *set)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	if (size % sizeof(long) || size < CPU_ALLOC_SIZE(n))
+		return EINVAL;
+	memset(set, 0, size);
+	for (long i = 0; i < n; i++)
+		CPU_SET_S(i, size, set);
+	return 0;
+}
+
+static int set_mask(size_t size, const cpu_set_t *set)
+{
+	/* Linux intersects the requested mask with the online CPUs. A short
+	 * mask is zero-extended, and bits past the last CPU are ignored. */
+	const unsigned char *bits = (const unsigned char *)set;
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	long count = 0;
+	for (long i = 0; i < n && (size_t)i/8 < size; i++)
+		if (bits[i/8] & (1U << (i%8))) count++;
+	if (!count) return EINVAL;
+	return count == n ? 0 : ENOTSUP;
+}
 
 int sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set)
 {
@@ -23,9 +42,9 @@ int sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set)
 	}
 	if (__sched_pid_check(pid) != 0)
 		return -1;
-	memset(set, 0, size);
-	CPU_SET_S(0, size, set);
-	return 0;
+	int e = get_mask(size, set);
+	if (e) errno = e;
+	return e ? -1 : 0;
 }
 
 int sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set)
@@ -34,27 +53,22 @@ int sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set)
 		errno = EINVAL;
 		return -1;
 	}
-	if (__sched_pid_check(pid) != 0)
+	if (__sched_pid_check_write(pid) != 0)
 		return -1;
-	/* The requested mask must include the one online CPU (#0). */
-	if (!CPU_ISSET_S(0, size, set)) {
-		errno = EINVAL;
-		return -1;
-	}
-	return 0;
+	int e = set_mask(size, set);
+	if (e) errno = e;
+	return e ? -1 : 0;
 }
 
-/* The _np variants return an errno value directly (0 on success) rather than
- * setting errno/-1, matching glibc. A cleared tid means the thread has exited. */
+/* The _np variants return an errno value directly. A cleared tid means
+ * the thread has exited. */
 int pthread_getaffinity_np(pthread_t td, size_t size, cpu_set_t *set)
 {
 	if (!set || !size)
 		return EINVAL;
 	if (!td->tid)
 		return ESRCH;
-	memset(set, 0, size);
-	CPU_SET_S(0, size, set);
-	return 0;
+	return get_mask(size, set);
 }
 
 int pthread_setaffinity_np(pthread_t td, size_t size, const cpu_set_t *set)
@@ -63,7 +77,5 @@ int pthread_setaffinity_np(pthread_t td, size_t size, const cpu_set_t *set)
 		return EINVAL;
 	if (!td->tid)
 		return ESRCH;
-	if (!CPU_ISSET_S(0, size, set))
-		return EINVAL;
-	return 0;
+	return set_mask(size, set);
 }
