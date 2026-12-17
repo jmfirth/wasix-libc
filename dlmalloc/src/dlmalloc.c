@@ -33,6 +33,20 @@ extern int open(const char *path, int flags, ...);
 // WebAssembly doesn't support shrinking linear memory.
 #define MORECORE_CANNOT_TRIM 1
 
+// firebox#WAV: our sbrk is NOT contiguous. Others grow the same linear memory
+// (the mman reservation allocator, the dynamic linker, its TLS arenas), and
+// sbrk's #853 ownership model answers by starting a fresh region past their
+// pages, so two successive sbrk calls can return non-adjacent ranges. dlmalloc's
+// contiguous mode assumes they cannot: when an sbrk fails to extend the top
+// segment, its "cope with partial failure" path calls sbrk again and adds that
+// size to the FIRST range without checking where the second one landed. It then
+// believes it owns memory between the two ranges, which here was a pymalloc
+// arena from mmap, and hands it out (linux-family CPython heap corruption,
+// firebox#WAV). MORECORE_CONTIGUOUS 0 is dlmalloc's documented setting for a
+// non-contiguous MORECORE: every segment is [sbrk(n), sbrk(0)), and adjacent
+// segments still merge in sys_alloc.
+#define MORECORE_CONTIGUOUS 0
+
 // firebox#7KH: detected corruption must terminate with SIGABRT, including
 // while dlmalloc holds its lock. Neither raw write nor libc's abort path
 // allocates; avoid stdio here because it can re-enter the damaged allocator.
