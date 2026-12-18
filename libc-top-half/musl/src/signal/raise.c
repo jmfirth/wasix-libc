@@ -84,7 +84,14 @@ int raise(int sig)
 	 * never drains. __fbx_rtsigq_push no-ops for a non-RT signal, so standard
 	 * signals are unchanged; the ring is bounded (over-limit push is a silent
 	 * drop == the POSIX SIGQUEUE_MAX ceiling, harmless for the depth query). */
-	if (__wasm_thread_sig_blocked(sig)) {
+	/* firebox#YZ2 — a STANDARD signal's single slot is filled blocked or
+	 * not: every guest consumption point empties it (sigaction.c,
+	 * __fbx_stdsigq), an ignored one included (MEASURED, stalerec: a
+	 * raise() under SIG_IGN leaves nothing for a later sender's instance).
+	 * Linux reports raise() as SI_TKILL from the caller's pid and real uid;
+	 * without the record it read SI_USER, pid 0, uid 0. */
+	if (__wasm_thread_sig_blocked(sig) ||
+	    (sig >= 1 && sig <= 31 && sig != SIGKILL && sig != SIGSTOP)) {
 		union sigval sv;
 		memset(&sv, 0, sizeof sv);
 		(void)__fbx_rtsigq_push(sig, sv, SI_TKILL, getpid(), getuid());

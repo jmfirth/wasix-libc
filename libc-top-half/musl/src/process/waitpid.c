@@ -4,6 +4,7 @@
 #include <sys/wait.h>
 #include "syscall.h"
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wasi/api.h>
 #include <errno.h>
@@ -30,10 +31,18 @@ pid_t waitpid(pid_t pid, int *status, int options)
 	if ((options & WUNTRACED) != 0) {
 		flags |= __WASI_JOIN_FLAGS_WAKE_STOPPED;
 	}
+	/* firebox#HP0 — WCONTINUED was dropped, so waitpid(pid, &st, WCONTINUED)
+	 * on a continued child blocked until the child ended (MEASURED, sigfid:
+	 * the stopped-and-continued child was torn down rc 0 by the host's
+	 * quiescence watchdog, and its SIGKILL found no process). The host has
+	 * reported the edge since the linux family's waitpid asked for it. */
+	if ((options & WCONTINUED) != 0) {
+		flags |= __WASI_JOIN_FLAGS_WAKE_CONTINUED;
+	}
 
 	__wasi_option_pid_t opid;
 	__wasi_join_status_t code;
-	int ret;
+	int ret, st;
 	/* firebox#HD5 — SA_RESTART. wait4 is on the signal(7) restart list: a
 	 * handler installed with SA_RESTART resumes the wait, the caller never sees
 	 * EINTR. The host cannot restart it itself — the handler has to run HERE, in
@@ -142,17 +151,21 @@ pid_t waitpid(pid_t pid, int *status, int options)
 				}
 				return 0;
 			}
-			*status = 0;
+			st = 0;
 		} else if (code.tag == __WASI_JOIN_STATUS_TYPE_EXIT_NORMAL) {
-			*status = W_EXITCODE(code.u.exit_normal, 0);
+			st = W_EXITCODE(code.u.exit_normal, 0);
 		} else if (code.tag == __WASI_JOIN_STATUS_TYPE_EXIT_SIGNAL) {
-			*status = W_EXITCODE(code.u.exit_signal.exit_code, code.u.exit_signal.signal);
+			st = W_EXITCODE(code.u.exit_signal.exit_code, code.u.exit_signal.signal);
 		} else if (code.tag == __WASI_JOIN_STATUS_TYPE_STOPPED) {
-			*status = W_STOPCODE(code.u.stopped);
+			st = W_STOPCODE(code.u.stopped);
+		} else if (code.tag == __WASI_JOIN_STATUS_TYPE_CONTINUED) {
+			st = 0xffff; /* WIFCONTINUED */
 		} else {
 			errno = EUNKNOWN;
 			return -1;
 		}
+		/* A NULL status is allowed (POSIX); it was written through. */
+		if (status) *status = st;
 		return pid;
 	}
 #endif

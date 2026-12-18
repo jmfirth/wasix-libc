@@ -810,9 +810,13 @@ static inline int __fbx_sig_is_std(int sig) {
 }
 
 /* firebox#SGV — codes whose siginfo differs from the consumer's SI_USER
- * default, i.e. worth keeping for a standard signal. */
+ * default, i.e. worth keeping for a standard signal.
+ * firebox#YZ2 — SI_USER and SI_TKILL too: a self-directed kill() or raise()
+ * records the caller's pid and uid, which the default (pid 0, uid 0) does not
+ * carry, and raise() is SI_TKILL on Linux, not SI_USER. */
 static inline int __fbx_std_code_kept(int code) {
-	return code == SI_QUEUE || code == SI_ASYNCIO || code == SI_MESGQ;
+	return code == SI_QUEUE || code == SI_ASYNCIO || code == SI_MESGQ ||
+	       code == SI_USER || code == SI_TKILL;
 }
 
 static int __fbx_stdsigq_take(int sig, struct __fbx_sigq_ent *out) {
@@ -2627,7 +2631,9 @@ int __wasm_inline_delivery_end_restart(void) {
 int __wasm_signal_self(int sig, int code) {
 	if (sig < 1 || sig >= _NSIG) return 0;
 	if (__wasm_in_any_handler() > 0) {
-		/* IN-HANDLER cases: each accepted RT raise owns one ring record. */
+		/* IN-HANDLER cases: each accepted RT raise owns one ring record, and
+		 * a standard one its single slot (firebox#YZ2: the caller's pid and
+		 * uid, with SI_TKILL or SI_USER, as Linux reports a self-signal). */
 		/* Blocked by this thread's mask — which carries the active handler's
 		 * applied sa_mask, any pthread_sigmask block, and (firebox#35F) any
 		 * __block_all_sigs/__block_app_sigs window: hold pending in-guest so
@@ -2635,7 +2641,7 @@ int __wasm_signal_self(int sig, int code) {
 		if (__wasm_thread_sig_blocked(sig)) {
 			/* The in-handler fast path bypasses raise.c's blocked-RT
 			 * enqueue too. Keep its depth before recording the pending bit. */
-			if (__fbx_sig_is_rt(sig)) {
+			if (__fbx_sig_is_rt(sig) || __fbx_sig_is_std(sig)) {
 				union sigval sv = {0};
 				(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
 			}
@@ -2645,7 +2651,7 @@ int __wasm_signal_self(int sig, int code) {
 		/* Unblocked AND this signal's SA_NODEFER handler is active: dispatch
 		 * synchronously (immediate re-entry). */
 		if (__wasm_nodefer_active[sig] > 0) {
-			if (__fbx_sig_is_rt(sig)) {
+			if (__fbx_sig_is_rt(sig) || __fbx_sig_is_std(sig)) {
 				union sigval sv = {0};
 				(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
 			}
@@ -2664,7 +2670,7 @@ int __wasm_signal_self(int sig, int code) {
 		    __wasm_in_handler[sig] == 0) {
 			/* RT delivery consumes the ring even for a one-argument
 			 * handler (#VYD): enqueue this instance before dispatch. */
-			if (__fbx_sig_is_rt(sig)) {
+			if (__fbx_sig_is_rt(sig) || __fbx_sig_is_std(sig)) {
 				union sigval sv = {0};
 				(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
 			}
