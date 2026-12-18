@@ -127,6 +127,17 @@ __wasi_errno_t __wasix_path_mknod(__wasi_fd_t fd, const char *path, size_t path_
 #define __WASIX_UMASK_QUERY (UINT32_C(0x80000000))
 __wasi_errno_t __wasix_proc_umask(uint32_t mask, uint32_t *ret_old);
 
+/* firebox#DBN — prctl(2) for the operations the runtime owns, with Linux's
+ * operation numbers and argument checks: PR_SET/GET_PDEATHSIG (the signal a
+ * process gets when the thread that created it exits), PR_SET/GET_DUMPABLE
+ * (drives /proc ownership), PR_SET/GET_CHILD_SUBREAPER and
+ * PR_SET/GET_NO_NEW_PRIVS. Any other op is EINVAL, as Linux answers an op it
+ * does not know. a2..a5 are prctl's unsigned long arguments; a query that
+ * stores an int takes its address in a2. *ret receives prctl's non-negative
+ * return value. ABI: an additive import, so the provider that calls it is
+ * emitted under a NEW generation. */
+__wasi_errno_t __wasix_proc_prctl(uint32_t op, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, int32_t *ret);
+
 /* firebox#DNG/#J04 — create-with-mode in ONE step. __wasi_path_open2 plus the
  * open(2) mode: a file the call creates gets mode & 07777 & ~umask in the create
  * itself, so no observer sees it at another mode (create-then-fchmod let one).

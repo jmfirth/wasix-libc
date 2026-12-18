@@ -78,6 +78,9 @@ __wasi_errno_t __wasix_path_mknod(__wasi_fd_t fd,const char *path,size_t path_le
 /* firebox#DNG — the runtime-owned umask; see api_firebox.h. */
 int32_t __imported_wasix_fbx_proc_umask(int32_t,intptr_t) __attribute__((__import_module__(FBX_WASIX_V1),__import_name__("proc_umask")));
 __wasi_errno_t __wasix_proc_umask(uint32_t mask,uint32_t *ret_old){return (uint16_t)__imported_wasix_fbx_proc_umask((int32_t)mask,(intptr_t)ret_old);}
+/* firebox#DBN — prctl(2) for the ops the runtime owns (Linux op numbers). */
+int32_t __imported_wasix_fbx_proc_prctl(int32_t,int64_t,int64_t,int64_t,int64_t,intptr_t) __attribute__((__import_module__(FBX_WASIX_V1),__import_name__("proc_prctl")));
+__wasi_errno_t __wasix_proc_prctl(uint32_t op,uint64_t a2,uint64_t a3,uint64_t a4,uint64_t a5,int32_t *ret){return (uint16_t)__imported_wasix_fbx_proc_prctl((int32_t)op,(int64_t)a2,(int64_t)a3,(int64_t)a4,(int64_t)a5,(intptr_t)ret);}
 /* firebox#DNG/#J04 — create-with-mode, atomic; see api_firebox.h. The flag/rights
    argument types mirror path_open2's generated import exactly (i32 for the 16-bit
    flag words, i64 rights), plus the i32 mode before the out-pointer. */

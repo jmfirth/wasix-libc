@@ -52,7 +52,6 @@ MUSL_OMIT_HEADERS += \
     "sys/klog.h" \
     "sys/fsuid.h" \
     "sys/io.h" \
-    "sys/prctl.h" \
     "sys/mtio.h" \
     "sys/mount.h" \
     "sys/fanotify.h" \
