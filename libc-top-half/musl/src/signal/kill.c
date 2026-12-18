@@ -67,7 +67,12 @@ int kill(pid_t pid, int sig)
 	 * 1-arg / SA_SIGINFO drain reads it); a cross-process RT kill queues a bare
 	 * record in the HOST stash instead (proc_signal → #VYD-H1), reachable there
 	 * because the target holds a separate linear memory. */
-	if (sig >= 35 && sig <= (_NSIG - 1) && pid == (pid_t)getpid()) {
+	/* firebox#YZ2 — a standard signal too (its single first-wins slot):
+	 * Linux reports kill(getpid(), s) as SI_USER from the caller's pid and
+	 * real uid, and a self-signal never reaches the host's record store
+	 * (which serves other senders). Before this, si_pid and si_uid read 0. */
+	if (sig >= 1 && sig <= (_NSIG - 1) && sig != SIGKILL && sig != SIGSTOP &&
+	    pid == (pid_t)getpid()) {
 		union sigval sv; memset(&sv, 0, sizeof sv);
 		(void)__fbx_rtsigq_push(sig, sv, SI_USER, getpid(), getuid());
 		/* firebox#KFC — and NO pending mark here. kill(getpid()) is

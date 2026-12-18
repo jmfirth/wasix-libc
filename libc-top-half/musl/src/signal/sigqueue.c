@@ -86,7 +86,8 @@ int sigqueue(pid_t pid, int sig, const union sigval value)
 	 *     sighold all rtsigs, sigqueue them to self, then sigwaitinfo the
 	 *     lowest) and every Open POSIX sigqueue test pass at wasm32 and
 	 *     wasm64.
-	 *   - CROSS-PROCESS: __wasi_proc_signal(pid, sig) — the kill(2) path.
+	 *   - CROSS-PROCESS: proc_signal_info, every signal (firebox#EMN,
+	 *     #YZ2; below).
 	 *
 	 * si_value PAYLOAD (firebox#C2Q/#HPT):
 	 *   - SELF-directed (pid == getpid()): the queued value lives in the
@@ -98,10 +99,8 @@ int sigqueue(pid_t pid, int sig, const union sigval value)
 	 *     sigaction/29-1 + the sigqueue/sigwaitinfo RT-FIFO witnesses.
 	 *   - CROSS-PROCESS: the queued value CANNOT be carried in guest memory
 	 *     across the fork boundary, and the WASI proc_signal seam takes
-	 *     (pid, signal) only. Faithful cross-process si_value needs a host
-	 *     signal-queue assist (a deliberate WASI-ABI extension) — tracked as
-	 *     #27M (sigqueue/1-1, sigwaitinfo/8-1), out of scope for this libc
-	 *     fix. Such a delivery still arrives with a zero si_value until then. */
+	 *     (pid, signal) only. The host carries it (proc_signal_info,
+	 *     firebox#EMN). */
 	(void)set;
 	if (sig < 0 || sig >= _NSIG) {
 		errno = EINVAL;
@@ -152,28 +151,31 @@ int sigqueue(pid_t pid, int sig, const union sigval value)
 				e = __wasi_thread_signal((__wasi_tid_t)self->tid,
 				                         (__wasi_signal_t)sig);
 			}
-		} else if (sig >= 35 && sig <= (_NSIG - 1)) {
+		} else if (sig == 0) {
+			/* The null signal: existence and permission only (kill's path). */
+			e = __wasi_proc_signal((__wasi_pid_t)pid, (__wasi_signal_t)sig);
+		} else {
+			/* firebox#YZ2 — every signal, not only the RT range: Linux's
+			 * sigqueue of a STANDARD signal to another process delivers
+			 * SI_QUEUE and the value too (MEASURED, Debian 37e6c80085f8:
+			 * sigqueue(parent, SIGUSR2, 42) -> SI_QUEUE, si_value 42; here it
+			 * arrived as a bare kill, SI_USER and no value). The host gives a
+			 * standard signal's record Linux's coalescing: dropped with the
+			 * signal while an instance is pending. */
 			/* firebox#EMN — cross-process RT sigqueue: carry the si_value to
 			 * the target THROUGH THE HOST. The queued value cannot ride in
 			 * guest memory across the fork boundary, and __wasi_proc_signal
 			 * carries only (pid, signal); proc_signal_info additionally hands
 			 * the host the raw `union sigval` word, which it stashes on the
 			 * target process for its __wasm_signal to pull back via
-			 * signal_info_get. Gated to the RT range so it matches the RT-gated
-			 * pull in sigaction.c (a standard signal never queues a value on
-			 * Linux, so the plain path below stays faithful and leaves no
-			 * unclaimed host payload). */
+			 * signal_info_get. (sigaction.c's standard-signal arms pull the
+			 * same store since firebox#2FX.) */
 			uint64_t raw = 0;
 			memcpy(&raw, &value, sizeof value);   /* 4 bytes wasm32, 8 wasm64 */
 			int32_t r = __imported_fbx_proc_signal_info((int32_t)pid,
 			                                            (int32_t)sig,
 			                                            (int64_t)raw);
 			e = (uint16_t)r;
-		} else {
-			/* Cross-process standard signal: no queued value on Linux — the
-			 * plain (pid, signal) path is faithful. */
-			e = __wasi_proc_signal((__wasi_pid_t)pid,
-			                       (__wasi_signal_t)sig);
 		}
 		if (e != 0) { errno = __wasilibc_errno_from_wasi((int)e); return -1; }
 		return 0;

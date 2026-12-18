@@ -1787,6 +1787,7 @@ vwscanf
 wait
 wait3
 wait4
+waitid
 waitpid
 wasi_thread_start
 wasix_call_dynamic
