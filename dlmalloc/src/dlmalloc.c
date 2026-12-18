@@ -110,6 +110,44 @@ static size_t dlmalloc_usable_size(void*);
 // Include the upstream dlmalloc's malloc.c.
 #include "malloc.c"
 
+// firebox#ZKA: fork() holds the allocator across the copy, as musl and glibc do.
+//
+// fork() in a threaded process (musl's fork.c, `need_locks`) calls
+// __malloc_atfork(-1) after the other libc fork locks, then _Fork, then
+// __malloc_atfork(0) in the parent and (1) in the child. musl's own allocators
+// define it; dlmalloc did not, so the weak no-op in fork.c answered and nothing
+// stopped another thread being inside malloc while the memory was copied. The
+// child then inherited a spin lock no thread of its own would ever release, or
+// a heap that thread was midway through editing. MEASURED on a thin main over
+// the threads/noneh provider: one sibling thread looping malloc/free hangs the
+// FIRST child in 3 of 3 runs, and serializing those calls against fork through
+// an application mutex taken in a pthread_atfork prepare handler makes 50 of 50
+// children run. Blink on wasm forks with live threads on every guest
+// fork/vfork, which is how Claude Code's tool spawns hung.
+//
+// Order: gm's mutex, then the global one, the order sys_alloc nests them in.
+// The child re-initialises both (the forking thread owns them there, and it is
+// the child's only thread), which is upstream dlmalloc's own LOCK_AT_FORK
+// post_fork_child. Upstream registers those through pthread_atfork instead;
+// that would run them BEFORE the application's prepare handlers, which may
+// themselves allocate, so they hang off musl's internal hook as mallocng does.
+__attribute__((__visibility__("hidden"))) void __malloc_atfork(int who) {
+#if USE_LOCKS
+  if (who < 0) {
+    ACQUIRE_LOCK(&gm->mutex);
+    ACQUIRE_MALLOC_GLOBAL_LOCK();
+  } else if (who == 0) {
+    RELEASE_MALLOC_GLOBAL_LOCK();
+    RELEASE_LOCK(&gm->mutex);
+  } else {
+    INITIAL_LOCK(&malloc_global_mutex);
+    INITIAL_LOCK(&gm->mutex);
+  }
+#else
+  (void)who;
+#endif
+}
+
 // =============================================================================
 // firebox-trace alloc subsystem.
 //
