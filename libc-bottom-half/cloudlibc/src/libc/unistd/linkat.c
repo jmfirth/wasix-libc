@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: BSD-2-Clause
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <wasi/api.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,10 +13,6 @@
 #include <wasi/libc.h>
 
 int __wasilibc_nocwd_linkat(int fd1, const char *path1, int fd2, const char *path2, int flag) {
-  // POSIX: reject unknown AT_* bits with EINVAL. linkat accepts
-  // AT_SYMLINK_FOLLOW (no AT_EMPTY_PATH in the cloudlibc surface
-  // here). See issue #24 patch J.
-#ifdef __linux__
   // firebox#B16 L7 — AT_EMPTY_PATH with an empty path1 links the object fd1
   // names (an O_PATH descriptor, say): the host takes an empty old path as
   // exactly that. An empty path1 without the flag is ENOENT, as Linux.
@@ -25,12 +24,6 @@ int __wasilibc_nocwd_linkat(int fd1, const char *path1, int fd2, const char *pat
     errno = ENOENT;
     return -1;
   }
-#else
-  if ((flag & ~AT_SYMLINK_FOLLOW) != 0) {
-    errno = EINVAL;
-    return -1;
-  }
-#endif
   // Create lookup properties.
   __wasi_lookupflags_t lookup1_flags = 0;
   if ((flag & AT_SYMLINK_FOLLOW) != 0)

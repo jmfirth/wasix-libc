@@ -49,6 +49,11 @@ __wasi_oflags_t __wasilibc_oflags_to_wasi(int oflag) {
     r |= __WASI_OFLAGS_EXCL;
   if ((oflag & O_TRUNC) != 0)
     r |= __WASI_OFLAGS_TRUNC;
+#ifdef O_TMPFILE
+  // #QSB: O_DIRECTORY alone loses both the create intent and O_EXCL semantics.
+  if ((oflag & O_TMPFILE) == O_TMPFILE)
+    r |= (__wasi_oflags_t)(1 << 4); // wasix Oflags::TMPFILE
+#endif
   return r;
 }
 

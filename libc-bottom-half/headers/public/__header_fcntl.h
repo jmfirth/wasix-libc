@@ -58,6 +58,7 @@
 #define O_SYNC      (04010000)
 #define O_RSYNC     (04010000)
 #define O_DIRECTORY (0200000)
+#define O_TMPFILE   (020000000 | O_DIRECTORY)
 #define O_NOFOLLOW  (0400000)
 #define O_CLOEXEC   (02000000)
 
@@ -150,6 +151,7 @@
 #define AT_EACCESS          (0x200)
 #define AT_SYMLINK_FOLLOW   (0x2)
 #define AT_REMOVEDIR        (0x4)
+#define AT_EMPTY_PATH       (0x1000)
 
 #define AT_FDCWD (-2)
 

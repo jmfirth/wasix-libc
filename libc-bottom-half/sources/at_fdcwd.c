@@ -42,23 +42,14 @@
 #define FBX_PATH_FAULT(p) do { } while (0)
 #endif
 
-// If the platform doesn't define O_TMPFILE, we don't need to worry about it.
-#ifndef O_TMPFILE
-#define O_TMPFILE 0
-#endif
-
 int openat(int dirfd, const char *pathname, int flags, ...) {
     // firebox#HXN: capture and thread the create mode (WASI's openat is
     // nomode). For AT_FDCWD / absolute paths, forward through open(), which
     // resolves the preopen and applies the mode; for a real dirfd, apply the
     // mode against the already-relative path via the create-mode core.
     mode_t mode = 0;
-#ifdef __linux__
     // F's FBX_VA_FLAGGED: Linux reads the mode for O_TMPFILE too.
     if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
-#else
-    if (flags & O_CREAT) {
-#endif
         va_list ap;
         va_start(ap, flags);
         mode = va_arg(ap, mode_t);
