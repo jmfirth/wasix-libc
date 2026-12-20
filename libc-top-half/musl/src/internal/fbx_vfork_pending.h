@@ -24,6 +24,7 @@
  * process inside a vfork window (wasmer state/env.rs, the three pend
  * primitives); the signal reaches __wasm_signal, which pends it here.
  */
+#include <wasi/api.h>
 #include "pthread_impl.h"
 
 extern volatile int __wasm_pending_sigs[];
@@ -48,5 +49,11 @@ static inline volatile int *__fbx_thread_pending(struct pthread *t, int w)
 	}
 	return (volatile int *)&t->pending_sigs[w];
 }
+
+/* Which thread a libc signal call names inside a window: see sigaction.c. */
+hidden __wasi_tid_t __fbx_self_delivery_tid(void);
+hidden int __fbx_vfork_tkill_lender(int sig);
+hidden void *__fbx_vfork_window_shut(void);
+hidden void __fbx_vfork_window_open(void *window);
 
 #endif

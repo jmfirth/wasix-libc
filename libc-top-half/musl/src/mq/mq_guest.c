@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "pthread_impl.h" /* __timedwait, __wake, a_inc */
+#include "fbx_vfork_pending.h"
 #include <signal.h>
 #include <wasi/api.h>
 /* firebox#SGV — the self-directed sigqueue path (sigaction.c, pthread_sigmask.c). */
@@ -176,7 +177,7 @@ static void mq_deliver_notify(const struct sigevent *sev)
 		if (__wasm_thread_sig_blocked(sig))
 			(void)__wasi_proc_signal((__wasi_pid_t)getpid(), (__wasi_signal_t)sig);
 		else
-			(void)__wasi_thread_signal((__wasi_tid_t)__pthread_self()->tid,
+			(void)__wasi_thread_signal(__fbx_self_delivery_tid(),
 			                           (__wasi_signal_t)sig);
 		break;
 	}

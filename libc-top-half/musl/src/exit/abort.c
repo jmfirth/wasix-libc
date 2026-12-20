@@ -6,6 +6,7 @@
 #include <wasi/api.h>
 #endif
 #include "pthread_impl.h"
+#include "fbx_vfork_pending.h"
 #include "atomic.h"
 #include "lock.h"
 #include "ksigaction.h"
@@ -96,7 +97,10 @@ _Noreturn void abort(void)
 		self->blocked_sigmask[(SIGABRT-1)/(8*sizeof(long))] &=
 			~(1UL << ((SIGABRT-1) % (8*sizeof(long))));
 		__fbx_abort_final_tid = self->tid;
-		(void)__wasi_thread_signal(self->tid, SIGABRT);
+		/* firebox#47K -- a vfork child's is the parent thread's, as the
+		 * raise() above was (sigaction.c, __fbx_vfork_tkill_lender). */
+		if (!__fbx_vfork_tkill_lender(SIGABRT))
+			(void)__wasi_thread_signal(self->tid, SIGABRT);
 	}
 #endif
 

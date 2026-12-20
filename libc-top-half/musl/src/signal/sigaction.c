@@ -835,6 +835,8 @@ struct __fbx_vfork_pend {
 	struct __fbx_sigq_ent std[32];
 	int rt_count;
 	struct { int sig; struct __fbx_sigq_ent ent; } rt[__FBX_VFORK_SIGQ];
+	/* The child's own host thread (__fbx_self_delivery_tid), once asked. */
+	__wasi_tid_t own_tid;
 };
 
 static inline int __fbx_sig_is_rt(int sig) {
@@ -1019,6 +1021,78 @@ int __fbx_rtsigq_count(int sig) {
 	c = q->count;
 	UNLOCK(q->lock);
 	return c;
+}
+
+
+/* firebox#47K -- which thread a libc signal call names inside a vfork window.
+ *
+ * The child runs on the vforking thread's struct pthread, whose `tid` is the
+ * PARENT thread's. Two kinds of caller read it, and they mean different
+ * threads (MEASURED on Alpine abbc135a7d39, vfk.c):
+ *
+ *   - a delivery the kernel would make to the CALLER: a pending signal's
+ *     default action handed to the host when it is unblocked, an unblocked
+ *     sigqueue(getpid()) or mq notification taken by the sending thread.
+ *     That is the child (`pend-unblock`: the child dies of its own SIGTERM,
+ *     the parent lives). These ask __fbx_self_delivery_tid(), the child's
+ *     own host thread.
+ *   - musl's tkill(self->tid): raise(), pthread_kill(pthread_self()),
+ *     abort(). Linux's tids are global and this one is the parent thread's,
+ *     so the signal is the PARENT's, with the child as its sender
+ *     (`rt-raise`: the parent's handler runs once, SI_TKILL, si_pid the
+ *     child). The parent thread is suspended in vfork() and takes it when it
+ *     resumes, so no host call is involved: __fbx_vfork_tkill_lender() pends
+ *     it in the parent's own tables and the parent thread's own words, and
+ *     __fbx_sig_vfork_end drains them once the parent's mask is back.
+ *
+ * The host is not asked to tell the two apart: it sees a tid in both.
+ */
+hidden __wasi_tid_t __fbx_self_delivery_tid(void)
+{
+	struct pthread *self = __pthread_self();
+	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+	if (!vp) return (__wasi_tid_t)self->tid;
+	if (!vp->own_tid) {
+		__wasi_tid_t tid = 0;
+		if (__wasi_thread_id(&tid) != 0) return (__wasi_tid_t)self->tid;
+		vp->own_tid = tid;
+	}
+	return vp->own_tid;
+}
+
+/* A record for one of the PARENT's threads goes to the parent's tables: the
+ * window is shut for the push. No host call may be made while it is, or a
+ * signal could be delivered to the child against the parent's set. */
+hidden void *__fbx_vfork_window_shut(void)
+{
+	void *window = __fbx_vfork_pend;
+	__fbx_vfork_pend = 0;
+	return window;
+}
+
+hidden void __fbx_vfork_window_open(void *window)
+{
+	__fbx_vfork_pend = window;
+}
+
+/* Returns 0 outside a window (the caller sends as it always did). Inside
+ * one: `sig` is pending for the thread this child borrowed, and 1. */
+hidden int __fbx_vfork_tkill_lender(int sig)
+{
+	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+	if (!vp) return 0;
+	if (sig <= 0 || sig >= _NSIG) return 1;
+	struct pthread *self = __pthread_self();
+	pid_t pid = getpid();
+	uid_t uid = getuid();
+	union sigval none;
+	memset(&none, 0, sizeof none);
+	/* Realtime instances queue; a full queue coalesces, as for any tkill. */
+	void *window = __fbx_vfork_window_shut();
+	(void)__fbx_rtsigq_push(sig, none, SI_TKILL, pid, uid);
+	__fbx_vfork_window_open(window);
+	a_or((volatile int *)&self->pending_sigs[(sig - 1) / 32], 1 << ((sig - 1) % 32));
+	return 1;
 }
 
 /* Mark RT signal `sig` pending on the CALLING thread: the PAIRED bit write.
@@ -1648,7 +1722,7 @@ static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain);
 static inline void __fbx_note_consumed(int sig, siginfo_t *si);
 
 static int __wasm_drain_pending_pass(struct pthread *self) {
-	int tid = self->tid;
+	int tid = (int)__fbx_self_delivery_tid();
 	int delivered = 0;
 	for (int word = 0; word < __WASM_PENDING_WORDS; word++) {
 		/* firebox#QY4 (L2) — the bits to raise are the ones pending NOW, each
@@ -2893,20 +2967,25 @@ hidden void *__fbx_sig_vfork_end(void)
 	/* A child that died of a default action (abort() included) declared it
 	 * here; that was the child's death, not the parent's. */
 	a_store(&__fbx_terminating_sig, u->terminating_sig);
+	/* A child that died inside a handler (its own dispatch of one it
+	 * inherited) never left it: the dispatcher's records of that handler,
+	 * the recursion guard among them, are this thread's and would pend
+	 * the parent's every later delivery of the signal. The parent is where
+	 * it was at vfork(); a longjmp out of those handlers undoes the same.
+	 * While the set is still the child's: the records are the child's
+	 * dispatches, and what the unwind re-arms is the child's pending. */
+	__fbx_sigjmp_unwind_handlers(u->handler_frames);
 	/* firebox#47K -- what the child left pending went with the child; this
 	 * thread reads its own process's set again, which nobody moved. */
 	__fbx_vfork_pend = u->pend_outer;
 	/* A vfork child's own bracket closing: its parent's is open again. */
 	__fbx_sig_undo = u->outer;
-	/* A child that died inside a handler (its own dispatch of one it
-	 * inherited) never left it: the dispatcher's records of that handler,
-	 * the recursion guard among them, are this thread's and would pend
-	 * the parent's every later delivery of the signal. The parent is where
-	 * it was at vfork(); a longjmp out of those handlers undoes the same. */
-	__fbx_sigjmp_unwind_handlers(u->handler_frames);
 	/* The parent's mask, not the child's that lock_mask captured. A signal
 	 * this unblocks is delivered at the parent's next drain point. */
 	__wasm_restore_handler_mask(u->blocked);
+	/* What the child sent this thread by tid (__fbx_vfork_tkill_lender) is
+	 * pending here and nothing else will announce it. */
+	__wasm_drain_pending_sigs();
 	return u;
 }
 #endif

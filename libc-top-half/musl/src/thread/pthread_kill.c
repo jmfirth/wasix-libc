@@ -55,6 +55,12 @@ int pthread_kill(pthread_t t, int sig)
 	 * pthread_kill/7-1 ("did not fail on EINVAL"). The upstream branch above
 	 * already performs this check; this restores it on the firebox branch. */
 	if (sig+0U >= (unsigned)_NSIG) return EINVAL;
+	/* firebox#47K -- in a vfork child, pthread_self() is the thread it
+	 * borrowed: the parent's (sigaction.c, __fbx_vfork_tkill_lender). Any
+	 * other thread is one of the parent's too, and running: the host finds
+	 * it, and its own words take the mark below; only the record must not
+	 * go to the child's tables. */
+	if (t == __pthread_self() && __fbx_vfork_tkill_lender(sig)) return 0;
 	/* An unblocked self-target with an active user handler must deliver before this
 	 * call returns. Do this before masking/enqueuing, so the common path
 	 * sees the caller's real mask and owns exactly one RT record. */
@@ -71,7 +77,11 @@ int pthread_kill(pthread_t t, int sig)
 	 * observes it, an SA_SIGINFO handler would. */
 	if (sig >= 35 && sig <= (_NSIG - 1) && t->tid) {
 		union sigval sv; memset(&sv, 0, sizeof sv);
-		(void)__fbx_rtsigq_push(sig, sv, SI_TKILL, getpid(), getuid());
+		pid_t pid = getpid();
+		uid_t uid = getuid();
+		void *window = __fbx_vfork_window_shut();
+		(void)__fbx_rtsigq_push(sig, sv, SI_TKILL, pid, uid);
+		__fbx_vfork_window_open(window);
 		int word = (sig - 1) / 32;
 		int bit  = 1 << ((sig - 1) % 32);
 		/* firebox#C3E — the TARGET's own set only: pthread_kill is

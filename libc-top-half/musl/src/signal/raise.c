@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 #include "pthread_impl.h"
+#include "fbx_vfork_pending.h"
 #include <wasi/libc.h>
 
 #ifndef __wasilibc_unmodified_upstream
@@ -66,6 +67,11 @@ int raise(int sig)
 	 * thread, dispatch it synchronously in-guest (Linux delivers it on
 	 * the syscall return path, nesting the handler before raise()
 	 * returns). Otherwise fall through to normal host delivery. */
+	/* firebox#47K -- in a vfork child the cached tid is the parent thread's,
+	 * and so is this signal (sigaction.c, __fbx_vfork_tkill_lender). */
+	if (__fbx_vfork_tkill_lender(sig)) {
+		return 0;
+	}
 	if (__wasm_raise_self(sig)) {
 		return 0;
 	}

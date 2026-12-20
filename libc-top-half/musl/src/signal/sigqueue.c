@@ -6,6 +6,7 @@
 #include "syscall.h"
 #endif
 #include "pthread_impl.h"
+#include "fbx_vfork_pending.h"
 #include <wasi/libc.h>
 #ifndef __wasilibc_unmodified_upstream
 #include <wasi/api.h>
@@ -148,7 +149,7 @@ int sigqueue(pid_t pid, int sig, const union sigval value)
 				/* Unblocked here: deliver on this thread now, as Linux prefers
 				 * the sending thread when it does not block the signal. The
 				 * thread-signal → __wasm_signal path mirrors raise(). */
-				e = __wasi_thread_signal((__wasi_tid_t)self->tid,
+				e = __wasi_thread_signal(__fbx_self_delivery_tid(),
 				                         (__wasi_signal_t)sig);
 			}
 		} else if (sig == 0) {
