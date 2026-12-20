@@ -31,8 +31,13 @@ void __fbx_note_terminating(int sig);
 int __libc_sigaction(int, const struct sigaction *, struct sigaction *);
 
 /* firebox#DW1 — tid of the thread whose abort() is inside its FINAL raise, or
- * 0. See the re-raise below for why a re-entry must not reach LOCK again. */
-static volatile int __fbx_abort_final_tid;
+ * 0. See the re-raise below for why a re-entry must not reach LOCK again.
+ *
+ * firebox#47K — a vfork child's abort() writes the tid of the thread it
+ * borrowed, the PARENT's, and then dies. The vfork bracket (sigaction.c)
+ * puts the parent's value back, or the parent's own later abort() on that
+ * thread would take the re-entry exit below and report a plain exit 127. */
+hidden volatile int __fbx_abort_final_tid;
 #endif
 
 _Noreturn void abort(void)

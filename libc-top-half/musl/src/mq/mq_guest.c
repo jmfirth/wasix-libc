@@ -65,6 +65,7 @@ struct fbx_mq_queue {
 	volatile int recv_seq;          /* bumped when a msg arrives (wakes receivers) */
 	int blocked_receivers;          /* receivers currently parked (notify gate) */
 	int notify_active;
+	pid_t notify_pid;               /* the process that registered */
 	struct sigevent notify_sev;
 };
 
@@ -158,20 +159,30 @@ static void *mq_notify_thread(void *p)
 
 /* Deliver a triggered notification. Called with the registry lock NOT held so a
  * handler may re-enter the mq_* API. */
-static void mq_deliver_notify(const struct sigevent *sev)
+static void mq_deliver_notify(const struct sigevent *sev, pid_t registrant)
 {
 	switch (sev->sigev_notify) {
 	case SIGEV_NONE:
 		break;
 	case SIGEV_SIGNAL: {
-		/* Process-directed, as POSIX specifies (single process here, so the
-		 * registrant IS the caller). firebox#SGV — and it carries si_code
+		/* Process-directed at the REGISTRANT, as on Linux. These queues live
+		 * in one memory, so the registrant is the caller, with one exception:
+		 * a vfork child runs in its parent's memory and sends on a queue the
+		 * parent registered on (firebox#47K, `mq-notify`; it used to notify
+		 * itself, consuming the parent's registration). A forked child holds
+		 * a copy of the queue the registrant will never see: the registration
+		 * in it is nobody's, and the sender is not notified in its place.
+		 *
+		 * firebox#SGV — and it carries si_code
 		 * SI_MESGQ and the sigev_value, as on Linux; raise() delivered
 		 * SI_TKILL/SI_USER and value 0. This is sigqueue()'s self-directed
 		 * path (sigqueue.c) with SI_MESGQ: record first, then a process signal
 		 * if this thread blocks it, else a thread signal to itself. */
 		int sig = sev->sigev_signo;
 		if (sig <= 0 || sig >= _NSIG) break;
+		if (__fbx_vfork_notify_lender(registrant, sig, sev->sigev_value, SI_MESGQ))
+			break;
+		if (registrant != getpid()) break;
 		if (__fbx_rtsigq_push(sig, sev->sigev_value, SI_MESGQ, getpid(), getuid()) != 0)
 			break;   /* RT queue full: Linux drops the notification too */
 		if (__wasm_thread_sig_blocked(sig))
@@ -393,16 +404,18 @@ int __fbx_mq_guest_timedsend(mqd_t mqd, const char *msg, size_t len, unsigned pr
 			a_inc(&q->recv_seq);
 
 			struct sigevent sev;
+			pid_t registrant = 0;
 			int do_notify = 0;
 			if (was_empty && q->notify_active && q->blocked_receivers == 0) {
 				sev = q->notify_sev;
+				registrant = q->notify_pid;
 				q->notify_active = 0;
 				do_notify = 1;
 			}
 			mq_unlock();
 			__wake(&q->recv_seq, 1, 1);
 			if (do_notify)
-				mq_deliver_notify(&sev);
+				mq_deliver_notify(&sev, registrant);
 			return 0;
 		}
 
@@ -517,6 +530,7 @@ int __fbx_mq_guest_notify(mqd_t mqd, const struct sigevent *sev)
 		return -1;
 	}
 	q->notify_sev = *sev;
+	q->notify_pid = getpid();
 	q->notify_active = 1;
 	mq_unlock();
 	return 0;

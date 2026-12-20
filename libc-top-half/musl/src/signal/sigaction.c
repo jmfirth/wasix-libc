@@ -290,6 +290,9 @@ struct __fbx_sig_vfork_undo {
 	/* The vforking thread's handler records (__fbx_handler_frames) at the
 	 * vfork: a child that dies inside a handler leaves its own above them. */
 	int handler_frames;
+	/* abort.c's re-entry marker at the vfork: the child's abort() sets it
+	 * to this thread's tid and does not live to clear it. */
+	int abort_final_tid;
 	/* firebox#47K -- the child's pending set (struct __fbx_vfork_pend, which
 	 * follows this record in the block), and the one it replaced. */
 	struct __fbx_vfork_pend *pend, *pend_outer;
@@ -1032,10 +1035,16 @@ int __fbx_rtsigq_count(int sig) {
  *
  *   - a delivery the kernel would make to the CALLER: a pending signal's
  *     default action handed to the host when it is unblocked, an unblocked
- *     sigqueue(getpid()) or mq notification taken by the sending thread.
+ *     sigqueue(getpid()), or the notification of a message queue the caller
+ *     registered on itself, taken by the sending thread.
  *     That is the child (`pend-unblock`: the child dies of its own SIGTERM,
  *     the parent lives). These ask __fbx_self_delivery_tid(), the child's
  *     own host thread.
+ *   - a delivery the kernel would make to ANOTHER PROCESS whose state is in
+ *     this memory: the notification of a message queue the parent registered
+ *     on, when the child sends (`mq-notify`: the parent's handler, SI_MESGQ,
+ *     si_pid the child). The in-guest queues are the only such state;
+ *     __fbx_vfork_notify_lender() below.
  *   - musl's tkill(self->tid): raise(), pthread_kill(pthread_self()),
  *     abort(). Linux's tids are global and this one is the parent thread's,
  *     so the signal is the PARENT's, with the child as its sender
@@ -1092,6 +1101,52 @@ hidden int __fbx_vfork_tkill_lender(int sig)
 	(void)__fbx_rtsigq_push(sig, none, SI_TKILL, pid, uid);
 	__fbx_vfork_window_open(window);
 	a_or((volatile int *)&self->pending_sigs[(sig - 1) / 32], 1 << ((sig - 1) % 32));
+	return 1;
+}
+
+/* A process-directed signal with a record, from a vfork child to `registrant`,
+ * a process it borrows its memory from. Returns 0 when the caller is not
+ * inside a window or is itself `registrant` (it delivers to itself as it
+ * always did); 1 when the signal was sent or, the queue being full, dropped
+ * as Linux drops it.
+ *
+ * The record goes to the parent's tables with the window shut. Who takes the
+ * signal is any thread of the parent's that does not block it:
+ *
+ *   - the thread this child borrowed, when its own mask (the one it had at
+ *     vfork(), which the bracket holds) leaves the signal open. It is
+ *     suspended, so the signal pends in its own words, as a tkill of it
+ *     does, and it takes signal and record together when its vfork()
+ *     returns. Asking the host instead delivers to that thread as it
+ *     resumes, BEFORE the bracket has closed, when the tables it reads are
+ *     still the child's: MEASURED, the handler ran in the parent with
+ *     SI_USER where Linux reports SI_MESGQ.
+ *   - otherwise the host's choice, as for a kill() of the parent: it wakes a
+ *     thread waiting for the signal or pends it on the process. Pending it
+ *     here, in the parent's process word, would leave a sibling parked in
+ *     sigwait asleep.
+ *
+ * The tables are the root's of a nest of windows, so a registrant in the
+ * middle of a nest, itself suspended, would not find the record. Nothing
+ * measured does that. */
+hidden int __fbx_vfork_notify_lender(pid_t registrant, int sig, union sigval value, int code)
+{
+	if (!__fbx_vfork_pend) return 0;
+	pid_t pid = getpid();
+	if (registrant == pid) return 0;
+	uid_t uid = getuid();
+	void *window = __fbx_vfork_window_shut();
+	int full = __fbx_rtsigq_push(sig, value, code, pid, uid);
+	__fbx_vfork_window_open(window);
+	if (full) return 1;
+	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
+	while (u && u->outer) u = u->outer;
+	struct pthread *self = __pthread_self();
+	unsigned long bit = 1UL << (sig - 1) % (8 * sizeof(long));
+	if (u && self && !(u->blocked[(sig - 1) / (8 * sizeof(long))] & bit))
+		a_or((volatile int *)&self->pending_sigs[(sig - 1) / 32], 1 << ((sig - 1) % 32));
+	else
+		(void)__wasi_proc_signal((__wasi_pid_t)registrant, (__wasi_signal_t)sig);
 	return 1;
 }
 
@@ -2926,6 +2981,7 @@ hidden void __fbx_sig_vfork_begin(void *block)
 	struct pthread *self = __pthread_self();
 	if (self) memcpy(u->blocked, self->blocked_sigmask, sizeof u->blocked);
 	u->handler_frames = __fbx_handler_frame_count;
+	u->abort_final_tid = __fbx_abort_final_tid;
 	/* firebox#47K -- from here this thread's pending set is the child's,
 	 * empty (the block is zeroed), and the parent's is out of its reach
 	 * (fbx_vfork_pending.h). Should the host refuse the vfork, end() below
@@ -2967,6 +3023,13 @@ hidden void *__fbx_sig_vfork_end(void)
 	/* A child that died of a default action (abort() included) declared it
 	 * here; that was the child's death, not the parent's. */
 	a_store(&__fbx_terminating_sig, u->terminating_sig);
+	/* And its abort() marked this thread as inside abort()'s final raise.
+	 * Only this thread's mark: another thread's is its own abort(). */
+	{
+		struct pthread *self = __pthread_self();
+		if (self && __fbx_abort_final_tid == self->tid)
+			__fbx_abort_final_tid = u->abort_final_tid;
+	}
 	/* A child that died inside a handler (its own dispatch of one it
 	 * inherited) never left it: the dispatcher's records of that handler,
 	 * the recursion guard among them, are this thread's and would pend

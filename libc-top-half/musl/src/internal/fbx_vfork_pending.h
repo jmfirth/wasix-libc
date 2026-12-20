@@ -55,5 +55,10 @@ hidden __wasi_tid_t __fbx_self_delivery_tid(void);
 hidden int __fbx_vfork_tkill_lender(int sig);
 hidden void *__fbx_vfork_window_shut(void);
 hidden void __fbx_vfork_window_open(void *window);
+/* A process-directed signal for a process this vfork child borrows from. */
+hidden int __fbx_vfork_notify_lender(pid_t registrant, int sig, union sigval value, int code);
+
+/* abort.c's re-entry marker, which a vfork child's abort() leaves set. */
+extern hidden volatile int __fbx_abort_final_tid;
 
 #endif
