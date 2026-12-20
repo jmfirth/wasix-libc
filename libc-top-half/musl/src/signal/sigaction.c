@@ -17,12 +17,13 @@
 #ifndef __wasilibc_unmodified_upstream
 #include "atomic.h"
 #include "firebox_altstack.h"  /* firebox#9PX — per-thread alt-stack TLS state */
+/* firebox#47K — the vfork child's pending set; both families use it. */
+#include "fbx_vfork_pending.h"
 #endif
 #ifdef __linux__
 /* The contract's shapes, so a definition here that drifts from it is a
  * conflicting-types error. */
 #include "fbx_host_contract.h"
-#include "fbx_vfork_pending.h"
 /* firebox#HJK — the host end of __fbx_sigchld_action_changed (group 2). */
 #ifdef __wasm64__
 #define __FBX_HOST_MODULE "wasix_64v1"
