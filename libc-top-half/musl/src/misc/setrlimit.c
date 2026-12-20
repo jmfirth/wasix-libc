@@ -90,6 +90,8 @@ struct rlimit_vfork_undo {
 	unsigned dirty;
 	unsigned set_mask;
 	struct rlimit lim[RLIM_NLIMITS];
+	// The bracket this one was opened inside: a vfork child that vforks.
+	struct rlimit_vfork_undo *outer;
 };
 static __FBX_THREAD_LOCAL struct rlimit_vfork_undo *rlimit_undo;
 
@@ -254,7 +256,9 @@ hidden size_t __fbx_rlimit_vfork_size(void)
 
 hidden void __fbx_rlimit_vfork_begin(void *block)
 {
-	rlimit_undo = block;
+	struct rlimit_vfork_undo *undo = block;
+	undo->outer = rlimit_undo;
+	rlimit_undo = undo;
 }
 
 hidden void __fbx_rlimit_vfork_end(void)
@@ -271,6 +275,8 @@ hidden void __fbx_rlimit_vfork_end(void)
 	if (undo->dirty & ((1u << RLIMIT_DATA) | (1u << RLIMIT_AS)))
 		apply_memory_rlimits();
 	UNLOCK(rlimit_lock);
+	// A vfork child's own bracket closing: its parent's is open again.
+	rlimit_undo = undo->outer;
 }
 #endif
 

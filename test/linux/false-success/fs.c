@@ -1083,6 +1083,84 @@ static int row_at_empty_path_host(const char *dir)
 	return r1 == 0 && r2 == 0;
 }
 
+/* firebox#47K: a vfork child is a new task. A signal that pends on it (sent
+ * while blocked) is the child's and ends with it; the parent's pending set is
+ * what it was. The pending set is libc memory the child shares, and the
+ * parent used to read the child's SIGUSR1 pending after it had exited. A
+ * signal pending on the PARENT before the vfork is still pending after. */
+static int row_vfork_child_pending(void)
+{
+	sigset_t set, old, pend;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	sigaddset(&set, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &set, &old);
+	kill(getpid(), SIGUSR2); /* the parent's own, pending across the window */
+	int st = -1;
+	pid_t p = vfork();
+	if (p == 0) {
+		sigset_t cp;
+		sigpending(&cp);
+		/* The child starts with nothing pending (clone(2)). */
+		if (sigismember(&cp, SIGUSR2)) _exit(21);
+		kill(getpid(), SIGUSR1);
+		_exit(0);
+	}
+	if (p < 0) { WHY("vfork: %s", strerror(errno)); sigprocmask(SIG_SETMASK, &old, 0); return 0; }
+	waitpid(p, &st, 0);
+	sigpending(&pend);
+	int usr1 = sigismember(&pend, SIGUSR1), usr2 = sigismember(&pend, SIGUSR2);
+	/* Take the parent's SIGUSR2 without running a default action. */
+	int got = 0;
+	sigset_t only2;
+	sigemptyset(&only2);
+	sigaddset(&only2, SIGUSR2);
+	if (usr2) sigwait(&only2, &got);
+	signal(SIGUSR1, SIG_IGN);
+	sigprocmask(SIG_SETMASK, &old, 0);
+	signal(SIGUSR1, SIG_DFL);
+	WHY("child status %x (want 0); parent pending: child's SIGUSR1 %d (want 0), its own SIGUSR2 %d (want 1)",
+	    st, usr1, usr2);
+	return st == 0 && usr1 == 0 && usr2 == 1;
+}
+
+/* firebox#47K: a vfork child may itself vfork (it is an ordinary task). The
+ * host used to refuse the second one, ENOTSUP. */
+static int row_vfork_nested(void)
+{
+	int st = -1;
+	pid_t p = vfork();
+	if (p == 0) {
+		int st2 = -1;
+		pid_t q = vfork();
+		if (q == 0) _exit(3);
+		if (q < 0) _exit(100);
+		waitpid(q, &st2, 0);
+		_exit(WIFEXITED(st2) ? WEXITSTATUS(st2) + 10 : 99);
+	}
+	if (p < 0) { WHY("vfork: %s", strerror(errno)); return 0; }
+	waitpid(p, &st, 0);
+	WHY("child status %x (want exit 13)", st);
+	return WIFEXITED(st) && WEXITSTATUS(st) == 13;
+}
+
+/* firebox#F8F, #TB5: a vfork child that dies before _exit or exec (a signal's
+ * default action here) is a dead child and nothing more: the parent returns
+ * from vfork() and reaps the signal. The parent used to end with it. */
+static int row_vfork_child_death(void)
+{
+	int st = -1;
+	pid_t p = vfork();
+	if (p == 0) {
+		kill(getpid(), SIGTERM);
+		_exit(0);
+	}
+	if (p < 0) { WHY("vfork: %s", strerror(errno)); return 0; }
+	waitpid(p, &st, 0);
+	WHY("child status %x (want killed by SIGTERM)", st);
+	return WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM;
+}
+
 static void on_alarm(int sig) { (void)sig; }
 
 int main(int argc, char **argv)
@@ -1118,6 +1196,9 @@ int main(int argc, char **argv)
 	ROW("mknodat_at_fdcwd", row_mknodat_cwd(dir));
 	ROW("vfork_exit_exec", row_vfork(argv[0]));
 	ROW("vfork_child_state", row_vfork_child_state(dir, argv[0]));
+	ROW("vfork_child_pending", row_vfork_child_pending());
+	ROW("vfork_nested", row_vfork_nested());
+	ROW("vfork_child_death", row_vfork_child_death());
 	ROW("cmsg_layout", row_cmsg_layout());
 	ROW("scm_rights_stream", row_scm_rights(dir, SOCK_STREAM));
 	ROW("scm_rights_dgram", row_scm_rights(dir, SOCK_DGRAM));

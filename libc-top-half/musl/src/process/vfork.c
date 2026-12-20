@@ -96,11 +96,11 @@ __attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __
 
 #define FBX_VFORK_ALIGN(n) (((n) + 15) & ~(size_t)15)
 
-// Non-null while this thread is a vfork child: the open bracket's record. A
-// child that calls vfork() again opens no second bracket over it (the host
-// refuses a nested vfork, and the outer record must survive that refusal).
-static __FBX_THREAD_LOCAL void *__vfork_record;
-
+// firebox#47K: a vfork child may itself vfork, as on Linux, so brackets nest:
+// each vfork() opens its own over whatever is open, each owner's record names
+// the one it was opened inside, and the parent's resume closes the innermost.
+// The grandchild's changes are then undone for the child exactly as the
+// child's are for the parent.
 static int fbx_vfork_begin(void) {
   size_t sig = FBX_VFORK_ALIGN(__fbx_sig_vfork_size());
   size_t rl = __fbx_rlimit_vfork_size ? __fbx_rlimit_vfork_size() : 0;
@@ -110,14 +110,12 @@ static int fbx_vfork_begin(void) {
   __fbx_sig_vfork_begin(block);
   if (rl)
     __fbx_rlimit_vfork_begin(block + sig);
-  __vfork_record = block;
   return 0;
 }
 
 // In the parent: after the child ended, or when the host refused the vfork
 // (the child then never ran and nothing is rewritten).
 static void fbx_vfork_end(void) {
-  __vfork_record = 0;
   if (__fbx_rlimit_vfork_end)
     __fbx_rlimit_vfork_end();
   if (__wasilibc_cwd_vfork_end)
@@ -125,20 +123,62 @@ static void fbx_vfork_end(void) {
   free(__fbx_sig_vfork_end());
 }
 
+#ifdef __linux__
+// firebox#F8F, #TB5: the parent's way back from a vfork is the HOST's.
+//
+// The setjmp form below leaves the parent's continuation in guest frames the
+// child runs on top of. The child reaches it only by calling _exit or exec;
+// a child that dies any other way (a fault, a signal's default action)
+// destroys it, and the parent could not be resumed: MEASURED, the parent
+// ended with the child (status 139 as the run's root, status 0 and no output
+// below it) where Linux's parent returns from vfork() and reaps WIFSIGNALED.
+//
+// proc_fork(copy_memory = 0) suspends the parent in the host instead, which
+// resumes it however the child ends. It returns twice in this frame: 0 pid in
+// the child, the child's pid in the parent. Every module of a linux-family
+// program can be suspended this way (the driver instruments them all), so
+// this is the family's vfork; the setjmp at the call site is then unused.
+// ENOTSUP means this program cannot be suspended in place (a frame that
+// cannot be unwound, an older host on a dynamic program) and is not a failed
+// vfork: the setjmp form below still answers.
+//
+// Returns 1 with *out set when the host answered, 0 to fall back.
+static int fbx_vfork_host_owned(pid_t *out) {
+  __wasi_pid_t pid = 0;
+  __wasi_errno_t err = __wasi_proc_fork(__WASI_BOOL_FALSE, &pid);
+  if (err == __WASI_ERRNO_NOTSUP)
+    return 0;
+  if (err != 0) {
+    fbx_vfork_end();
+    errno = __wasilibc_errno_from_wasi(err);
+    *out = (pid_t)-1;
+    return 1;
+  }
+  if (pid != 0)
+    // The parent, resumed by the host after the child ended.
+    fbx_vfork_end();
+  *out = (pid_t)pid;
+  return 1;
+}
+#endif
+
 pid_t __vfork_internal(int setjmp_result) {
   if (setjmp_result == 0) {
     // firebox#J13: open the bracket in the parent (see above).
-    int bracket = !__vfork_record;
-    if (bracket && fbx_vfork_begin() != 0) {
+    if (fbx_vfork_begin() != 0) {
       errno = ENOMEM;
       return (pid_t)-1;
     }
+#ifdef __linux__
+    pid_t host_owned;
+    if (fbx_vfork_host_owned(&host_owned))
+      return host_owned;
+#endif
     // Swaps our env with a shallow clone
     int ret = __wasi_proc_fork_env(&__child_pid);
     if (ret != 0) {
       // Fork failed
-      if (bracket)
-        fbx_vfork_end();
+      fbx_vfork_end();
       errno = __wasilibc_errno_from_wasi(ret);
       return (pid_t)-1;
     }

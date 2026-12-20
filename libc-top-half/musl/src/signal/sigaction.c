@@ -286,6 +286,14 @@ struct __fbx_sig_vfork_undo {
 	/* The vforking thread's mask: the child runs on this thread's struct
 	 * pthread, and its sigprocmask() is its own on Linux too. */
 	unsigned long blocked[_NSIG/(8*sizeof(long))];
+	/* firebox#47K -- the parent's pending signals; see
+	 * __fbx_sig_vfork_pending_save. */
+	int pending_process[(_NSIG + 31) / 32];
+	int pending_thread[(_NSIG + 31) / 32];
+	struct { int full; long long ent[3]; } pending_std[32];
+	struct { int head, count, held; } pending_rt[30];
+	/* The bracket this one was opened inside: a vfork child that vforks. */
+	struct __fbx_sig_vfork_undo *outer;
 };
 static __FBX_THREAD_LOCAL struct __fbx_sig_vfork_undo *__fbx_sig_undo;
 
@@ -768,6 +776,10 @@ struct __fbx_sigq {
 	volatile int lock[1];   /* futex lock, same discipline as __eintr_handler_lock */
 	int head;               /* index of the FIFO head */
 	int count;              /* live entries (0..__FBX_SIGQ_DEPTH) */
+	/* firebox#47K -- entries below `head` that belong to a suspended vfork
+	 * parent (__fbx_sig_vfork_pending_save): out of this process's queue,
+	 * and not to be overwritten by it. */
+	int held;
 	struct __fbx_sigq_ent ent[__FBX_SIGQ_DEPTH];
 };
 static struct __fbx_sigq __fbx_rtsigq[__FBX_RTSIG_N];
@@ -878,7 +890,7 @@ int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
 	struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
 	int rc = 0;
 	LOCK(q->lock);
-	if (q->count >= __FBX_SIGQ_DEPTH) {
+	if (q->count + q->held >= __FBX_SIGQ_DEPTH) {
 		rc = -1;
 	} else {
 		int tail = (q->head + q->count) % __FBX_SIGQ_DEPTH;
@@ -1002,6 +1014,7 @@ void __fbx_clear_pending_on_fork(void) {
 		__fbx_rtsigq[i].lock[0] = 0;
 		__fbx_rtsigq[i].head = 0;
 		__fbx_rtsigq[i].count = 0;
+		__fbx_rtsigq[i].held = 0;
 	}
 	/* firebox#SGV — and every standard signal's pending record. */
 	for (int i = 0; i < 32; i++) {
@@ -2765,6 +2778,84 @@ hidden size_t __fbx_sig_vfork_size(void)
 	return sizeof(struct __fbx_sig_vfork_undo);
 }
 
+/* firebox#47K -- a vfork child's pending signals are the CHILD's.
+ *
+ * Linux's vfork child is a new task: it starts with no signal pending, and a
+ * signal generated for it while blocked pends on it, never on its parent
+ * (MEASURED on Alpine: after a child's blocked kill(getpid(), SIGUSR1) the
+ * parent's sigpending() is empty). Here the pending set is this file's
+ * memory, which the child shares: the process's bits, the vforking thread's
+ * bits, and the siginfo records behind them. The dispositions above are
+ * copy-on-write because the child starts with the parent's; the pending set
+ * is the opposite, the child starts EMPTY, so the parent's is moved out for
+ * the window and what the child leaves pending at its end is dropped with it.
+ *
+ * The host does not write a suspended parent's signals here (it marks only
+ * the running process's set, wasmer publish_process_signal); they wait on the
+ * parent's own host threads and are routed when it resumes.
+ *
+ * An RT signal's queued records stay where they are in the ring: the ring's
+ * head is moved past them and `held` keeps the child's own records from
+ * wrapping onto them. Not thread-keyed, unlike the dispositions: a sibling
+ * thread of the parent that queues or accepts a signal during the window
+ * acts on the set the child sees. */
+_Static_assert(sizeof(struct __fbx_sigq_ent) <= sizeof(((struct __fbx_sig_vfork_undo *)0)->pending_std[0].ent),
+	"the vfork record holds a standard signal's whole siginfo record");
+_Static_assert(__FBX_RTSIG_N == 30, "the vfork record holds every RT ring's cursor");
+
+static void __fbx_sig_vfork_pending_save(struct __fbx_sig_vfork_undo *u)
+{
+	struct pthread *self = __pthread_self();
+	for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
+		u->pending_process[w] = a_swap((volatile int *)&__wasm_pending_sigs[w], 0);
+		if (self) u->pending_thread[w] = a_swap((volatile int *)&self->pending_sigs[w], 0);
+	}
+	for (int i = 0; i < 32; i++) {
+		struct __fbx_stdsigq *sq = &__fbx_stdsigq[i];
+		LOCK(sq->lock);
+		u->pending_std[i].full = sq->full;
+		memcpy(u->pending_std[i].ent, &sq->ent, sizeof sq->ent);
+		sq->full = 0;
+		UNLOCK(sq->lock);
+	}
+	for (int i = 0; i < __FBX_RTSIG_N; i++) {
+		struct __fbx_sigq *q = &__fbx_rtsigq[i];
+		LOCK(q->lock);
+		u->pending_rt[i].head = q->head;
+		u->pending_rt[i].count = q->count;
+		u->pending_rt[i].held = q->held;
+		q->head = (q->head + q->count) % __FBX_SIGQ_DEPTH;
+		q->held += q->count;
+		q->count = 0;
+		UNLOCK(q->lock);
+	}
+}
+
+/* The parent's resume. Called with every signal blocked. */
+static void __fbx_sig_vfork_pending_restore(struct __fbx_sig_vfork_undo *u)
+{
+	struct pthread *self = __pthread_self();
+	for (int i = 0; i < __FBX_RTSIG_N; i++) {
+		struct __fbx_sigq *q = &__fbx_rtsigq[i];
+		LOCK(q->lock);
+		q->head = u->pending_rt[i].head;
+		q->count = u->pending_rt[i].count;
+		q->held = u->pending_rt[i].held;
+		UNLOCK(q->lock);
+	}
+	for (int i = 0; i < 32; i++) {
+		struct __fbx_stdsigq *sq = &__fbx_stdsigq[i];
+		LOCK(sq->lock);
+		sq->full = u->pending_std[i].full;
+		memcpy(&sq->ent, u->pending_std[i].ent, sizeof sq->ent);
+		UNLOCK(sq->lock);
+	}
+	for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
+		a_store((volatile int *)&__wasm_pending_sigs[w], u->pending_process[w]);
+		if (self) a_store((volatile int *)&self->pending_sigs[w], u->pending_thread[w]);
+	}
+}
+
 hidden void __fbx_sig_vfork_begin(void *block)
 {
 	struct __fbx_sig_vfork_undo *u = block;
@@ -2772,6 +2863,11 @@ hidden void __fbx_sig_vfork_begin(void *block)
 	u->terminating_sig = __fbx_terminating_sig;
 	struct pthread *self = __pthread_self();
 	if (self) memcpy(u->blocked, self->blocked_sigmask, sizeof u->blocked);
+	unsigned long lock_mask[_NSIG/(8*sizeof(long))];
+	__block_all_sigs(lock_mask);
+	__fbx_sig_vfork_pending_save(u);
+	__restore_sigs(lock_mask);
+	u->outer = __fbx_sig_undo;
 	__fbx_sig_undo = u;
 }
 
@@ -2805,6 +2901,11 @@ hidden void *__fbx_sig_vfork_end(void)
 	/* A child that died of a default action (abort() included) declared it
 	 * here; that was the child's death, not the parent's. */
 	a_store(&__fbx_terminating_sig, u->terminating_sig);
+	/* firebox#47K -- the parent's pending signals back, the child's gone,
+	 * before the mask below lets one be delivered. */
+	__fbx_sig_vfork_pending_restore(u);
+	/* A vfork child's own bracket closing: its parent's is open again. */
+	__fbx_sig_undo = u->outer;
 	/* The parent's mask, not the child's that lock_mask captured. A signal
 	 * this unblocks is delivered at the parent's next drain point. */
 	__wasm_restore_handler_mask(u->blocked);
