@@ -7,6 +7,7 @@
 
 #ifndef __wasilibc_unmodified_upstream
 #include "pthread_impl.h"
+#include "fbx_vfork_pending.h"
 /* Process-wide pending bitmask (defined in sigaction.c). An int array
  * of (_NSIG+31)/32 words; bit (sig-1) set = sig pending.
  *
@@ -34,8 +35,8 @@ int sigpending(sigset_t *set)
 	for (int sig = 1; sig < _NSIG; sig++) {
 		int word = (sig - 1) / 32;
 		int bit = (sig - 1) % 32;
-		int own = self ? self->pending_sigs[word] : 0;
-		if ((own | __wasm_pending_sigs[word]) & (1 << bit)) {
+		int own = self ? (*__fbx_thread_pending(self, word)) : 0;
+		if ((own | (*__fbx_process_pending(word))) & (1 << bit)) {
 			sigaddset(set, sig);
 		}
 	}

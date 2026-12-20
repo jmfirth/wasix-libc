@@ -1,4 +1,5 @@
 #include "pthread_impl.h"
+#include "fbx_vfork_pending.h"
 #include "lock.h"
 #include <errno.h>
 #ifdef __wasilibc_unmodified_upstream
@@ -75,7 +76,7 @@ int pthread_kill(pthread_t t, int sig)
 		int bit  = 1 << ((sig - 1) % 32);
 		/* firebox#C3E — the TARGET's own set only: pthread_kill is
 		 * thread-directed, never pending for the process. */
-		a_or((volatile int *)&t->pending_sigs[word], bit);
+		a_or(__fbx_thread_pending(t, word), bit);
 	}
 	int r = __wasi_thread_signal(t->tid, (__wasi_signal_t)sig);
 	__restore_sigs(&set);

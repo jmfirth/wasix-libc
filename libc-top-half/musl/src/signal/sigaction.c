@@ -22,6 +22,7 @@
 /* The contract's shapes, so a definition here that drifts from it is a
  * conflicting-types error. */
 #include "fbx_host_contract.h"
+#include "fbx_vfork_pending.h"
 /* firebox#HJK — the host end of __fbx_sigchld_action_changed (group 2). */
 #ifdef __wasm64__
 #define __FBX_HOST_MODULE "wasix_64v1"
@@ -286,16 +287,24 @@ struct __fbx_sig_vfork_undo {
 	/* The vforking thread's mask: the child runs on this thread's struct
 	 * pthread, and its sigprocmask() is its own on Linux too. */
 	unsigned long blocked[_NSIG/(8*sizeof(long))];
-	/* firebox#47K -- the parent's pending signals; see
-	 * __fbx_sig_vfork_pending_save. */
-	int pending_process[(_NSIG + 31) / 32];
-	int pending_thread[(_NSIG + 31) / 32];
-	struct { int full; long long ent[3]; } pending_std[32];
-	struct { int head, count, held; } pending_rt[30];
+	/* The vforking thread's handler records (__fbx_handler_frames) at the
+	 * vfork: a child that dies inside a handler leaves its own above them. */
+	int handler_frames;
+	/* firebox#47K -- the child's pending set (struct __fbx_vfork_pend, which
+	 * follows this record in the block), and the one it replaced. */
+	struct __fbx_vfork_pend *pend, *pend_outer;
 	/* The bracket this one was opened inside: a vfork child that vforks. */
 	struct __fbx_sig_vfork_undo *outer;
 };
 static __FBX_THREAD_LOCAL struct __fbx_sig_vfork_undo *__fbx_sig_undo;
+/* firebox#47K -- non-null exactly while this thread is a vfork child: its
+ * pending set (see fbx_vfork_pending.h). The words are the record's first
+ * member. */
+static __FBX_THREAD_LOCAL struct __fbx_vfork_pend *__fbx_vfork_pend;
+hidden volatile int *__fbx_vfork_pending_words(void)
+{
+	return (volatile int *)__fbx_vfork_pend;
+}
 
 static void __fbx_replace_action_locked(int sig, const struct k_sigaction *ksa,
 	unsigned long user_flags)
@@ -776,10 +785,6 @@ struct __fbx_sigq {
 	volatile int lock[1];   /* futex lock, same discipline as __eintr_handler_lock */
 	int head;               /* index of the FIFO head */
 	int count;              /* live entries (0..__FBX_SIGQ_DEPTH) */
-	/* firebox#47K -- entries below `head` that belong to a suspended vfork
-	 * parent (__fbx_sig_vfork_pending_save): out of this process's queue,
-	 * and not to be overwritten by it. */
-	int held;
 	struct __fbx_sigq_ent ent[__FBX_SIGQ_DEPTH];
 };
 static struct __fbx_sigq __fbx_rtsigq[__FBX_RTSIG_N];
@@ -813,6 +818,25 @@ struct __fbx_stdsigq {
 };
 static struct __fbx_stdsigq __fbx_stdsigq[32];
 
+/* firebox#47K -- a vfork child's pending set (fbx_vfork_pending.h): its
+ * pending words, and the siginfo records behind them, which for the process
+ * are the two tables above. The child has one thread and signals reach a
+ * guest only at its host calls, so no lock.
+ *
+ * One queue for every realtime signal, in arrival order; a signal's records
+ * are taken oldest first. Its depth is POSIX's floor for the whole process
+ * (_POSIX_SIGQUEUE_MAX, what sysconf(_SC_SIGQUEUE_MAX) reports); past it
+ * sigqueue() fails EAGAIN, as past the tables' depth. The parent's tables are
+ * not used: its other threads queue into them through the window. */
+#define __FBX_VFORK_SIGQ 32
+struct __fbx_vfork_pend {
+	volatile int words[(_NSIG + 31) / 32];
+	unsigned std_full;
+	struct __fbx_sigq_ent std[32];
+	int rt_count;
+	struct { int sig; struct __fbx_sigq_ent ent; } rt[__FBX_VFORK_SIGQ];
+};
+
 static inline int __fbx_sig_is_rt(int sig) {
 	return sig >= __FBX_RTSIG_MIN && sig <= __FBX_RTSIG_MAX;
 }
@@ -832,6 +856,13 @@ static inline int __fbx_std_code_kept(int code) {
 }
 
 static int __fbx_stdsigq_take(int sig, struct __fbx_sigq_ent *out) {
+	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+	if (vp) {
+		if (!(vp->std_full & 1u << sig)) return 0;
+		if (out) *out = vp->std[sig];
+		vp->std_full &= ~(1u << sig);
+		return 1;
+	}
 	struct __fbx_stdsigq *q = &__fbx_stdsigq[sig];
 	int got = 0;
 	if (!q->full) return 0;
@@ -871,6 +902,24 @@ int __fbx_rtsigq_push(int sig, union sigval value, int code,
 /* firebox#SGV — __fbx_rtsigq_push carrying the generating timer (SI_TIMER). */
 int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
                             pid_t pid, uid_t uid, int timer) {
+	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+	if (vp) {
+		struct __fbx_sigq_ent e = { .value = value, .code = code, .pid = pid,
+		                            .uid = uid, .timer = timer };
+		if (__fbx_sig_is_std(sig)) {
+			if (__fbx_std_code_kept(code) && !(vp->std_full & 1u << sig)) {
+				vp->std[sig] = e;
+				vp->std_full |= 1u << sig;
+			}
+			return 0;
+		}
+		if (!__fbx_sig_is_rt(sig)) return 0;
+		if (vp->rt_count >= __FBX_VFORK_SIGQ) return -1;
+		vp->rt[vp->rt_count].sig = sig;
+		vp->rt[vp->rt_count].ent = e;
+		vp->rt_count++;
+		return 0;
+	}
 	if (__fbx_sig_is_std(sig)) {
 		if (!__fbx_std_code_kept(code)) return 0;
 		struct __fbx_stdsigq *sq = &__fbx_stdsigq[sig];
@@ -890,7 +939,7 @@ int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
 	struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
 	int rc = 0;
 	LOCK(q->lock);
-	if (q->count + q->held >= __FBX_SIGQ_DEPTH) {
+	if (q->count >= __FBX_SIGQ_DEPTH) {
 		rc = -1;
 	} else {
 		int tail = (q->head + q->count) % __FBX_SIGQ_DEPTH;
@@ -919,6 +968,16 @@ int __fbx_rtsigq_pop_si(int sig, siginfo_t *si) {
 	int got = 0;
 	if (__fbx_sig_is_std(sig)) {
 		got = __fbx_stdsigq_take(sig, &e);
+	} else if (__fbx_sig_is_rt(sig) && __fbx_vfork_pend) {
+		struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+		for (int i = 0; i < vp->rt_count; i++) {
+			if (vp->rt[i].sig != sig) continue;
+			e = vp->rt[i].ent;
+			vp->rt_count--;
+			for (; i < vp->rt_count; i++) vp->rt[i] = vp->rt[i + 1];
+			got = 1;
+			break;
+		}
 	} else if (__fbx_sig_is_rt(sig)) {
 		struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
 		LOCK(q->lock);
@@ -948,6 +1007,12 @@ int __fbx_rtsigq_pop_si(int sig, siginfo_t *si) {
 /* Live queued-record count for RT signal `sig` (0 for a non-RT signal). */
 int __fbx_rtsigq_count(int sig) {
 	if (!__fbx_sig_is_rt(sig)) return 0;
+	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+	if (vp) {
+		int n = 0;
+		for (int i = 0; i < vp->rt_count; i++) n += vp->rt[i].sig == sig;
+		return n;
+	}
 	struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
 	int c;
 	LOCK(q->lock);
@@ -977,7 +1042,7 @@ void __fbx_rtsig_repend(int sig) {
 	struct pthread *self = __pthread_self();
 	int word = (sig - 1) / 32;
 	int bit  = 1 << ((sig - 1) % 32);
-	if (self) a_or((volatile int *)&self->pending_sigs[word], bit);
+	if (self) a_or(__fbx_thread_pending(self, word), bit);
 }
 
 /* firebox#VYD — is a real USER handler installed for `sig` (as opposed to
@@ -1014,7 +1079,6 @@ void __fbx_clear_pending_on_fork(void) {
 		__fbx_rtsigq[i].lock[0] = 0;
 		__fbx_rtsigq[i].head = 0;
 		__fbx_rtsigq[i].count = 0;
-		__fbx_rtsigq[i].held = 0;
 	}
 	/* firebox#SGV — and every standard signal's pending record. */
 	for (int i = 0; i < 32; i++) {
@@ -1426,7 +1490,7 @@ static inline void __wasm_pend_signal(int sig) {
 	if (!self) return;
 	int word = (sig - 1) / 32;
 	int bit = (sig - 1) % 32;
-	a_or((volatile int *)&self->pending_sigs[word], 1 << bit);
+	a_or(__fbx_thread_pending(self, word), 1 << bit);
 	/* firebox#C3E — and ONLY there. This pend belongs to THIS thread: it is a
 	 * thread-directed instance (raise, pthread_kill, a timer's directed
 	 * expiry, an in-handler or inline-window deferral), the kernel's
@@ -1485,7 +1549,7 @@ static inline void __wasm_pend_signal_selfonly(int sig) {
 	if (!self) return;
 	int word = (sig - 1) / 32;
 	int bit = (sig - 1) % 32;
-	a_or((volatile int *)&self->pending_sigs[word], 1 << bit);
+	a_or(__fbx_thread_pending(self, word), 1 << bit);
 	a_inc(&self->sigsuspend_tick);
 	__wake(&self->sigsuspend_tick, 1, 1);
 }
@@ -1604,7 +1668,7 @@ static int __wasm_drain_pending_pass(struct pthread *self) {
 		 * no copy at all. MEASURED (LH2 kwaith `nonholder`, every thread
 		 * blocks, kill(getpid()), a NEW thread sigwaits): main still read it
 		 * pending and its unblock ran the handler a second time; Linux 0. */
-		int bits = self->pending_sigs[word] | __wasm_pending_sigs[word];
+		int bits = (*__fbx_thread_pending(self, word)) | (*__fbx_process_pending(word));
 		while (bits) {
 			int bit = a_ctz_32((uint32_t)bits);
 			bits &= ~(1 << bit);
@@ -1620,8 +1684,8 @@ static int __wasm_drain_pending_pass(struct pthread *self) {
 			 * task->pending before shared_pending. Each set holds its own
 			 * instance, so neither claim touches the other set. */
 			if (!__fbx_claim_pending_bit(
-			        (volatile int *)&self->pending_sigs[word], 1 << bit) &&
-			    !__fbx_claim_pending_bit(&__wasm_pending_sigs[word], 1 << bit))
+			        __fbx_thread_pending(self, word), 1 << bit) &&
+			    !__fbx_claim_pending_bit(__fbx_process_pending(word), 1 << bit))
 				continue;
 			if (sig >= 1 && sig < _NSIG) {
 				delivered = 1;
@@ -1671,7 +1735,7 @@ static void __fbx_stack_pending_handlers(int current)
 		if (sig == current || sig-32U < 3) continue;
 		int word = (sig-1)/32;
 		int bit = 1U << ((sig-1)%32);
-		if (!((self->pending_sigs[word] | __wasm_pending_sigs[word]) & bit)) continue;
+		if (!(((*__fbx_thread_pending(self, word)) | (*__fbx_process_pending(word))) & bit)) continue;
 		if (self->sigwait_set[word] & bit) continue;
 		if (__wasm_in_handler[sig] || __wasm_thread_sig_blocked(sig)) continue;
 		/* Only user handlers can be staged in guest code. Default actions
@@ -1679,8 +1743,8 @@ static void __fbx_stack_pending_handlers(int current)
 		if (!__fbx_handler_installed(sig)) continue;
 		/* firebox#KFC — own instance first, else the process's; see
 		 * __wasm_drain_pending_pass. */
-		if (!__fbx_claim_pending_bit(&self->pending_sigs[word], bit) &&
-		    !__fbx_claim_pending_bit(&__wasm_pending_sigs[word], bit))
+		if (!__fbx_claim_pending_bit(__fbx_thread_pending(self, word), bit) &&
+		    !__fbx_claim_pending_bit(__fbx_process_pending(word), bit))
 			continue;
 		__fbx_dispatch_signal(sig, 0, 0);
 	}
@@ -2373,7 +2437,7 @@ static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain) {
 	struct pthread *self = __pthread_self();
 	if (self && !from_drain) {
 		for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
-			if (self->pending_sigs[w] | __wasm_pending_sigs[w]) {
+			if ((*__fbx_thread_pending(self, w)) | (*__fbx_process_pending(w))) {
 				__wasm_drain_pending_sigs();
 				break;
 			}
@@ -2491,15 +2555,15 @@ static int __wasm_deliver_pending_inline_vote(void) {
 		if (s - 32U < 3) continue;
 		int word = (s - 1) / 32;
 		int bit = 1 << ((s - 1) % 32);
-		if (!((self->pending_sigs[word] | __wasm_pending_sigs[word]) & bit)) continue;
+		if (!(((*__fbx_thread_pending(self, word)) | (*__fbx_process_pending(word))) & bit)) continue;
 		if (self->sigwait_set[word] & bit) continue;
 		if (__wasm_in_handler[s] > 0) continue;
 		if (__wasm_thread_sig_blocked(s)) continue;
 		/* firebox#KFC — claim ONE instance: this thread's own, else the
 		 * process's (see __wasm_drain_pending_pass). Clearing both bits here
 		 * delivered two pending instances once. */
-		if (!__fbx_claim_pending_bit(&self->pending_sigs[word], bit) &&
-		    !__fbx_claim_pending_bit(&__wasm_pending_sigs[word], bit))
+		if (!__fbx_claim_pending_bit(__fbx_thread_pending(self, word), bit) &&
+		    !__fbx_claim_pending_bit(__fbx_process_pending(word), bit))
 			continue;
 		unsigned long lock_mask[_NSIG/(8*sizeof(long))];
 		__block_all_sigs(lock_mask);
@@ -2773,87 +2837,11 @@ void __wasm_signal_blocked(int sig) {
  * and on the parent's resume end() puts the parent's state back and returns
  * the block for vfork.c to free. A vfork that never started (the host refused
  * it) calls end() too; the child changed nothing, so nothing is rewritten. */
+void __fbx_sigjmp_unwind_handlers(int keep);
+
 hidden size_t __fbx_sig_vfork_size(void)
 {
-	return sizeof(struct __fbx_sig_vfork_undo);
-}
-
-/* firebox#47K -- a vfork child's pending signals are the CHILD's.
- *
- * Linux's vfork child is a new task: it starts with no signal pending, and a
- * signal generated for it while blocked pends on it, never on its parent
- * (MEASURED on Alpine: after a child's blocked kill(getpid(), SIGUSR1) the
- * parent's sigpending() is empty). Here the pending set is this file's
- * memory, which the child shares: the process's bits, the vforking thread's
- * bits, and the siginfo records behind them. The dispositions above are
- * copy-on-write because the child starts with the parent's; the pending set
- * is the opposite, the child starts EMPTY, so the parent's is moved out for
- * the window and what the child leaves pending at its end is dropped with it.
- *
- * The host does not write a suspended parent's signals here (it marks only
- * the running process's set, wasmer publish_process_signal); they wait on the
- * parent's own host threads and are routed when it resumes.
- *
- * An RT signal's queued records stay where they are in the ring: the ring's
- * head is moved past them and `held` keeps the child's own records from
- * wrapping onto them. Not thread-keyed, unlike the dispositions: a sibling
- * thread of the parent that queues or accepts a signal during the window
- * acts on the set the child sees. */
-_Static_assert(sizeof(struct __fbx_sigq_ent) <= sizeof(((struct __fbx_sig_vfork_undo *)0)->pending_std[0].ent),
-	"the vfork record holds a standard signal's whole siginfo record");
-_Static_assert(__FBX_RTSIG_N == 30, "the vfork record holds every RT ring's cursor");
-
-static void __fbx_sig_vfork_pending_save(struct __fbx_sig_vfork_undo *u)
-{
-	struct pthread *self = __pthread_self();
-	for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
-		u->pending_process[w] = a_swap((volatile int *)&__wasm_pending_sigs[w], 0);
-		if (self) u->pending_thread[w] = a_swap((volatile int *)&self->pending_sigs[w], 0);
-	}
-	for (int i = 0; i < 32; i++) {
-		struct __fbx_stdsigq *sq = &__fbx_stdsigq[i];
-		LOCK(sq->lock);
-		u->pending_std[i].full = sq->full;
-		memcpy(u->pending_std[i].ent, &sq->ent, sizeof sq->ent);
-		sq->full = 0;
-		UNLOCK(sq->lock);
-	}
-	for (int i = 0; i < __FBX_RTSIG_N; i++) {
-		struct __fbx_sigq *q = &__fbx_rtsigq[i];
-		LOCK(q->lock);
-		u->pending_rt[i].head = q->head;
-		u->pending_rt[i].count = q->count;
-		u->pending_rt[i].held = q->held;
-		q->head = (q->head + q->count) % __FBX_SIGQ_DEPTH;
-		q->held += q->count;
-		q->count = 0;
-		UNLOCK(q->lock);
-	}
-}
-
-/* The parent's resume. Called with every signal blocked. */
-static void __fbx_sig_vfork_pending_restore(struct __fbx_sig_vfork_undo *u)
-{
-	struct pthread *self = __pthread_self();
-	for (int i = 0; i < __FBX_RTSIG_N; i++) {
-		struct __fbx_sigq *q = &__fbx_rtsigq[i];
-		LOCK(q->lock);
-		q->head = u->pending_rt[i].head;
-		q->count = u->pending_rt[i].count;
-		q->held = u->pending_rt[i].held;
-		UNLOCK(q->lock);
-	}
-	for (int i = 0; i < 32; i++) {
-		struct __fbx_stdsigq *sq = &__fbx_stdsigq[i];
-		LOCK(sq->lock);
-		sq->full = u->pending_std[i].full;
-		memcpy(&sq->ent, u->pending_std[i].ent, sizeof sq->ent);
-		UNLOCK(sq->lock);
-	}
-	for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
-		a_store((volatile int *)&__wasm_pending_sigs[w], u->pending_process[w]);
-		if (self) a_store((volatile int *)&self->pending_sigs[w], u->pending_thread[w]);
-	}
+	return sizeof(struct __fbx_sig_vfork_undo) + sizeof(struct __fbx_vfork_pend);
 }
 
 hidden void __fbx_sig_vfork_begin(void *block)
@@ -2863,10 +2851,14 @@ hidden void __fbx_sig_vfork_begin(void *block)
 	u->terminating_sig = __fbx_terminating_sig;
 	struct pthread *self = __pthread_self();
 	if (self) memcpy(u->blocked, self->blocked_sigmask, sizeof u->blocked);
-	unsigned long lock_mask[_NSIG/(8*sizeof(long))];
-	__block_all_sigs(lock_mask);
-	__fbx_sig_vfork_pending_save(u);
-	__restore_sigs(lock_mask);
+	u->handler_frames = __fbx_handler_frame_count;
+	/* firebox#47K -- from here this thread's pending set is the child's,
+	 * empty (the block is zeroed), and the parent's is out of its reach
+	 * (fbx_vfork_pending.h). Should the host refuse the vfork, end() below
+	 * runs at once and nothing was pended in between: no host call is. */
+	u->pend = (struct __fbx_vfork_pend *)(u + 1);
+	u->pend_outer = __fbx_vfork_pend;
+	__fbx_vfork_pend = u->pend;
 	u->outer = __fbx_sig_undo;
 	__fbx_sig_undo = u;
 }
@@ -2901,11 +2893,17 @@ hidden void *__fbx_sig_vfork_end(void)
 	/* A child that died of a default action (abort() included) declared it
 	 * here; that was the child's death, not the parent's. */
 	a_store(&__fbx_terminating_sig, u->terminating_sig);
-	/* firebox#47K -- the parent's pending signals back, the child's gone,
-	 * before the mask below lets one be delivered. */
-	__fbx_sig_vfork_pending_restore(u);
+	/* firebox#47K -- what the child left pending went with the child; this
+	 * thread reads its own process's set again, which nobody moved. */
+	__fbx_vfork_pend = u->pend_outer;
 	/* A vfork child's own bracket closing: its parent's is open again. */
 	__fbx_sig_undo = u->outer;
+	/* A child that died inside a handler (its own dispatch of one it
+	 * inherited) never left it: the dispatcher's records of that handler,
+	 * the recursion guard among them, are this thread's and would pend
+	 * the parent's every later delivery of the signal. The parent is where
+	 * it was at vfork(); a longjmp out of those handlers undoes the same. */
+	__fbx_sigjmp_unwind_handlers(u->handler_frames);
 	/* The parent's mask, not the child's that lock_mask captured. A signal
 	 * this unblocks is delivered at the parent's next drain point. */
 	__wasm_restore_handler_mask(u->blocked);
@@ -3023,7 +3021,7 @@ int __libc_sigaction(int sig, const struct sigaction *restrict sa, struct sigact
 	struct pthread *self = __pthread_self();
 	if (self) {
 		for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
-			if (self->pending_sigs[w] | __wasm_pending_sigs[w]) {
+			if ((*__fbx_thread_pending(self, w)) | (*__fbx_process_pending(w))) {
 				__wasm_drain_pending_sigs();
 				break;
 			}
@@ -3374,7 +3372,7 @@ void __fbx_sigjmp_unwind_handlers(int keep) {
 	int has_pending = 0;
 	if (self) {
 		for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
-			if (self->pending_sigs[w] | __wasm_pending_sigs[w]) { has_pending = 1; break; }
+			if ((*__fbx_thread_pending(self, w)) | (*__fbx_process_pending(w))) { has_pending = 1; break; }
 		}
 	}
 	if (has_pending) __wasm_drain_pending_sigs();

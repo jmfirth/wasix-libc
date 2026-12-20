@@ -40,6 +40,7 @@ int sigtimedwait(const sigset_t *restrict mask, siginfo_t *restrict si, const st
 #else
 #include <wasi/api.h>
 #include "pthread_impl.h"
+#include "fbx_vfork_pending.h"
 #include "atomic.h"
 
 /* firebox#43B / S5 — faithful synchronous signal acceptance (sigtimedwait,
@@ -109,13 +110,13 @@ static int __sigtw_claim(const sigset_t *set, int *own)
 		int word = (sig - 1) / 32;
 		int bit  = 1 << ((sig - 1) % 32);
 		if (self) {
-			int prev = a_fetch_and((volatile int *)&self->pending_sigs[word], ~bit);
+			int prev = a_fetch_and(__fbx_thread_pending(self, word), ~bit);
 			if (prev & bit) {
 				*own = 1;
 				return sig;
 			}
 		}
-		int pprev = a_fetch_and(&__wasm_pending_sigs[word], ~bit);
+		int pprev = a_fetch_and(__fbx_process_pending(word), ~bit);
 		if (pprev & bit) return sig;
 	}
 	return 0;
@@ -130,8 +131,8 @@ static void __sigtw_repend(int sig, int own)
 	struct pthread *self = __pthread_self();
 	int word = (sig - 1) / 32;
 	int bit  = 1 << ((sig - 1) % 32);
-	if (own && self) a_or((volatile int *)&self->pending_sigs[word], bit);
-	else a_or(&__wasm_pending_sigs[word], bit);
+	if (own && self) a_or(__fbx_thread_pending(self, word), bit);
+	else a_or(__fbx_process_pending(word), bit);
 }
 
 /* __timedwait(addr, val, clk, abs_timeout|NULL, priv) — declared in

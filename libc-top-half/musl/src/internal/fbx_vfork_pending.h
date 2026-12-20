@@ -1,0 +1,52 @@
+#ifndef FBX_VFORK_PENDING_H
+#define FBX_VFORK_PENDING_H
+
+/* firebox#47K -- whose pending set a thread reads and writes.
+ *
+ * A vfork child is a new process with an empty pending set, but it runs in
+ * its parent's memory, on the vforking thread. The pending set is libc
+ * memory: the process's words (__wasm_pending_sigs), each thread's own
+ * (struct pthread pending_sigs) and the siginfo records behind them. The
+ * parent's other threads keep running through the window, and so does the
+ * host on the parent's behalf: a sibling's kill(getpid()) is pending for the
+ * PARENT, in the parent's words, and stays there.
+ *
+ * So those words are never the child's. While a thread is a vfork child its
+ * whole pending set (it has one thread, so the process's set and the thread's
+ * are one set) is a block of its own, which vfork() opens and closes with the
+ * rest of its bracket (signal/sigaction.c, __fbx_sig_vfork_begin), and every
+ * reader and writer of a pending word goes through the two accessors below.
+ * Nothing is moved out of the parent's set and nothing is put back, so there
+ * is no instant at which a sibling's signal can be overwritten, and no word
+ * in which a sibling could find the child's.
+ *
+ * The host's half: it does not write a pending bit into guest memory for a
+ * process inside a vfork window (wasmer state/env.rs, the three pend
+ * primitives); the signal reaches __wasm_signal, which pends it here.
+ */
+#include "pthread_impl.h"
+
+extern volatile int __wasm_pending_sigs[];
+
+/* The calling thread's vfork-child pending words, or 0 outside a window. */
+hidden volatile int *__fbx_vfork_pending_words(void);
+
+/* Word `w` of the pending set of the calling thread's PROCESS. */
+static inline volatile int *__fbx_process_pending(int w)
+{
+	volatile int *child = __fbx_vfork_pending_words();
+	return child ? child + w : &__wasm_pending_sigs[w];
+}
+
+/* Word `w` of thread `t`'s own pending set. Another thread's is always its
+ * struct pthread's: only the vforking thread itself is the child. */
+static inline volatile int *__fbx_thread_pending(struct pthread *t, int w)
+{
+	if (t == __pthread_self()) {
+		volatile int *child = __fbx_vfork_pending_words();
+		if (child) return child + w;
+	}
+	return (volatile int *)&t->pending_sigs[w];
+}
+
+#endif
