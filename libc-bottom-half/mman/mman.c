@@ -1329,37 +1329,136 @@ static int wasix_window_release(uintptr_t addr, size_t extent, uint64_t *release
     return 1;
 }
 
-// #3HP: munmap() of the window range [start, end). Every view with pages in it
-// loses them, in whatever order the program unmaps a view's parts: a view
-// inside the range goes, one that runs past either end is trimmed to the rest,
-// and one the range punches a hole into is split in two, as Linux splits a VMA.
-// (Two views of one file at overlapping offsets are the same addresses here,
-// so both lose the range.) A removed view's descriptor closes; the last view of
-// the file in this process ends its page-cache claim, and the last view of a
-// segment base releases the host mapping there. The host releases whole
-// segments only, so pages that a trimmed view no longer covers stay mapped: a
-// lost fault, never a lost store. Returns 0, or -1 with errno ENOMEM when a
-// split needs an entry the registry does not have (Linux's answer when a split
-// would exceed vm.max_map_count) or a descriptor it cannot get; the views are
-// then as they were, except those already handled.
+// #3HP: the end of window view `i`, saturated: a wasm32 view ending at 4 GiB
+// would wrap to zero. Caller holds g_window_lock.
+static uintptr_t wasix_window_end_locked(int i) {
+    uintptr_t e;
+    if (__builtin_add_overflow(g_window_maps[i].addr,
+                               wasix_posix_extent(g_window_maps[i].length), &e))
+        return UINTPTR_MAX;
+    return e;
+}
+
+// #3HP: the parts of one munmap() range already taken from some view, sorted
+// and merged. Every boundary is a view's or the range's, so the merged
+// intervals never outnumber the views plus one. Used under g_window_op_lock.
+static struct { uintptr_t a, b; } g_unmap_done[WASIX_MMAN_WINDOW_MAX + 2];
+static int g_unmap_done_n;
+
+static int wasix_unmap_done_meets(uintptr_t a, uintptr_t b) {
+    for (int k = 0; k < g_unmap_done_n; k++)
+        if (g_unmap_done[k].a < b && a < g_unmap_done[k].b) return 1;
+    return 0;
+}
+
+// The first part of [lo, hi) no view has given up yet, in [*a, *b).
+static int wasix_unmap_done_gap(uintptr_t lo, uintptr_t hi, uintptr_t *a, uintptr_t *b) {
+    uintptr_t cur = lo;
+    for (int k = 0; k < g_unmap_done_n && cur < hi; k++) {
+        if (g_unmap_done[k].b <= cur) continue;
+        if (g_unmap_done[k].a >= hi) break;
+        if (g_unmap_done[k].a > cur) {
+            *a = cur;
+            *b = g_unmap_done[k].a;
+            return 1;
+        }
+        cur = g_unmap_done[k].b;
+    }
+    if (cur >= hi) return 0;
+    *a = cur;
+    *b = hi;
+    return 1;
+}
+
+static int wasix_unmap_done_add(uintptr_t a, uintptr_t b) {
+    int k = 0;
+    while (k < g_unmap_done_n && g_unmap_done[k].b < a) k++;
+    int m = k;
+    while (m < g_unmap_done_n && g_unmap_done[m].a <= b) {
+        if (g_unmap_done[m].a < a) a = g_unmap_done[m].a;
+        if (g_unmap_done[m].b > b) b = g_unmap_done[m].b;
+        m++;
+    }
+    // Entries [k, m) merge into one at k.
+    if (m == k) {
+        if (g_unmap_done_n == (int)(sizeof g_unmap_done / sizeof g_unmap_done[0])) return 0;
+        memmove(&g_unmap_done[k + 1], &g_unmap_done[k],
+                (size_t)(g_unmap_done_n - k) * sizeof g_unmap_done[0]);
+        g_unmap_done_n++;
+    } else if (m > k + 1) {
+        memmove(&g_unmap_done[k + 1], &g_unmap_done[m],
+                (size_t)(g_unmap_done_n - m) * sizeof g_unmap_done[0]);
+        g_unmap_done_n -= m - k - 1;
+    }
+    g_unmap_done[k].a = a;
+    g_unmap_done[k].b = b;
+    return 1;
+}
+
+// #3HP: munmap() of the window range [start, end). Two views of one file at
+// overlapping offsets are the same addresses here, where on Linux they are two
+// mappings at two addresses, each with its own lifetime (a second sem_open() of
+// one semaphore; mremap() of an interior view, whose new view is made before
+// the old one goes). So the range is taken from ONE layer of views: each of its
+// pages leaves at most one view, and every other view keeps it. A view equal
+// to the range goes first, then the largest views inside it, then whatever part
+// of the range is left is cut from the views that hold it: a view loses that
+// part from its head or tail, or is split in two around a hole, as Linux splits
+// a VMA, in whatever order the program unmaps a view's parts. A removed view's
+// descriptor closes; the last view of the file in this process ends its
+// page-cache claim, and the last view of a segment base releases the host
+// mapping there. The host releases whole segments only, so pages that a trimmed
+// view no longer covers stay mapped: a lost fault, never a lost store. Returns
+// 0, or -1 with errno ENOMEM when a split needs an entry the registry does not
+// have (Linux's answer when a split would exceed vm.max_map_count) or a
+// descriptor it cannot get; the views are then as they were, except those
+// already handled.
 // Caller holds g_window_op_lock.
 static int wasix_window_unmap_range(uintptr_t start, uintptr_t end) {
+    g_unmap_done_n = 0;
     for (;;) {
         int fd = -1, host_cached = 0, still_mapped = 0, removed = 0, split = -1;
         uint64_t release_at = 0;
+        uintptr_t pa = 0, pb = 0;
         wasix_window_lock_acquire();
-        int i = 0;
-        for (; i < g_window_count; i++) {
-            const uintptr_t va = g_window_maps[i].addr;
-            if (va < end && start < va + wasix_posix_extent(g_window_maps[i].length)) break;
+        int i = -1;
+        if (g_unmap_done_n == 0)
+            for (int j = 0; j < g_window_count && i < 0; j++)
+                if (g_window_maps[j].addr == start && wasix_window_end_locked(j) == end) {
+                    i = j;
+                    pa = start;
+                    pb = end;
+                }
+        if (i < 0) {
+            uintptr_t best = 0;
+            for (int j = 0; j < g_window_count; j++) {
+                const uintptr_t va = g_window_maps[j].addr, ve = wasix_window_end_locked(j);
+                if (start <= va && ve <= end && ve - va > best &&
+                    !wasix_unmap_done_meets(va, ve)) {
+                    best = ve - va;
+                    i = j;
+                    pa = va;
+                    pb = ve;
+                }
+            }
         }
-        if (i == g_window_count) {
+        for (int j = 0; j < g_window_count && i < 0; j++) {
+            const uintptr_t va = g_window_maps[j].addr, ve = wasix_window_end_locked(j);
+            const uintptr_t lo = va > start ? va : start, hi = ve < end ? ve : end;
+            if (lo < hi && wasix_unmap_done_gap(lo, hi, &pa, &pb)) i = j;
+        }
+        if (i < 0) {
             wasix_window_lock_release();
             return 0;
         }
+        if (!wasix_unmap_done_add(pa, pb)) {   // cannot happen: see g_unmap_done
+            wasix_window_lock_release();
+            errno = ENOMEM;
+            return -1;
+        }
         const uintptr_t va = g_window_maps[i].addr;
-        const uintptr_t ve = va + wasix_posix_extent(g_window_maps[i].length);
-        if (start <= va && ve <= end) {
+        const uintptr_t ve = wasix_window_end_locked(i);
+        if (pa <= va && ve <= pb) {
             removed = 1;
             fd = g_window_maps[i].fd;
             host_cached = g_window_maps[i].writeback == 2;
@@ -1374,13 +1473,13 @@ static int wasix_window_unmap_range(uintptr_t start, uintptr_t end) {
                     g_window_maps[j].ino == ino)
                     still_mapped = 1;
             }
-        } else if (start <= va) {
-            const size_t cut = (size_t)(end - va);
+        } else if (pa <= va) {
+            const size_t cut = (size_t)(pb - va);
             g_window_maps[i].addr += cut;
             g_window_maps[i].offset += (off_t)cut;
             g_window_maps[i].length -= cut;
-        } else if (ve <= end) {
-            g_window_maps[i].length = (size_t)(start - va);
+        } else if (ve <= pb) {
+            g_window_maps[i].length = (size_t)(pa - va);
         } else {
             split = i;
             fd = g_window_maps[i].fd;
@@ -1409,13 +1508,13 @@ static int wasix_window_unmap_range(uintptr_t start, uintptr_t end) {
             // Only this thread changes views of the window (g_window_op_lock),
             // so entry `split` is still the one found above.
             g_window_maps[g_window_count] = g_window_maps[split];
-            const size_t cut = (size_t)(end - va);
-            g_window_maps[g_window_count].addr = end;
+            const size_t cut = (size_t)(pb - va);
+            g_window_maps[g_window_count].addr = pb;
             g_window_maps[g_window_count].offset += (off_t)cut;
             g_window_maps[g_window_count].length -= cut;
             g_window_maps[g_window_count].fd = tail_fd;
             g_window_count++;
-            g_window_maps[split].length = (size_t)(start - va);
+            g_window_maps[split].length = (size_t)(pa - va);
             done = 1;
         }
         wasix_window_lock_release();
@@ -4541,7 +4640,25 @@ static int wasix_host_prot(int prot) {
     return host;
 }
 
+static int wasix_mprotect_impl(void *addr, size_t len, int prot);
+
+// #3HP: a window range is changed under g_window_op_lock, as maps and unmaps
+// of the window are. The protection a window view's host page takes depends on
+// its neighbours' views (the slack below), so a neighbour mapped while the
+// change is under way, after the slack was measured, would otherwise take the
+// protection meant for pages nobody mapped, and fault.
 int mprotect(void *addr, size_t len, int prot) {
+    if ((uintptr_t)addr < WASIX_SHM_WINDOW_BASE || wasix_copy_supported())
+        return wasix_mprotect_impl(addr, len, prot);
+    wasix_window_op_acquire();
+    const int r = wasix_mprotect_impl(addr, len, prot);
+    const int e = errno;
+    wasix_window_op_release();
+    errno = e;
+    return r;
+}
+
+static int wasix_mprotect_impl(void *addr, size_t len, int prot) {
     // musl rounds the start down and the end up to the page before the syscall
     // (src/mman/mprotect.c), so an unaligned address protects the page holding
     // it — the answer Alpine gives; glibc passes the address through and the
