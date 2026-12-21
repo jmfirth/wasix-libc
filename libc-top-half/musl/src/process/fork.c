@@ -169,10 +169,8 @@ pid_t fork(void)
  * MADV_WIPEONFORK page starts zero-filled, a MADV_DONTFORK page is not mapped.
  * The emulated-mman object keeps that per-page state and applies it here,
  * after fork()'s locks are released (it may munmap, which may free) and before
- * the atfork child handlers run. A program that never links mmap has no such
- * state, hence the weak default. */
-static void __fbx_no_mman_fork_child(void) { }
-weak_alias(__fbx_no_mman_fork_child, __wasix_mman_fork_child);
+ * the atfork child handlers run. */
+extern void __wasix_mman_fork_child(void);
 #endif
 
 pid_t _fork_internal(int copy_mem)

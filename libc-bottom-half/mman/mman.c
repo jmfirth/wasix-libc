@@ -3024,7 +3024,7 @@ static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot,
 // stdio or thread-list call; the only syscalls are fd_close and shm_file, which
 // take none), and _Fork takes these after every libc lock fork() holds (the
 // atfork locks, malloc, the thread list, aio, abort), so no order can invert.
-// _Fork.c holds the weak defaults used when this object is not linked.
+// Static links without this object use mman_fork_stubs.c (#2BB).
 // #3HP: a MAP_SHARED file mapping kept as this process's private copy (not in
 // the window, and not the browser's host-tracked copy).
 static int wasix_map_is_shared_file_copy(const struct map *m) {
