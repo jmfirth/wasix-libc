@@ -176,9 +176,27 @@ extern void __wasix_mman_fork_child(void);
 pid_t _fork_internal(int copy_mem)
 {
 	sigset_t set;
-	__fork_handler(-1);
 #ifdef __wasilibc_unmodified_upstream
+	__fork_handler(-1);
 	__block_app_sigs(&set);
+#else
+	/* firebox#2BB: a handler that calls fork must not run while this thread
+	 * holds fork's own locks, or its nested fork waits for them forever: the
+	 * atfork lock (__fork_handler, taken at -1 and held through the prepare
+	 * callbacks, _Fork and the parent or child callbacks), the libc locks
+	 * below and mman's. musl blocks application signals across the inner
+	 * part. Here _Fork's __restore_sigs would drain them before the outer
+	 * locks are released, and a mask also covering the callbacks would show
+	 * them a fully blocked mask and discard the changes they make to it.
+	 * The inline-delivery bracket defers delivery without touching the mask:
+	 * __wasm_signal pends, every drain (_Fork's restore, mman's unlocks, a
+	 * callback's own unblock) waits, and end() delivers under whatever mask
+	 * the callbacks left, once every lock is released. _Fork's
+	 * __restore_sigs still re-registers the child's signal callback. A
+	 * blocking call inside a callback that a signal interrupts returns EINTR
+	 * before that signal's handler has run. */
+	__wasm_inline_delivery_begin();
+	__fork_handler(-1);
 #endif
 	int need_locks = libc.need_locks > 0;
 	if (need_locks) {
@@ -221,6 +239,9 @@ pid_t _fork_internal(int copy_mem)
 	}
 #endif
 	__fork_handler(!ret);
+#ifndef __wasilibc_unmodified_upstream
+	__wasm_inline_delivery_end();
+#endif
 	if (ret<0) errno = errno_save;
 	return ret;
 }
