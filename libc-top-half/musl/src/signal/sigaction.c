@@ -268,9 +268,10 @@ volatile int __eintr_handler_lock[1];
  * back SIG_DFL in the parent, both families).
  *
  * The fix is copy-on-write, keyed on the thread: vfork() (process/vfork.c)
- * calls __fbx_sig_vfork_begin() in the parent before the host swaps in the
- * child, and the child runs on that same thread, so this thread's undo record
- * is non-null exactly while it is the vfork child. The first time the child
+ * fills a record in the parent (__fbx_sig_vfork_prepare) and the child, which
+ * runs on that same thread, puts it in force as its first act
+ * (__fbx_sig_vfork_enter), so this thread's undo record is non-null exactly
+ * while it is the vfork child. The first time the child
  * replaces a signal's action, the parent's action, flags and handler type are
  * saved; __fbx_sig_vfork_end(), on the parent's resume, puts back exactly the
  * signals the child touched. A sibling thread of the parent is not the child,
@@ -294,6 +295,14 @@ struct __fbx_sig_vfork_undo {
 	/* abort.c's re-entry marker at the vfork: the child's abort() sets it
 	 * to this thread's tid and does not live to clear it. */
 	int abort_final_tid;
+	/* firebox#3TX -- the vforking thread's inline-delivery depth
+	 * (__fbx_inline_delivery_depth): a child killed inside waitpid() never
+	 * closes the bracket it opened there, and a depth left above the
+	 * parent's turns off every later drain on this thread. MEASURED (static
+	 * wasm32 threads noneh, the child killed by SIGALRM in waitpid()): the
+	 * parent's blocked, raised, then unblocked SIGUSR1 never ran; Alpine
+	 * abbc135a7d39 runs it. */
+	int inline_delivery_depth;
 	/* firebox#47K -- the child's pending set (struct __fbx_vfork_pend, which
 	 * follows this record in the block), and the one it replaced. */
 	struct __fbx_vfork_pend *pend, *pend_outer;
@@ -2963,18 +2972,25 @@ void __wasm_signal_blocked(int sig) {
 /* firebox#J13 — the vfork bracket around a child's dispositions (see
  * __fbx_sig_undo). vfork.c owns the record's storage, so this file, which
  * every program links, does not pull in malloc: it asks the size, hands
- * begin() the zeroed block in the parent before the host swaps in the child,
- * and on the parent's resume end() puts the parent's state back and returns
- * the block for vfork.c to free. A vfork that never started (the host refused
- * it) calls end() too; the child changed nothing, so nothing is rewritten. */
-void __fbx_sigjmp_unwind_handlers(int keep);
+ * prepare() the zeroed block in the parent before the host is asked, the
+ * child calls enter() as its first act, and on the parent's resume leave()
+ * and end() put the parent's state back, after which vfork.c frees the block.
+ * A vfork that never started (the host refused it) never entered it.
+ *
+ * firebox#3TX — enter() and leave() are the bracket's two edges, and each is
+ * stores only: no host call and no loop, the two places the host delivers a
+ * signal (process/vfork.c says why). */
+static void __fbx_handler_frames_unwind(int keep, int rearm);
 
 hidden size_t __fbx_sig_vfork_size(void)
 {
 	return sizeof(struct __fbx_sig_vfork_undo) + sizeof(struct __fbx_vfork_pend);
 }
 
-hidden void __fbx_sig_vfork_begin(void *block)
+/* In the parent, before the host is asked: what the close puts back. A
+ * handler the host runs at proc_fork's entry is the parent's and returns with
+ * all of it as it was; one that leaves by siglongjmp leaves the record unused. */
+hidden void __fbx_sig_vfork_prepare(void *block)
 {
 	struct __fbx_sig_vfork_undo *u = block;
 	u->callback_registered = __eintr_callback_registered;
@@ -2983,25 +2999,86 @@ hidden void __fbx_sig_vfork_begin(void *block)
 	if (self) memcpy(u->blocked, self->blocked_sigmask, sizeof u->blocked);
 	u->handler_frames = __fbx_handler_frame_count;
 	u->abort_final_tid = __fbx_abort_final_tid;
-	/* firebox#47K -- from here this thread's pending set is the child's,
-	 * empty (the block is zeroed), and the parent's is out of its reach
-	 * (fbx_vfork_pending.h). Should the host refuse the vfork, end() below
-	 * runs at once and nothing was pended in between: no host call is. */
+	u->inline_delivery_depth = __fbx_inline_delivery_depth;
 	u->pend = (struct __fbx_vfork_pend *)(u + 1);
 	u->pend_outer = __fbx_vfork_pend;
-	__fbx_vfork_pend = u->pend;
 	u->outer = __fbx_sig_undo;
+}
+
+/* In the child, first: from here this thread's pending set is the child's,
+ * empty (the block is zeroed), and the parent's is out of its reach
+ * (firebox#47K, fbx_vfork_pending.h); its sigaction() changes are recorded. */
+hidden void __fbx_sig_vfork_enter(void *block)
+{
+	struct __fbx_sig_vfork_undo *u = block;
+	__fbx_vfork_pend = u->pend;
 	__fbx_sig_undo = u;
 }
 
-hidden void *__fbx_sig_vfork_end(void)
+/* firebox#3TX — in the parent, first, as vfork() returns the child's pid.
+ * Every signal is blocked on this thread and its pending set is the parent's
+ * again, before any delivery point: a signal that arrives during the rest of
+ * the close (__fbx_sig_vfork_end, whose locks are host calls) pends in the
+ * parent's own set, judged by nobody until the parent's dispositions and mask
+ * are back. The undo record is off too, so the rewrite is not itself
+ * recorded. Stores only: the mask is written word by word, not by a loop.
+ * `block` is the caller's record (0: whichever is open). Returns the record
+ * to close, or 0 if the caller's child never entered it: then the open record
+ * is not the caller's, and nothing is touched. */
+static void fbx_vfork_block_all(void)
+{
+	struct pthread *self = __pthread_self();
+	if (self) {
+		/* SIGKILL and SIGSTOP are never in a mask (firebox#H2F). */
+		const unsigned long all = -1UL;
+		const unsigned long word0 = all & ~(1UL << (SIGKILL - 1)) & ~(1UL << (SIGSTOP - 1));
+		_Static_assert(SIGKILL - 1 < 8 * sizeof(long) && SIGSTOP - 1 < 8 * sizeof(long),
+		               "SIGKILL and SIGSTOP are in the mask's first word");
+		_Static_assert(_NSIG / (8 * sizeof(long)) <= 4, "the mask is at most four words");
+		volatile unsigned long *m = self->blocked_sigmask;
+		m[0] = word0;
+		if (_NSIG / (8 * sizeof(long)) > 1) m[1] = all;
+		if (_NSIG / (8 * sizeof(long)) > 2) m[2] = all;
+		if (_NSIG / (8 * sizeof(long)) > 3) m[3] = all;
+	}
+}
+
+hidden void *__fbx_sig_vfork_leave(void *block)
 {
 	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
-	if (!u) return 0;
-	/* Off before the rewrite, so the rewrite is not itself recorded. */
+	if (!u || (block && block != u)) return 0;
+	fbx_vfork_block_all();
+	__fbx_vfork_pend = u->pend_outer;
 	__fbx_sig_undo = 0;
-	unsigned long lock_mask[_NSIG/(8*sizeof(long))];
-	__block_all_sigs(lock_mask);
+	return u;
+}
+
+/* firebox#3TX — in the parent, before leave(block): a record open INSIDE the
+ * caller's (`block` encloses it through `outer`) was entered by a vfork child
+ * of the caller's child, and stayed open because the caller's child was
+ * killed inside its own vfork() (A vforks B, B vforks C, C kills B): the host
+ * ended B as A's child, and its bracket for C never closed. Leaves the
+ * innermost such record, as leave() does, and returns it, for a close that
+ * restores what it recorded and resumes nobody (__fbx_sig_vfork_end with
+ * resume = 0); 0 when the open record is the caller's own, or not inside it. */
+hidden void *__fbx_sig_vfork_abandoned(void *block)
+{
+	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
+	if (!u || u == block) return 0;
+	struct __fbx_sig_vfork_undo *o = u->outer;
+	while (o && o != block) o = o->outer;
+	if (!o) return 0;
+	fbx_vfork_block_all();
+	__fbx_vfork_pend = u->pend_outer;
+	__fbx_sig_undo = 0;
+	return u;
+}
+
+/* The rest of the close, after __fbx_sig_vfork_leave, with every signal on
+ * this thread held pending in the parent's set. */
+hidden void __fbx_sig_vfork_end(void *block, int resume)
+{
+	struct __fbx_sig_vfork_undo *u = block;
 	LOCK(__eintr_handler_lock);
 	for (int sig = 1; sig < _NSIG; sig++) {
 		unsigned long bit = 1UL<<(sig-1)%(8*sizeof(long));
@@ -3035,22 +3112,26 @@ hidden void *__fbx_sig_vfork_end(void)
 	 * inherited) never left it: the dispatcher's records of that handler,
 	 * the recursion guard among them, are this thread's and would pend
 	 * the parent's every later delivery of the signal. The parent is where
-	 * it was at vfork(); a longjmp out of those handlers undoes the same.
-	 * While the set is still the child's: the records are the child's
-	 * dispatches, and what the unwind re-arms is the child's pending. */
-	__fbx_sigjmp_unwind_handlers(u->handler_frames);
-	/* firebox#47K -- what the child left pending went with the child; this
-	 * thread reads its own process's set again, which nobody moved. */
-	__fbx_vfork_pend = u->pend_outer;
+	 * it was at vfork(); a longjmp out of those handlers undoes the same,
+	 * except that nothing is re-armed: the records were the child's
+	 * dispatches, and the realtime instances they left queued were in the
+	 * child's set, which went with the child (firebox#47K). The parent's
+	 * set, current since leave(), is not touched. */
+	__fbx_handler_frames_unwind(u->handler_frames, 0);
+	__fbx_inline_delivery_depth = u->inline_delivery_depth;
 	/* A vfork child's own bracket closing: its parent's is open again. */
 	__fbx_sig_undo = u->outer;
-	/* The parent's mask, not the child's that lock_mask captured. A signal
-	 * this unblocks is delivered at the parent's next drain point. */
+	/* An abandoned record (__fbx_sig_vfork_abandoned): its parent is dead,
+	 * and its mask and pending set went with it. The enclosing close
+	 * restores and drains the live parent's. */
+	if (!resume) return;
+	/* The parent's mask, in place of leave()'s all-blocked one. What it
+	 * leaves open and is pending is delivered now, by the parent's own
+	 * dispositions: what arrived for this thread while the child ran or
+	 * while this closed, and what the child sent it by tid
+	 * (__fbx_vfork_tkill_lender), which nothing else will announce. */
 	__wasm_restore_handler_mask(u->blocked);
-	/* What the child sent this thread by tid (__fbx_vfork_tkill_lender) is
-	 * pending here and nothing else will announce it. */
 	__wasm_drain_pending_sigs();
-	return u;
 }
 #endif
 
@@ -3493,7 +3574,9 @@ void __wasi_init_signals() {
  * deliver whatever the abandoned handlers held pending: a signal that
  * arrived while one ran was pended behind its __wasm_in_handler guard, which
  * nothing else would ever look at again. */
-void __fbx_sigjmp_unwind_handlers(int keep) {
+/* Undo the records above depth `keep`; with `rearm`, re-pend the realtime
+ * instances each abandoned dispatch left queued. */
+static void __fbx_handler_frames_unwind(int keep, int rearm) {
 	int n = __fbx_handler_frame_count;
 	if (keep < 0) keep = 0;
 	if (n <= keep) return;
@@ -3508,10 +3591,16 @@ void __fbx_sigjmp_unwind_handlers(int keep) {
 		/* A jump may abandon an RT ring drain after consuming only its
 		 * first record. The remaining instances are still pending on Linux;
 		 * re-arm their bit so restoring the saved mask can deliver them. */
-		if (__fbx_rtsigq_count(f->sig) > 0)
+		if (rearm && __fbx_rtsigq_count(f->sig) > 0)
 			__fbx_rtsig_repend(f->sig);
 	}
 	__fbx_handler_frame_count = keep;
+}
+
+void __fbx_sigjmp_unwind_handlers(int keep) {
+	if (__fbx_handler_frame_count <= (keep < 0 ? 0 : keep)) return;
+	__fbx_handler_frames_unwind(keep, 1);
+	struct pthread *self = __pthread_self();
 	int has_pending = 0;
 	if (self) {
 		for (int w = 0; w < __WASM_PENDING_WORDS; w++) {
