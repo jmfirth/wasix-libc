@@ -152,6 +152,8 @@ static int wasix_copy_map(int fd, uintptr_t addr, size_t len, off_t offset, int 
     return -1;
 }
 
+static int wasix_fd_open_for_write(int fd);
+
 static int wasix_copy_file(int fd) {
     struct stat st;
     return wasix_copy_supported() && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
@@ -501,6 +503,10 @@ struct map {
     // copy that is not shared, so fork() refuses while one lives, as for
     // anon_shared (__wasix_mman_fork_lock).
     int fork_local;
+    // #3HP: a fork() copied this process while this mapping lived, so a copy of
+    // it is in another process, or this is that copy (set for both, before the
+    // fork). See `wasix_shared_copy_upgrade_refused`.
+    int forked;
     // firebox#7KH: file-local storage discriminator + double-unmap poison. Both
     // are at the END of the struct (dead_magic last) so a reservation free-list
     // node or dlfree bin-linkage overwrite of the payload start cannot reach
@@ -772,7 +778,8 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
 // growth / a tracked hole). Only an owned range is handed back to the hole list
 // on munmap — donating memory mman never owned would let the reservation
 // allocator hand out someone else's live bytes. `len` is page-rounded.
-// `wb_fd`/`wb_off` (firebox#MMP): for a writable MAP_SHARED file mapping, a dup of
+// `wb_fd`/`wb_off` (firebox#MMP): for a writable MAP_SHARED file mapping (#3HP:
+// or one that may become writable; see `wb_armed`), a dup of
 // its fd and the file offset of `addr`, so its stores reach the file at msync and
 // munmap — and when a later MAP_FIXED replaces it — as the private-copy path's
 // do. -1 for every other fixed mapping. Before this a MAP_FIXED|MAP_SHARED file
@@ -795,6 +802,12 @@ static struct {
     // `wb_off + (x - addr)`; -1 for every other kind.
     int kind;          // WASIX_VMA_*
     int src_fd;
+    // #3HP: `wb_fd` is also held for a read-only MAP_SHARED file mapping whose
+    // descriptor was open for writing, since mprotect() can make it writable;
+    // its stores are written back only once it has been writable (`wb_armed`),
+    // so a mapping never written does not write stale bytes over the file.
+    int wb_armed;
+    int forked;        // #3HP: as `struct map`'s
 } g_fixed_maps[WASIX_MMAN_FIXED_MAX];
 static int g_fixed_count;
 
@@ -1677,7 +1690,7 @@ static int wasix_fixed_writeback_locked(int i, uintptr_t s, uintptr_t e, int unm
     if (g_fixed_maps[i].host_copy)
         return wasix_copy_publish(s, e, unmap);
     const int fd = g_fixed_maps[i].wb_fd;
-    if (fd < 0) return 0;
+    if (fd < 0 || !g_fixed_maps[i].wb_armed) return 0;
     const uintptr_t fa = g_fixed_maps[i].addr;
     const off_t base = g_fixed_maps[i].wb_off;
     const size_t limit = wasix_file_writeback_extent(fd, base, g_fixed_maps[i].len);
@@ -1781,6 +1794,8 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
                     g_fixed_maps[g_fixed_count].prot = g_fixed_maps[i].prot;
                     g_fixed_maps[g_fixed_count].kind = g_fixed_maps[i].kind;
                     g_fixed_maps[g_fixed_count].src_fd = src_fd >= 0 ? tail_src : -1;
+                    g_fixed_maps[g_fixed_count].wb_armed = g_fixed_maps[i].wb_armed;
+                    g_fixed_maps[g_fixed_count].forked = g_fixed_maps[i].forked;
                     g_fixed_count++;
                 }
             }
@@ -1858,7 +1873,10 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     const int anon_shared = (flags & MAP_SHARED) != 0 &&
                             ((flags & MAP_ANON) != 0 || wasix_fd_is_dev_zero(fd));
     const int copy = (flags & MAP_SHARED) && !(flags & MAP_ANON) && wasix_copy_file(fd);
-    if ((flags & MAP_SHARED) && !(flags & MAP_ANON) && (prot & PROT_WRITE) && fd >= 0 &&
+    // #3HP: a read-only one keeps its descriptor too when that was open for
+    // writing (see `wb_armed`). Read before g_vma_lock: fcntl is a syscall.
+    if ((flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0 &&
+        ((prot & PROT_WRITE) || wasix_fd_open_for_write(fd)) &&
         (wb_fd = dup(fd)) < 0)
         return MAP_FAILED;
     // firebox#8PN: a MAP_PRIVATE file mapping keeps a dup of its fd too, so
@@ -1974,6 +1992,8 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
             : (flags & MAP_SHARED) ? WASIX_VMA_SHARED_FILE
             : private_file ? WASIX_VMA_PRIVATE_FILE : WASIX_VMA_ANON;
         g_fixed_maps[g_fixed_count - 1].src_fd = src_fd;
+        g_fixed_maps[g_fixed_count - 1].wb_armed = (prot & PROT_WRITE) != 0;
+        g_fixed_maps[g_fixed_count - 1].forked = 0;
     } else {
         if (wb_fd >= 0)
             (void)__wasi_fd_close((__wasi_fd_t)wb_fd);   // unreachable: refused above while the registry was full
@@ -2996,22 +3016,41 @@ static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot,
 // take none), and _Fork takes these after every libc lock fork() holds (the
 // atfork locks, malloc, the thread list, aio, abort), so no order can invert.
 // _Fork.c holds the weak defaults used when this object is not linked.
+// #3HP: a MAP_SHARED file mapping kept as this process's private copy (not in
+// the window, and not the browser's host-tracked copy).
+static int wasix_map_is_shared_file_copy(const struct map *m) {
+    return (m->flags & MAP_SHARED) && !(m->flags & MAP_ANON) && m->fd >= 0 && !m->host_copy &&
+           !m->anon_shared;
+}
+
 int __wasix_mman_fork_lock(void) {
     int refused = 0;
     wasix_window_op_acquire();
     wasix_vma_lock_acquire();
     wasix_res_lock_acquire();
     wasix_window_lock_acquire();
-    for (size_t i = 0; i < g_frag_count && !refused; i++)
-        refused = g_frags[i].hdr->anon_shared || g_frags[i].hdr->fork_local;
-    // #3HP: a writable MAP_SHARED file mapping at an ordinary (non-window)
-    // address is a process-local copy written back at msync and munmap: a
-    // child's stores would not reach the parent's copy (#3HP's own symptom),
-    // so fork() refuses while one lives, as for anon_shared above.
+    // #3HP: a MAP_SHARED file mapping that is a private copy here and has been
+    // writable (mprotect() can make a read-only one so) is written back at
+    // msync and munmap: a child's stores would not reach the parent's copy
+    // (#3HP's own symptom), so fork() refuses while one lives, as for
+    // anon_shared. One never writable forks, and both copies are marked so that
+    // neither can become writable afterwards (wasix_shared_copy_upgrade_refused).
+    for (size_t i = 0; i < g_frag_count && !refused; i++) {
+        const struct map *m = g_frags[i].hdr;
+        refused = m->anon_shared || m->fork_local ||
+                  (wasix_map_is_shared_file_copy(m) && (m->prot & PROT_WRITE));
+    }
     for (int i = 0; i < g_fixed_count && !refused; i++)
-        refused = g_fixed_maps[i].anon_shared || g_fixed_maps[i].wb_fd >= 0;
+        refused = g_fixed_maps[i].anon_shared ||
+                  (g_fixed_maps[i].wb_fd >= 0 && g_fixed_maps[i].wb_armed);
     for (int i = 0; i < g_window_count && !refused; i++)
         refused = g_window_maps[i].unshared;
+    if (!refused) {
+        for (size_t i = 0; i < g_frag_count; i++)
+            if (wasix_map_is_shared_file_copy(g_frags[i].hdr)) g_frags[i].hdr->forked = 1;
+        for (int i = 0; i < g_fixed_count; i++)
+            if (g_fixed_maps[i].wb_fd >= 0) g_fixed_maps[i].forked = 1;
+    }
     return refused;
 }
 
@@ -3455,6 +3494,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
     map->host_protected = 0;
     map->anon_shared = anon_shared;   // firebox#6RT: process-local, fork refuses
     map->fork_local = fork_local;     // #3HP: likewise
+    map->forked = 0;
     map->host_copy = 0;
     map->backing = reserve_backed ? WASIX_MMAN_BACKING_RESERVE
                                   : WASIX_MMAN_BACKING_DLMALLOC;
@@ -4642,6 +4682,29 @@ static int wasix_host_prot(int prot) {
 
 static int wasix_mprotect_impl(void *addr, size_t len, int prot);
 
+// #3HP: whether making [start, end) writable would make a private copy of a
+// MAP_SHARED file mapping writable after a fork() copied it. The copy in the
+// other process would not see this one's stores, nor this one the other's, so
+// the change is refused, ENOMEM (the answer when a protection change cannot be
+// recorded): the mappings stay as they are and nothing is lost. One already
+// writable at the fork made fork() refuse instead (__wasix_mman_fork_lock).
+// Caller holds g_vma_lock.
+static int wasix_shared_copy_upgrade_refused(uintptr_t start, uintptr_t end) {
+    for (size_t i = 0; i < g_frag_count; i++) {
+        const struct map *m = g_frags[i].hdr;
+        if (g_frags[i].start < end && start < g_frags[i].end && m->forked &&
+            wasix_map_is_shared_file_copy(m) && !(m->prot & PROT_WRITE))
+            return 1;
+    }
+    for (int i = 0; i < g_fixed_count; i++) {
+        const uintptr_t fa = g_fixed_maps[i].addr;
+        if (fa < end && start < fa + g_fixed_maps[i].len && g_fixed_maps[i].forked &&
+            g_fixed_maps[i].wb_fd >= 0 && !g_fixed_maps[i].wb_armed)
+            return 1;
+    }
+    return 0;
+}
+
 // #3HP: a window range is changed under g_window_op_lock, as maps and unmaps
 // of the window are. The protection a window view's host page takes depends on
 // its neighbours' views (the slack below), so a neighbour mapped while the
@@ -4801,6 +4864,11 @@ static int wasix_mprotect_impl(void *addr, size_t len, int prot) {
     struct { uintptr_t a, b; } slack[16];
     int nslack = 0;
     wasix_vma_lock_acquire();
+    if ((prot & PROT_WRITE) && wasix_shared_copy_upgrade_refused(start, end)) {
+        wasix_vma_lock_release();
+        errno = ENOMEM;
+        return -1;
+    }
     if (wasix_frags_split_at_locked(start) != 0 || wasix_frags_split_at_locked(end) != 0 ||
         wasix_fixed_split_at_locked(start) != 0 || wasix_fixed_split_at_locked(end) != 0) {
         wasix_vma_lock_release();
@@ -4828,6 +4896,7 @@ static int wasix_mprotect_impl(void *addr, size_t len, int prot) {
         const uintptr_t fb = fa + g_fixed_maps[i].len;
         if (!(fa < end && start < fb)) continue;
         g_fixed_maps[i].prot = (start <= fa && fb <= end) ? prot : -1;
+        if (prot & PROT_WRITE) g_fixed_maps[i].wb_armed = 1;   // #3HP: see `wb_armed`
     }
     wasix_vma_lock_release();
     if (in_window) {
