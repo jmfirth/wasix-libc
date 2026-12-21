@@ -89,7 +89,8 @@ hidden size_t __fbx_sig_vfork_size(void);
 hidden void __fbx_sig_vfork_prepare(void *);
 hidden void __fbx_sig_vfork_enter(void *);
 hidden void *__fbx_sig_vfork_leave(void *);
-hidden void __fbx_sig_vfork_end(void *);
+hidden void __fbx_sig_vfork_end(void *, int);
+hidden void *__fbx_sig_vfork_abandoned(void *);
 hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_prepare(void *) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_enter(void *) __attribute__((__weak__));
@@ -138,19 +139,28 @@ static void fbx_vfork_enter(void *block) {
 // 0 closes the innermost open one: the setjmp form, whose resumed parent
 // frame no longer holds the pointer and whose child always entered (it
 // returns to the parent only by _exit or exec).
-static void fbx_vfork_end(void *block) {
-  void *open = __fbx_sig_vfork_leave(block);
-  if (!open) {
-    free(block);
-    return;
-  }
+static void fbx_vfork_close(void *open, int resume) {
   if (__fbx_rlimit_vfork_end)
     __fbx_rlimit_vfork_end((unsigned char *)open +
                            FBX_VFORK_ALIGN(__fbx_sig_vfork_size()));
   if (__wasilibc_cwd_vfork_end)
     __wasilibc_cwd_vfork_end();
-  __fbx_sig_vfork_end(open);
+  __fbx_sig_vfork_end(open, resume);
   free(open);
+}
+
+static void fbx_vfork_end(void *block) {
+  // Records left open inside this one by a child killed in its own vfork():
+  // innermost first, each putting back what it recorded.
+  void *abandoned;
+  while (block && (abandoned = __fbx_sig_vfork_abandoned(block)))
+    fbx_vfork_close(abandoned, 0);
+  void *open = __fbx_sig_vfork_leave(block);
+  if (!open) {
+    free(block);
+    return;
+  }
+  fbx_vfork_close(open, 1);
 }
 
 #if !defined(__wasm_exception_handling__)

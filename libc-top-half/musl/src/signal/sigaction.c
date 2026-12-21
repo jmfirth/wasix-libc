@@ -3025,10 +3025,8 @@ hidden void __fbx_sig_vfork_enter(void *block)
  * `block` is the caller's record (0: whichever is open). Returns the record
  * to close, or 0 if the caller's child never entered it: then the open record
  * is not the caller's, and nothing is touched. */
-hidden void *__fbx_sig_vfork_leave(void *block)
+static void fbx_vfork_block_all(void)
 {
-	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
-	if (!u || (block && block != u)) return 0;
 	struct pthread *self = __pthread_self();
 	if (self) {
 		/* SIGKILL and SIGSTOP are never in a mask (firebox#H2F). */
@@ -3043,6 +3041,34 @@ hidden void *__fbx_sig_vfork_leave(void *block)
 		if (_NSIG / (8 * sizeof(long)) > 2) m[2] = all;
 		if (_NSIG / (8 * sizeof(long)) > 3) m[3] = all;
 	}
+}
+
+hidden void *__fbx_sig_vfork_leave(void *block)
+{
+	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
+	if (!u || (block && block != u)) return 0;
+	fbx_vfork_block_all();
+	__fbx_vfork_pend = u->pend_outer;
+	__fbx_sig_undo = 0;
+	return u;
+}
+
+/* firebox#3TX — in the parent, before leave(block): a record open INSIDE the
+ * caller's (`block` encloses it through `outer`) was entered by a vfork child
+ * of the caller's child, and stayed open because the caller's child was
+ * killed inside its own vfork() (A vforks B, B vforks C, C kills B): the host
+ * ended B as A's child, and its bracket for C never closed. Leaves the
+ * innermost such record, as leave() does, and returns it, for a close that
+ * restores what it recorded and resumes nobody (__fbx_sig_vfork_end with
+ * resume = 0); 0 when the open record is the caller's own, or not inside it. */
+hidden void *__fbx_sig_vfork_abandoned(void *block)
+{
+	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
+	if (!u || u == block) return 0;
+	struct __fbx_sig_vfork_undo *o = u->outer;
+	while (o && o != block) o = o->outer;
+	if (!o) return 0;
+	fbx_vfork_block_all();
 	__fbx_vfork_pend = u->pend_outer;
 	__fbx_sig_undo = 0;
 	return u;
@@ -3050,7 +3076,7 @@ hidden void *__fbx_sig_vfork_leave(void *block)
 
 /* The rest of the close, after __fbx_sig_vfork_leave, with every signal on
  * this thread held pending in the parent's set. */
-hidden void __fbx_sig_vfork_end(void *block)
+hidden void __fbx_sig_vfork_end(void *block, int resume)
 {
 	struct __fbx_sig_vfork_undo *u = block;
 	LOCK(__eintr_handler_lock);
@@ -3095,6 +3121,10 @@ hidden void __fbx_sig_vfork_end(void *block)
 	__fbx_inline_delivery_depth = u->inline_delivery_depth;
 	/* A vfork child's own bracket closing: its parent's is open again. */
 	__fbx_sig_undo = u->outer;
+	/* An abandoned record (__fbx_sig_vfork_abandoned): its parent is dead,
+	 * and its mask and pending set went with it. The enclosing close
+	 * restores and drains the live parent's. */
+	if (!resume) return;
 	/* The parent's mask, in place of leave()'s all-blocked one. What it
 	 * leaves open and is pending is delivered now, by the parent's own
 	 * dispositions: what arrived for this thread while the child ran or
