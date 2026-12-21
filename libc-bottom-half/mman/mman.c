@@ -1228,9 +1228,9 @@ static size_t wasix_file_writeback_extent(int fd, off_t offset, size_t extent) {
 // (bounds-OK), then pwrite from there. `cap` bounds the flush to the caller's
 // requested extent (SIZE_MAX = whole mapping). Best-effort like the seed: a pwrite
 // error leaves the file partially synced rather than failing the sync.
-static void wasix_window_writeback(uintptr_t addr, size_t cap) {
+static void wasix_window_writeback(uintptr_t addr, size_t cap, int msync_call) {
     int found = 0, writeback = 0, fd = -1;
-    off_t base_off = 0;
+    off_t base_off = 0, at_off = 0;
     size_t map_length = 0;
     wasix_window_lock_acquire();
     for (int i = 0; i < g_window_count; i++) {
@@ -1241,6 +1241,7 @@ static void wasix_window_writeback(uintptr_t addr, size_t cap) {
             writeback = g_window_maps[i].writeback;
             fd = g_window_maps[i].fd;
             base_off = g_window_maps[i].offset;
+            at_off = base_off + (off_t)(addr - g_window_maps[i].addr);
             map_length = g_window_maps[i].length;
             break;
         }
@@ -1251,10 +1252,18 @@ static void wasix_window_writeback(uintptr_t addr, size_t cap) {
             if (!writeback)
                 return;                          // /dev/shm entry: no file flush
             if (writeback == 2) {
-                // firebox#GAG: the host page cache flushes the whole file; a
-                // guest pwrite here would race other mappers' stores.
-                if (fd >= 0)
-                    (void)__wasilibc_shm_file(WASIX_SHM_FILE_SYNC, fd, 0, 0);
+                // firebox#GAG: the host page cache flushes; a guest pwrite here
+                // would race other mappers' stores. #3HP: only msync() asks, and
+                // only for its range: the segment, not this view, holds the
+                // stores, read() already sees them, and the last claim's UNMAP
+                // flushes, so a munmap (or a MAP_FIXED over the view) writes
+                // nothing back, as on Linux. A host that ignores the range
+                // flushes the whole file.
+                if (fd >= 0 && msync_call) {
+                    uint64_t start = (uint64_t)at_off;
+                    const uint64_t n = cap == (size_t)-1 ? (uint64_t)-1 - start : (uint64_t)cap;
+                    (void)__wasilibc_shm_file(WASIX_SHM_FILE_SYNC, fd, n, &start);
+                }
                 return;
             }
             if (fd < 0)
@@ -2728,7 +2737,7 @@ static void *wasix_mmap_fixed_window(void *addr, size_t length, int prot, int fl
     }
     // The old mapping's bytes reach its file before its pages are replaced, as a
     // munmap would write them back.
-    wasix_window_writeback(a, (size_t)-1);
+    wasix_window_writeback(a, (size_t)-1, 0);
     // firebox#RST B3: the host resolves `fd` exactly as MAP does, so a MAP_FIXED
     // over a /dev/shm object maps the object shm_open+mmap maps — never a
     // zero-filled twin keyed by st_ino — and the page cache seeds and claims it.
@@ -2976,7 +2985,7 @@ static void *wasix_mmap_fixed_window_anon(void *addr, size_t length, int prot,
     }
     // The mappings that started at `a` are gone: their bytes reach their files
     // first, then their pins, claims and counts go.
-    wasix_window_writeback(a, (size_t)-1);
+    wasix_window_writeback(a, (size_t)-1, 0);
     while (wasix_window_release(a, SIZE_MAX, NULL, NULL))
         wasix_map_count_dec();
     if (!wasix_window_register_entry(a, fd, 0, length, /*writeback=*/2, st.st_dev,
@@ -3184,10 +3193,12 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
             return MAP_FAILED;
         }
         const uintptr_t a = (uintptr_t)addr;
-        // #3HP: without a window there is nothing to share a view with, and the
-        // private copy below serves (fork() refuses while it lives).
-        if (offset != 0 && (flags & MAP_SHARED) && !(flags & MAP_ANON) &&
-            (prot & PROT_WRITE) && !wasix_copy_supported() && wasix_has_window()) {
+        // #3HP: a view of the window is only ever placed in the window. At an
+        // ordinary address (and without a window) the private copy below
+        // serves, as at offset 0 (fork() refuses while a writable one lives).
+        if (offset != 0 && a >= WASIX_SHM_WINDOW_BASE && (flags & MAP_SHARED) &&
+            !(flags & MAP_ANON) && (prot & PROT_WRITE) && !wasix_copy_supported() &&
+            wasix_has_window()) {
             struct stat st;
             if (fstat(fd, &st)) return MAP_FAILED;
             if (S_ISREG(st.st_mode)) {
@@ -3703,7 +3714,7 @@ int munmap(void *addr, size_t length) {
         // write-back pwrites to). Whole-mapping flush (SIZE_MAX cap — a window
         // munmap unmaps the entire mapping). A /dev/shm entry is a no-op
         // (writeback=0) — the window IS the shared object, nothing to flush.
-        wasix_window_writeback(wa, (size_t)-1);
+        wasix_window_writeback(wa, (size_t)-1, 0);
         // #3HP: every view with pages in the range, in whatever order its
         // parts are unmapped, under g_window_op_lock so a thread mapping a new
         // view of the same file cannot have it released underneath it.
@@ -3867,7 +3878,7 @@ int msync (void *addr, size_t length, int flags) {
         // caps it to the mapping length). A /dev/shm entry stays the pure no-op
         // (writeback=0) — the window IS the shared object, there is nothing to
         // flush, exactly as the #61X path already was.
-        wasix_window_writeback((uintptr_t)addr, length);
+        wasix_window_writeback((uintptr_t)addr, length, 1);
         return 0;
     }
     // firebox#FWX: find the private mapping through the fragment table — any
