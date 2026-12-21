@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <signal.h>
 #include "lock.h"
 
 // firebox#61X (Stage-1 1b-libc): a process-local set of the st_ino values of the
@@ -32,27 +33,52 @@ static ino_t __wasix_shm_inodes[WASIX_SHM_INODE_MAX];
 static int __wasix_shm_inode_count;
 static volatile int __wasix_shm_inode_lock[1];
 
+// firebox#2BB: a handler can be entered in the scan below (the #8B5 loop-header
+// signal poll) and can call mmap or fork. mmap's window path holds
+// g_window_op_lock while it waits for this lock, and fork takes that one, so a
+// handler that forks here closes the cycle with a thread mapping a window file.
+// Application signals stay blocked from before the lock until after it is
+// released, the shape mman.c's own locks use (wasix_mman_sigs), and arrive
+// then. pthread_sigmask, not __block_app_sigs: its SIG_SETMASK delivers in
+// guest code, where __restore_sigs would also re-register the host callback.
+static void shm_inode_lock(sigset_t *old, int *saved)
+{
+	sigset_t app;
+	sigfillset(&app);
+	*saved = pthread_sigmask(SIG_BLOCK, &app, old) == 0;
+	LOCK(__wasix_shm_inode_lock);
+}
+
+static void shm_inode_unlock(const sigset_t *old, int saved)
+{
+	UNLOCK(__wasix_shm_inode_lock);
+	if (saved) pthread_sigmask(SIG_SETMASK, old, 0);
+}
+
 void __wasix_register_shm_inode(ino_t ino)
 {
-	LOCK(__wasix_shm_inode_lock);
+	sigset_t old;
+	int saved;
+	shm_inode_lock(&old, &saved);
 	for (int i = 0; i < __wasix_shm_inode_count; i++) {
-		if (__wasix_shm_inodes[i] == ino) { UNLOCK(__wasix_shm_inode_lock); return; }
+		if (__wasix_shm_inodes[i] == ino) { shm_inode_unlock(&old, saved); return; }
 	}
 	// On overflow we silently skip: that object's MAP_SHARED falls back to the
 	// legacy private path (graceful degradation — never a mis-shared mapping).
 	if (__wasix_shm_inode_count < WASIX_SHM_INODE_MAX)
 		__wasix_shm_inodes[__wasix_shm_inode_count++] = ino;
-	UNLOCK(__wasix_shm_inode_lock);
+	shm_inode_unlock(&old, saved);
 }
 
 int __wasix_is_shm_inode(ino_t ino)
 {
-	int found = 0;
-	LOCK(__wasix_shm_inode_lock);
+	sigset_t old;
+	int saved, found = 0;
+	shm_inode_lock(&old, &saved);
 	for (int i = 0; i < __wasix_shm_inode_count; i++) {
 		if (__wasix_shm_inodes[i] == ino) { found = 1; break; }
 	}
-	UNLOCK(__wasix_shm_inode_lock);
+	shm_inode_unlock(&old, saved);
 	return found;
 }
 

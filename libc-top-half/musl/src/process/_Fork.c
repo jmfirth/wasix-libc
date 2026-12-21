@@ -38,25 +38,10 @@ weak_alias(dummy, __aio_atfork);
  * and exit. */
 extern void __fbx_clear_pending_on_fork(void);
 
-/* firebox#6RT — whether fork() must refuse because the process maps anonymous
- * MAP_SHARED memory that is process-local (no shared window), which a
- * memory-copying fork would silently split in two. Defined by the emulated-mman
- * object (libc-bottom-half/mman/mman.c): __wasix_mman_fork_lock takes mman's
- * locks and answers under them, and __wasix_mman_fork_unlock releases them, in
- * the parent and in the child. A program that never links mmap has no such
- * mapping and no such lock, hence these weak defaults.
- *
- * ⚠️ NOT wired for a dynamically linked program. proc_fork has forked those
- * since #DZ0 (it refuses only copy_memory=false), but a shared libc.so whose
- * closure lacks mmap resolves these to its own weak defaults, and a thin main's
- * mapping registry lives in the main's copy of mman, which libc.so cannot see —
- * so the refusal never fires there. Today's reach needs an asyncified dynamic
- * main with no shared window. The wiring is firebox#2BB: the main's
- * definitions must reach libc.so. */
-static int __fbx_no_mman_fork_lock(void) { return 0; }
-static void __fbx_no_mman_fork_unlock(void) { }
-weak_alias(__fbx_no_mman_fork_lock, __wasix_mman_fork_lock);
-weak_alias(__fbx_no_mman_fork_unlock, __wasix_mman_fork_unlock);
+/* #2BB: these must resolve to the owner of mmap's registry. A provider
+ * links mman itself. Only a static link may use mman_fork_stubs.o. */
+extern int __wasix_mman_fork_lock(void);
+extern void __wasix_mman_fork_unlock(void);
 
 // firebox#AB2 — RLIMIT_NPROC fork admission control.
 //
@@ -108,7 +93,7 @@ pid_t _Fork(int copy_mem)
 	__wasi_pid_t pid = -1;
 	int err;
 	/* firebox#6RT: a child that would get a private copy of memory the process
-	 * maps MAP_SHARED|MAP_ANON is refused rather than silently unshared, with
+	 * maps MAP_SHARED (anonymous or file-backed) is refused with
 	 * ENOMEM, the browser's answer for a writable file copy it cannot share.
 	 * Only a memory-copying fork splits memory. mman's locks are held from the
 	 * check through proc_fork, so the answer cannot go stale and the child does
