@@ -9,56 +9,23 @@
 #include "syscall.h"
 #endif
 
-#if defined(__wasilibc_unmodified_upstream) ||                                 \
-    !defined(__wasm_exception_handling__)
+#if defined(__wasilibc_unmodified_upstream)
 
 pid_t vfork(void) {
-#ifdef __wasilibc_unmodified_upstream
   /* vfork syscall cannot be made from C code */
 #ifdef SYS_fork
   return syscall(SYS_fork);
 #else
   return syscall(SYS_clone, SIGCHLD, 0);
 #endif
-#else
-  return _fork_internal(0);
-#endif
 }
 
-#elif defined(__wasm_exception_handling__)
+#else
 
 #include <errno.h>
-#include <setjmp.h>
 #include <stdlib.h>
 #include "fbx_fork.h"
 
-// The jump buffers used by setjmp/longjmp to restore the parent context
-// __vfork_jump_free_index points to the index of a buffer that can be
-// overwritten. The other buffer should not be modified as it contains the
-// jmp_buf that can be used to longjmp back to the parent context after
-// proc_exit or proc_exec
-__FBX_THREAD_LOCAL jmp_buf __vfork_jump[2];
-__FBX_THREAD_LOCAL int __vfork_jump_free_index = 0;
-// The pid of the vforked process
-static __FBX_THREAD_LOCAL pid_t __child_pid;
-
-// setjmp/longjmp based vfork implementation
-//
-// This implementation of vfork uses the wasix proc_vfork syscall to create a
-// new process that shares the address space with the parent until proc_exec* or
-// proc_exit2 is called. However the syscalls can not cause us to jump back to
-// the point where vfork was called, so we use setjmp/longjmp to simulate that
-// behavior.
-//
-// This should work fine, given that the guarantees of setjmp/longjmp and vfork
-// mostly align with each other. The only major caveat is that we must call the
-// setjmp in the function that called vfork, so vfork must be a macro and not a
-// real function. It expands to
-// `__vfork_internal(setjmp(__vfork_jump[__vfork_jump_free_index]))`.
-//
-// proc_exit and proc_exec both return in the parent process after the child has
-// exited or execed, so we need to longjmp back to the original context in those
-// cases.
 // firebox#J13: the per-process state this libc keeps in MEMORY.
 //
 // Linux's vfork child borrows the parent's memory and nothing else: its cwd,
@@ -76,9 +43,12 @@ static __FBX_THREAD_LOCAL pid_t __child_pid;
 // bracket below opens it in the parent, before the host swaps in the child
 // (which then runs on this same thread), and closes it when the parent
 // resumes, restoring what the child changed. The parent's resume always comes
-// back through this function: exec and _exit return into the parent and
-// longjmp to the vfork() call site (__vfork_restore), which calls
-// __vfork_internal again with a nonzero setjmp result.
+// back through vfork(): the host resumes a parent it suspended in
+// proc_fork(copy_memory = 0) inside vfork() (the non-EH arm below, and the
+// linux family's fbx_vfork_host_owned), and in the setjmp form exec and _exit
+// return into the parent and longjmp to the vfork() call site
+// (__vfork_restore), which calls __vfork_internal again with a nonzero setjmp
+// result.
 //
 // The owners are weak: a static link without chdir() or setrlimit() has no
 // cwd mirror or rlimit table to protect. sigaction.o is in every link.
@@ -123,6 +93,114 @@ static void fbx_vfork_end(void) {
   free(__fbx_sig_vfork_end());
 }
 
+#if !defined(__wasm_exception_handling__)
+
+hidden int __fbx_fork_nproc_refused(void);
+
+// firebox#NC5: the legacy family's non-EH vfork, the host-owned form.
+//
+// proc_fork(copy_memory = 0) suspends the parent in the host and runs the
+// child on this thread, in this memory, until it execs or ends however it
+// ends; the host then resumes the parent here with the child's pid. That is
+// what the linux family's fbx_vfork_host_owned asks for too, and both open the
+// same bracket around it, because the child runs in the parent's memory.
+//
+// This used to be _fork_internal(0), which is fork()'s path: everything fork
+// does to the CHILD's copy of memory it did here to the one memory there is,
+// the parent's. MEASURED before, static wasm32 threads and nothreads noneh,
+// where Alpine abbc135a7d39 differs: a signal pending and blocked in the
+// parent at vfork() was gone after it, standard or realtime (its record too);
+// a child's signal(SIGUSR2, SIG_IGN) was the parent's disposition afterwards;
+// a parent with a second thread hung after vfork(); vfork() ran all three
+// pthread_atfork handlers; an mq notification the child caused ran nowhere.
+// What the child wrote, by mechanism:
+//
+//   - the pending set (_Fork, __fbx_clear_pending_on_fork): the parent's RT and
+//     standard siginfo tables, its process-wide pending words and the
+//     vforking thread's own, emptied. The child's empty set is the bracket's
+//     (fbx_vfork_pending.h), and the parent's is never touched.
+//   - the thread (_Fork): pthread_self()->tid set to the child's thread id,
+//     the robust list cleared, the thread list cut to this thread,
+//     threads_minus_1 = 0 and need_locks = -1. A parent with other threads
+//     resumed believing it had none, its own tid the child's. The child now
+//     keeps the borrowed thread's tid, as a Linux vfork child keeps the
+//     parent's cached tid (sigaction.c, __fbx_self_delivery_tid, says whose
+//     delivery each signal call means).
+//   - every lock fork() makes safe for a copy (_fork_internal): the atfork
+//     locks, malloc's, the thread-list lock and the vmlock zeroed, each other
+//     thread's tid set to -1, the FILE locks of the parent's other threads
+//     released and those of the vforking thread re-pointed at the child's tid.
+//     The parent's threads were still running and holding them.
+//   - pthread_atfork handlers (_fork_internal): the prepare and parent ones in
+//     the parent, the child ones on the parent's memory. vfork runs none.
+//   - aio (__aio_atfork): the child dropped the parent's aio map.
+//
+// So none of that runs. What is left is what Linux's vfork does: admission
+// (RLIMIT_NPROC, as copy_process checks it for vfork too) and the bracket.
+// The child's own per-process state that lives in memory (cwd mirror,
+// dispositions, mask, rlimits, pending set) is the bracket's above. The
+// child's errno and its writes to ordinary memory are the parent's, as on
+// Linux.
+//
+// The child returns from this function and its caller's frames overwrite
+// this frame's shadow stack. That is safe because the parent reads nothing
+// from it after the host resumes it except `pid`, which the host writes as it
+// resumes the parent.
+pid_t vfork(void) {
+  if (__fbx_fork_nproc_refused()) {
+    errno = EAGAIN;
+    return (pid_t)-1;
+  }
+  // firebox#J13: open the bracket in the parent (see above).
+  if (fbx_vfork_begin() != 0) {
+    errno = ENOMEM;
+    return (pid_t)-1;
+  }
+  __wasi_pid_t pid = 0;
+  __wasi_errno_t err = __wasi_proc_fork(__WASI_BOOL_FALSE, &pid);
+  if (err != 0) {
+    // The host refused: the child never ran.
+    fbx_vfork_end();
+    errno = __wasilibc_errno_from_wasi(err);
+    return (pid_t)-1;
+  }
+  if (pid != 0)
+    // The parent, resumed by the host after the child ended.
+    fbx_vfork_end();
+  return (pid_t)pid;
+}
+
+#else /* __wasm_exception_handling__ */
+
+#include <setjmp.h>
+
+// The jump buffers used by setjmp/longjmp to restore the parent context
+// __vfork_jump_free_index points to the index of a buffer that can be
+// overwritten. The other buffer should not be modified as it contains the
+// jmp_buf that can be used to longjmp back to the parent context after
+// proc_exit or proc_exec
+__FBX_THREAD_LOCAL jmp_buf __vfork_jump[2];
+__FBX_THREAD_LOCAL int __vfork_jump_free_index = 0;
+// The pid of the vforked process
+static __FBX_THREAD_LOCAL pid_t __child_pid;
+
+// setjmp/longjmp based vfork implementation
+//
+// This implementation of vfork uses the wasix proc_vfork syscall to create a
+// new process that shares the address space with the parent until proc_exec* or
+// proc_exit2 is called. However the syscalls can not cause us to jump back to
+// the point where vfork was called, so we use setjmp/longjmp to simulate that
+// behavior.
+//
+// This should work fine, given that the guarantees of setjmp/longjmp and vfork
+// mostly align with each other. The only major caveat is that we must call the
+// setjmp in the function that called vfork, so vfork must be a macro and not a
+// real function. It expands to
+// `__vfork_internal(setjmp(__vfork_jump[__vfork_jump_free_index]))`.
+//
+// proc_exit and proc_exec both return in the parent process after the child has
+// exited or execed, so we need to longjmp back to the original context in those
+// cases.
 #ifdef __linux__
 // firebox#F8F, #TB5: the parent's way back from a vfork is the HOST's.
 //
@@ -256,5 +334,6 @@ _Noreturn void __vfork_restore() {
   __builtin_unreachable();
 }
 
-#endif /* defined(__wasilibc_unmodified_upstream) ||                           \
-          !defined(__wasm_exception_handling__) */
+#endif /* __wasm_exception_handling__ */
+
+#endif /* __wasilibc_unmodified_upstream */
