@@ -47,6 +47,7 @@
 #include <stdarg.h>
 #include <wasi/libc.h>
 #include <pthread.h>
+#include <signal.h>
 
 // firebox#6ZJ: PIC-THIN errno routing — reach errno through __errno_location()
 // instead of the bare `errno` lvalue, so this object can be linked into a THIN
@@ -549,13 +550,52 @@ struct wasix_res_node {
     size_t len;                    // extent length, multiple of WASIX_MMAN_PAGE_SIZE
 };
 static struct wasix_res_node *g_res_free_head;
+
+// firebox#2BB: a signal handler may call mmap, munmap or fork, and a handler
+// runs on the thread it interrupts. If that thread holds one of the spinlocks
+// below, the handler spins on it and the frame that would release it never
+// resumes. A handler can be entered at any syscall a holder makes (fd_close,
+// shm_file, pwrite) and at any loop header (the #8B5 signal poll), so every
+// holder is exposed, not only the ones that make syscalls. musl's answer for
+// its locks a handler can reach (pthread_key_create's, the dynamic linker's)
+// applies: each acquire blocks the application signals before it spins, each
+// release restores the mask after it unlocks, and a signal that arrived
+// meanwhile is delivered then. The lock cannot be made recursive: the handler
+// would act on a registry the interrupted frame is halfway through changing.
+//
+// The saved mask belongs to the lock and is written only by its holder. The
+// locks nest in one order and are released in reverse, so an inner release
+// puts back a mask that still blocks everything, and the outermost release
+// puts back the caller's. pthread_sigmask, not musl's hidden __block_app_sigs:
+// with __FIREBOX_MMAN_PIC_THIN__ this object lives in the main and reaches
+// libc only through its exports. Its SIG_SETMASK runs the pending signals in
+// guest code. Neither call touches errno (#B63).
+struct wasix_mman_sigs {
+    sigset_t old;
+    int saved;
+};
+static void wasix_mman_sigs_block(struct wasix_mman_sigs *s) {
+    sigset_t app;
+    sigfillset(&app);
+    s->saved = pthread_sigmask(SIG_BLOCK, &app, &s->old) == 0;
+}
+static void wasix_mman_sigs_restore(const struct wasix_mman_sigs *s) {
+    if (s->saved) (void)pthread_sigmask(SIG_SETMASK, &s->old, NULL);
+}
+
 static volatile int g_res_lock;    // spinlock; alloc/free critical sections are short
+static struct wasix_mman_sigs g_res_sigs;
 
 static void wasix_res_lock_acquire(void) {
+    struct wasix_mman_sigs s;
+    wasix_mman_sigs_block(&s);
     while (__atomic_exchange_n(&g_res_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
+    g_res_sigs = s;
 }
 static void wasix_res_lock_release(void) {
+    const struct wasix_mman_sigs s = g_res_sigs;
     __atomic_store_n(&g_res_lock, 0, __ATOMIC_RELEASE);
+    wasix_mman_sigs_restore(&s);
 }
 
 // Current linear-memory size in bytes (the reservation allocator's high-water:
@@ -815,11 +855,17 @@ static int g_fixed_count;
 // private fragment table below). Lock order is g_vma_lock, then g_res_lock;
 // nothing that holds g_res_lock takes g_vma_lock. No syscall runs under it.
 static volatile int g_vma_lock;
+static struct wasix_mman_sigs g_vma_sigs;   // #2BB, see wasix_mman_sigs
 static void wasix_vma_lock_acquire(void) {
+    struct wasix_mman_sigs s;
+    wasix_mman_sigs_block(&s);
     while (__atomic_exchange_n(&g_vma_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
+    g_vma_sigs = s;
 }
 static void wasix_vma_lock_release(void) {
+    const struct wasix_mman_sigs s = g_vma_sigs;
     __atomic_store_n(&g_vma_lock, 0, __ATOMIC_RELEASE);
+    wasix_mman_sigs_restore(&s);
 }
 
 // ── firebox#FWX: the private-mapping fragment table ──────────────────────────
@@ -1064,11 +1110,17 @@ static int g_window_count;
 // takes another lock or makes a syscall — callers copy an entry out, release it,
 // then act on the copy.
 static volatile int g_window_lock;
+static struct wasix_mman_sigs g_window_sigs;   // #2BB, see wasix_mman_sigs
 static void wasix_window_lock_acquire(void) {
+    struct wasix_mman_sigs s;
+    wasix_mman_sigs_block(&s);
     while (__atomic_exchange_n(&g_window_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
+    g_window_sigs = s;
 }
 static void wasix_window_lock_release(void) {
+    const struct wasix_mman_sigs s = g_window_sigs;
     __atomic_store_n(&g_window_lock, 0, __ATOMIC_RELEASE);
+    wasix_mman_sigs_restore(&s);
 }
 
 // #3HP: the host's window state for a file — its segment, this process's
@@ -1085,16 +1137,22 @@ static void wasix_window_lock_release(void) {
 // thread holding the lock. The saved state is the holder's alone.
 static volatile int g_window_op_lock;
 static int g_window_op_cancel;
+static struct wasix_mman_sigs g_window_op_sigs;   // #2BB, see wasix_mman_sigs
 static void wasix_window_op_acquire(void) {
+    struct wasix_mman_sigs s;
     int cs;
+    wasix_mman_sigs_block(&s);
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
     while (__atomic_exchange_n(&g_window_op_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
     g_window_op_cancel = cs;
+    g_window_op_sigs = s;
 }
 static void wasix_window_op_release(void) {
     const int cs = g_window_op_cancel;
+    const struct wasix_mman_sigs s = g_window_op_sigs;
     __atomic_store_n(&g_window_op_lock, 0, __ATOMIC_RELEASE);
     pthread_setcancelstate(cs, 0);
+    wasix_mman_sigs_restore(&s);
 }
 // The raw import under g_window_op_lock, like the other mman locks' holders.
 static void wasix_window_close(int fd) {
