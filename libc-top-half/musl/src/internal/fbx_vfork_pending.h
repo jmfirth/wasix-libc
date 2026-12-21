@@ -14,7 +14,7 @@
  * So those words are never the child's. While a thread is a vfork child its
  * whole pending set (it has one thread, so the process's set and the thread's
  * are one set) is a block of its own, which vfork() opens and closes with the
- * rest of its bracket (signal/sigaction.c, __fbx_sig_vfork_begin), and every
+ * rest of its bracket (signal/sigaction.c, __fbx_sig_vfork_enter), and every
  * reader and writer of a pending word goes through the two accessors below.
  * Nothing is moved out of the parent's set and nothing is put back, so there
  * is no instant at which a sibling's signal can be overwritten, and no word

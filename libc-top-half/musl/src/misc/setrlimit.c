@@ -80,8 +80,9 @@ static unsigned rlimit_set_mask;
 // to become the parent's (MEASURED, both families). The fix is copy-on-write,
 // keyed on the thread, as for the signal dispositions (signal/sigaction.c,
 // __fbx_sig_undo): process/vfork.c hands this file a zeroed record before the
-// host swaps in the child, which runs on the same thread; the child's first
-// change to a resource saves the parent's value, and the parent's resume puts
+// host is asked, and the child, which runs on the same thread, puts it in
+// force as its first act; the child's first change to a resource saves the
+// parent's value, and the parent's resume puts
 // back exactly the resources the child changed. Another thread of the parent
 // has no record, so its setrlimit() during the window stays the parent's.
 // (NOFILE and MSGQUEUE are host state, kept per process by the host, and
@@ -246,19 +247,24 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 }
 
 // firebox#J13: the vfork bracket (see rlimit_undo above). vfork.c owns the
-// record's storage: it asks the size, calls begin() in the parent with the
-// zeroed block, and on the parent's resume end() restores the parent's limits
-// and hands the block back for vfork.c to free.
+// record's storage: it asks the size, calls prepare() in the parent with the
+// zeroed block, the child calls enter() first (a store: firebox#3TX, see
+// process/vfork.c), and on the parent's resume end() restores the parent's
+// limits; vfork.c then frees the block.
 hidden size_t __fbx_rlimit_vfork_size(void)
 {
 	return sizeof(struct rlimit_vfork_undo);
 }
 
-hidden void __fbx_rlimit_vfork_begin(void *block)
+hidden void __fbx_rlimit_vfork_prepare(void *block)
 {
 	struct rlimit_vfork_undo *undo = block;
 	undo->outer = rlimit_undo;
-	rlimit_undo = undo;
+}
+
+hidden void __fbx_rlimit_vfork_enter(void *block)
+{
+	rlimit_undo = block;
 }
 
 hidden void __fbx_rlimit_vfork_end(void)

@@ -40,9 +40,9 @@ pid_t vfork(void) {
 // child's signal(SIGPIPE, SIG_DFL), the parent's SIG_IGN was gone.
 //
 // Each owner keeps its state copy-on-write for the vforking thread: the
-// bracket below opens it in the parent, before the host swaps in the child
-// (which then runs on this same thread), and closes it when the parent
-// resumes, restoring what the child changed. The parent's resume always comes
+// bracket below opens it in the child, as the child's first instructions on
+// this thread, and closes it when the parent resumes, restoring what the
+// child changed. The parent's resume always comes
 // back through vfork(): the host resumes a parent it suspended in
 // proc_fork(copy_memory = 0) inside vfork() (the non-EH arm below, and the
 // linux family's fbx_vfork_host_owned), and in the setjmp form exec and _exit
@@ -53,14 +53,46 @@ pid_t vfork(void) {
 // The owners are weak: a static link without chdir() or setrlimit() has no
 // cwd mirror or rlimit table to protect. sigaction.o is in every link.
 //
-// The record is one heap block, allocated in the parent before the host is
-// asked. A vfork that cannot get it fails ENOMEM, which vfork(2) lists; the
-// alternative, a child whose changes the parent inherits, is the defect.
+// The record is one heap block, allocated and filled in the parent before the
+// host is asked. A vfork that cannot get it fails ENOMEM, which vfork(2)
+// lists; the alternative, a child whose changes the parent inherits, is the
+// defect.
+//
+// firebox#3TX: the bracket is in force exactly while the child runs, and both
+// of its edges are instants at which no signal can be delivered to this
+// thread. The host delivers a signal only where the guest calls it (a host
+// call, or the poll it plants at loop headers), so an edge is code with
+// neither: a few stores.
+//
+//   - Opening: in the CHILD, the first thing it does when proc_fork returns
+//     0. The record was filled in the parent, so opening it is two pointer
+//     stores (fbx_vfork_enter). It used to be opened in the parent before
+//     proc_fork, whose entry is a delivery point: MEASURED (static wasm32
+//     threads noneh, a sibling pthread_kill()ing the vforking thread), the
+//     PARENT's handler ran there with the bracket open, its raise() was
+//     pended into the child's words, and a handler that siglongjmp()ed out
+//     of vfork() left the bracket open for good, after which every raise()
+//     returned 0 and delivered nothing (3/3).
+//   - Closing: in the PARENT, the first thing it does when vfork returns its
+//     child's pid. __fbx_sig_vfork_leave blocks every signal on this thread
+//     and points its pending set back at the parent's, in stores, before any
+//     delivery point; the rest of the close then runs with every signal held
+//     pending in the parent's own set, and its last step puts the parent's
+//     mask back and delivers them, by the parent's dispositions. MEASURED
+//     before, same cell: 609 of 615 handler runs that landed on the parent's
+//     resume ran before the close, with the CHILD's dispositions and tables.
+//
+// A handler that siglongjmp()s out of vfork() at proc_fork's entry, before
+// the child exists, leaves this block allocated and unreferenced: a leak of
+// one record per such jump, and nothing else (no bracket was opened).
 hidden size_t __fbx_sig_vfork_size(void);
-hidden void __fbx_sig_vfork_begin(void *);
-hidden void *__fbx_sig_vfork_end(void);
+hidden void __fbx_sig_vfork_prepare(void *);
+hidden void __fbx_sig_vfork_enter(void *);
+hidden void *__fbx_sig_vfork_leave(void);
+hidden void __fbx_sig_vfork_end(void *);
 hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
-hidden void __fbx_rlimit_vfork_begin(void *) __attribute__((__weak__));
+hidden void __fbx_rlimit_vfork_prepare(void *) __attribute__((__weak__));
+hidden void __fbx_rlimit_vfork_enter(void *) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_end(void) __attribute__((__weak__));
 __attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __attribute__((__weak__));
 
@@ -71,26 +103,40 @@ __attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __
 // the one it was opened inside, and the parent's resume closes the innermost.
 // The grandchild's changes are then undone for the child exactly as the
 // child's are for the parent.
-static int fbx_vfork_begin(void) {
+//
+// In the parent, before the host is asked: the record, filled with what the
+// close puts back. Nothing is in force yet.
+static void *fbx_vfork_prepare(void) {
   size_t sig = FBX_VFORK_ALIGN(__fbx_sig_vfork_size());
   size_t rl = __fbx_rlimit_vfork_size ? __fbx_rlimit_vfork_size() : 0;
   unsigned char *block = calloc(1, sig + rl);
   if (!block)
-    return -1;
-  __fbx_sig_vfork_begin(block);
+    return 0;
+  __fbx_sig_vfork_prepare(block);
   if (rl)
-    __fbx_rlimit_vfork_begin(block + sig);
-  return 0;
+    __fbx_rlimit_vfork_prepare(block + sig);
+  return block;
 }
 
-// In the parent: after the child ended, or when the host refused the vfork
-// (the child then never ran and nothing is rewritten).
+// In the child, before anything else (see firebox#3TX above): stores only.
+static void fbx_vfork_enter(void *block) {
+  __fbx_sig_vfork_enter(block);
+  if (__fbx_rlimit_vfork_enter)
+    __fbx_rlimit_vfork_enter((unsigned char *)block +
+                             FBX_VFORK_ALIGN(__fbx_sig_vfork_size()));
+}
+
+// In the parent, when vfork() returns its child's pid, before anything else.
 static void fbx_vfork_end(void) {
+  void *block = __fbx_sig_vfork_leave();
+  if (!block)
+    return;
   if (__fbx_rlimit_vfork_end)
     __fbx_rlimit_vfork_end();
   if (__wasilibc_cwd_vfork_end)
     __wasilibc_cwd_vfork_end();
-  free(__fbx_sig_vfork_end());
+  __fbx_sig_vfork_end(block);
+  free(block);
 }
 
 #if !defined(__wasm_exception_handling__)
@@ -151,8 +197,9 @@ pid_t vfork(void) {
     errno = EAGAIN;
     return (pid_t)-1;
   }
-  // firebox#J13: open the bracket in the parent (see above).
-  if (fbx_vfork_begin() != 0) {
+  // firebox#J13, #3TX: the bracket's record (see above).
+  void *block = fbx_vfork_prepare();
+  if (!block) {
     errno = ENOMEM;
     return (pid_t)-1;
   }
@@ -160,11 +207,13 @@ pid_t vfork(void) {
   __wasi_errno_t err = __wasi_proc_fork(__WASI_BOOL_FALSE, &pid);
   if (err != 0) {
     // The host refused: the child never ran.
-    fbx_vfork_end();
+    free(block);
     errno = __wasilibc_errno_from_wasi(err);
     return (pid_t)-1;
   }
-  if (pid != 0)
+  if (pid == 0)
+    fbx_vfork_enter(block);
+  else
     // The parent, resumed by the host after the child ended.
     fbx_vfork_end();
   return (pid_t)pid;
@@ -221,18 +270,20 @@ static __FBX_THREAD_LOCAL pid_t __child_pid;
 // vfork: the setjmp form below still answers.
 //
 // Returns 1 with *out set when the host answered, 0 to fall back.
-static int fbx_vfork_host_owned(pid_t *out) {
+static int fbx_vfork_host_owned(void *block, pid_t *out) {
   __wasi_pid_t pid = 0;
   __wasi_errno_t err = __wasi_proc_fork(__WASI_BOOL_FALSE, &pid);
   if (err == __WASI_ERRNO_NOTSUP)
     return 0;
   if (err != 0) {
-    fbx_vfork_end();
+    free(block);
     errno = __wasilibc_errno_from_wasi(err);
     *out = (pid_t)-1;
     return 1;
   }
-  if (pid != 0)
+  if (pid == 0)
+    fbx_vfork_enter(block);
+  else
     // The parent, resumed by the host after the child ended.
     fbx_vfork_end();
   *out = (pid_t)pid;
@@ -242,24 +293,27 @@ static int fbx_vfork_host_owned(pid_t *out) {
 
 pid_t __vfork_internal(int setjmp_result) {
   if (setjmp_result == 0) {
-    // firebox#J13: open the bracket in the parent (see above).
-    if (fbx_vfork_begin() != 0) {
+    // firebox#J13, #3TX: the bracket's record (see above).
+    void *block = fbx_vfork_prepare();
+    if (!block) {
       errno = ENOMEM;
       return (pid_t)-1;
     }
 #ifdef __linux__
     pid_t host_owned;
-    if (fbx_vfork_host_owned(&host_owned))
+    if (fbx_vfork_host_owned(block, &host_owned))
       return host_owned;
 #endif
     // Swaps our env with a shallow clone
     int ret = __wasi_proc_fork_env(&__child_pid);
     if (ret != 0) {
       // Fork failed
-      fbx_vfork_end();
+      free(block);
       errno = __wasilibc_errno_from_wasi(ret);
       return (pid_t)-1;
     }
+    // In the child from here: the bracket first (firebox#3TX).
+    fbx_vfork_enter(block);
 
     // If the vfork was successful swap the jump buffers
     __vfork_jump_free_index = 1 - __vfork_jump_free_index;
