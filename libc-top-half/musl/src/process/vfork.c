@@ -88,12 +88,12 @@ pid_t vfork(void) {
 hidden size_t __fbx_sig_vfork_size(void);
 hidden void __fbx_sig_vfork_prepare(void *);
 hidden void __fbx_sig_vfork_enter(void *);
-hidden void *__fbx_sig_vfork_leave(void);
+hidden void *__fbx_sig_vfork_leave(void *);
 hidden void __fbx_sig_vfork_end(void *);
 hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_prepare(void *) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_enter(void *) __attribute__((__weak__));
-hidden void __fbx_rlimit_vfork_end(void) __attribute__((__weak__));
+hidden void __fbx_rlimit_vfork_end(void *) __attribute__((__weak__));
 __attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __attribute__((__weak__));
 
 #define FBX_VFORK_ALIGN(n) (((n) + 15) & ~(size_t)15)
@@ -127,16 +127,30 @@ static void fbx_vfork_enter(void *block) {
 }
 
 // In the parent, when vfork() returns its child's pid, before anything else.
-static void fbx_vfork_end(void) {
-  void *block = __fbx_sig_vfork_leave();
-  if (!block)
+//
+// `block` is the record this call prepared, and only it is closed. A child
+// can end before its first act (the host stops it while it rewinds into
+// vfork(), killed or failing to resume), so it never entered the record and
+// changed nothing: the record is freed and nothing is restored. The record
+// open on this thread is then an outer one, this vforking process's own
+// bracket when it is itself a vfork child, and closing it here would undo
+// that bracket while its owner still runs (firebox#3TX, VWBV review).
+// 0 closes the innermost open one: the setjmp form, whose resumed parent
+// frame no longer holds the pointer and whose child always entered (it
+// returns to the parent only by _exit or exec).
+static void fbx_vfork_end(void *block) {
+  void *open = __fbx_sig_vfork_leave(block);
+  if (!open) {
+    free(block);
     return;
+  }
   if (__fbx_rlimit_vfork_end)
-    __fbx_rlimit_vfork_end();
+    __fbx_rlimit_vfork_end((unsigned char *)open +
+                           FBX_VFORK_ALIGN(__fbx_sig_vfork_size()));
   if (__wasilibc_cwd_vfork_end)
     __wasilibc_cwd_vfork_end();
-  __fbx_sig_vfork_end(block);
-  free(block);
+  __fbx_sig_vfork_end(open);
+  free(open);
 }
 
 #if !defined(__wasm_exception_handling__)
@@ -215,7 +229,7 @@ pid_t vfork(void) {
     fbx_vfork_enter(block);
   else
     // The parent, resumed by the host after the child ended.
-    fbx_vfork_end();
+    fbx_vfork_end(block);
   return (pid_t)pid;
 }
 
@@ -285,7 +299,7 @@ static int fbx_vfork_host_owned(void *block, pid_t *out) {
     fbx_vfork_enter(block);
   else
     // The parent, resumed by the host after the child ended.
-    fbx_vfork_end();
+    fbx_vfork_end(block);
   *out = (pid_t)pid;
   return 1;
 }
@@ -325,7 +339,7 @@ pid_t __vfork_internal(int setjmp_result) {
   } else {
     // In the parent vfork returns the child pid, with the parent's own
     // per-process state back in place (firebox#J13).
-    fbx_vfork_end();
+    fbx_vfork_end(0);
     return __child_pid;
   }
 }

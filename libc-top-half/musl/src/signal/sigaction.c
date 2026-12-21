@@ -3022,11 +3022,13 @@ hidden void __fbx_sig_vfork_enter(void *block)
  * parent's own set, judged by nobody until the parent's dispositions and mask
  * are back. The undo record is off too, so the rewrite is not itself
  * recorded. Stores only: the mask is written word by word, not by a loop.
- * Returns the record, or 0 if none is open (the child never entered it). */
-hidden void *__fbx_sig_vfork_leave(void)
+ * `block` is the caller's record (0: whichever is open). Returns the record
+ * to close, or 0 if the caller's child never entered it: then the open record
+ * is not the caller's, and nothing is touched. */
+hidden void *__fbx_sig_vfork_leave(void *block)
 {
 	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
-	if (!u) return 0;
+	if (!u || (block && block != u)) return 0;
 	struct pthread *self = __pthread_self();
 	if (self) {
 		/* SIGKILL and SIGSTOP are never in a mask (firebox#H2F). */
