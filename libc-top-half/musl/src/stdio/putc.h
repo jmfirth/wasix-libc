@@ -7,7 +7,7 @@ __attribute__((__noinline__))
 #endif
 static int locking_putc(int c, FILE *f)
 {
-	if (a_cas(&f->lock, 0, MAYBE_WAITERS-1)) {
+	if (a_cas(&f->lock, 0, WASIX_NO_LOCK_TID)) {
 		/* firebox#H38 — __lockfile puts the lock on the thread's held-lock
 		 * list, so __unlockfile must take it off: the bare a_swap below
 		 * would leave it there for the thread's exit to write to. */

@@ -151,7 +151,9 @@ int __init_tp(void *p)
 	 * host-allocated TIDs, so that TID-based locks can work.
 	 *
 	 * Note:
-	 * - Host-allocated TIDs range from 1 to 0x1fffffff. (inclusive)
+	 * - The host allocates TIDs upward from 1.
+	 * - musl's "no thread" owner value is this one too, so those lock words
+	 *   use WASIX_NO_LOCK_TID instead (pthread_impl.h).
 	 * - __tl_lock and __lockfile uses TID 0 as "unlocked".
 	 * - __lockfile relies on the fact the most significant two bits
 	 *   of TIDs are 0.
