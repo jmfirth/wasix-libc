@@ -364,6 +364,8 @@ include $(FBX_TOP)/Makefile.musl-sources.mk
 # so the shared manifest leaves these six out and this family puts them back.
 FBX_MATH_CLASSIFY_SRCS = $(addprefix $(FBX_TOP)/libc-top-half/musl/src/math/,__fpclassify.c __fpclassifyf.c \
 	__fpclassifyl.c __signbit.c __signbitf.c __signbitl.c)
+# Two more it leaves out that musl's libc.so has: glib links the first.
+FBX_MANIFEST_OMITTED_SRCS = $(addprefix $(FBX_TOP)/libc-top-half/musl/src/,locale/bind_textdomain_codeset.c stdio/gets.c)
 # firebox#B16 L5 (#R5H): the Linux-only surface the legacy manifest never
 # carried, in musl 1.2.6's layout under this directory. Files copied from
 # musl v1.2.6 unchanged compile in as they are; the rest are this family's
@@ -376,7 +378,7 @@ FBX_L5_SRCS = $(sort $(wildcard $(addprefix $(abspath $(srcdir))/src/,$(addsuffi
 FBX_L5_REPLACED = %/libc-top-half/musl/src/thread/pthread_setname_np.c \
 	%/libc-top-half/musl/src/process/waitpid.c %/libc-top-half/musl/src/linux/wait4.c \
 	%/libc-top-half/musl/src/linux/prctl.c %/libc-top-half/musl/src/process/waitid.c
-FBX_TOP_SRCS = $(filter-out $(FBX_L5_REPLACED),$(LIBC_TOP_HALF_MUSL_SOURCES)) $(FBX_MATH_CLASSIFY_SRCS) \
+FBX_TOP_SRCS = $(filter-out $(FBX_L5_REPLACED),$(LIBC_TOP_HALF_MUSL_SOURCES)) $(FBX_MATH_CLASSIFY_SRCS) $(FBX_MANIFEST_OMITTED_SRCS) \
 	$(sort $(wildcard $(FBX_TOP)/libc-top-half/sources/*.[cs])) $(FBX_L5_SRCS)
 # chdir.c last, for the same lld weak-reference reason as the legacy Makefile.
 # select_legacy.c is the legacy family's pre-#B16 fd_set ABI shim; this family
