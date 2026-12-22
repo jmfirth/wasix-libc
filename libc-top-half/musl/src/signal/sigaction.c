@@ -305,8 +305,6 @@ struct __fbx_sig_vfork_undo {
 	 * parent's blocked, raised, then unblocked SIGUSR1 never ran; Alpine
 	 * abbc135a7d39 runs it. */
 	int inline_delivery_depth;
-	/* firebox#5DN -- how many libc locks the vforking thread held. */
-	unsigned held_locks;
 	/* firebox#47K -- the child's pending set (struct __fbx_vfork_pend, which
 	 * follows this record in the block), and the one it replaced. */
 	struct __fbx_vfork_pend *pend, *pend_outer;
@@ -337,10 +335,13 @@ static void __fbx_replace_action_locked(int sig, const struct k_sigaction *ksa,
 	if (undo) {
 		unsigned long *d = undo->dirty+(sig-1)/(8*sizeof(long));
 		if (!(*d & bit)) {
-			*d |= bit;
 			undo->action[sig] = __eintr_handler_callbacks[sig];
 			undo->flags[sig] = __fbx_sa_flags[sig];
 			undo->shape[sig] = __fbx_handler_shape[sig];
+			/* Marked last: a child killed in between must not have an
+			 * unsaved action put back. */
+			a_barrier();
+			*d |= bit;
 		}
 	}
 
@@ -372,7 +373,9 @@ static void __fbx_replace_action_locked(int sig, const struct k_sigaction *ksa,
 	 * regression/raise-race from 0-of-9 FAIL to 4-of-4 FAIL on wasm32 while
 	 * changing no logic that test executes — i.e. it widened exactly this
 	 * window. Fisher exact one-sided p = 0.0014. */
-	__fbx_disposition_gen++;
+	/* Already odd when a vfork child was killed in this bracket: its parent is
+	 * here to put the action back, and leaves the count even. */
+	if (!(__fbx_disposition_gen & 1)) __fbx_disposition_gen++;
 	a_barrier();
 
 	int ignored = ksa->handler == SIG_IGN;
@@ -3006,7 +3009,6 @@ hidden void __fbx_sig_vfork_prepare(void *block)
 	u->handler_frames = __fbx_handler_frame_count;
 	u->abort_final_tid = __fbx_abort_final_tid;
 	u->inline_delivery_depth = __fbx_inline_delivery_depth;
-	u->held_locks = self ? self->firebox_held_locks_count : 0;
 	u->pend = (struct __fbx_vfork_pend *)(u + 1);
 	u->pend_outer = __fbx_vfork_pend;
 	u->outer = __fbx_sig_undo;
@@ -3085,23 +3087,6 @@ hidden void *__fbx_sig_vfork_abandoned(void *block)
 	__fbx_vfork_pend = caller->pend_outer;
 	__fbx_sig_undo = 0;
 	return u;
-}
-
-/* firebox#5DN — the first step after __fbx_sig_vfork_leave: a child killed in
- * a host call it made holding a libc lock (setrlimit's and sigaction's make
- * one) never released it, and the parent, on the same thread, would wait for
- * itself in the rest of the close. Frees what this thread took since the
- * vfork(), as __pthread_exit does for an exiting thread. */
-hidden void __fbx_sig_vfork_unlock(void *block)
-{
-#ifdef _REENTRANT
-	struct __fbx_sig_vfork_undo *u = block;
-	struct pthread *self = __pthread_self();
-	if (!self) return;
-	while (self->firebox_held_locks_count > u->held_locks)
-		__firebox_lock_sweep_wake_one(
-			self->firebox_held_locks[self->firebox_held_locks_count - 1]);
-#endif
 }
 
 /* The rest of the close, after __fbx_sig_vfork_leave, with every signal on

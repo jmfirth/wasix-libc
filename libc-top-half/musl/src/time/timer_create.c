@@ -488,13 +488,15 @@ static void fbx_reset_state(void)
 /* Called by _Fork in the child, which has no manager thread and inherits no
  * timers. Reinit the lock (single-threaded in the child, so a plain
  * re-initialization is safe even if fork raced a held lock) and clear state.
+ * The lock first and always: the first timer_create holds it before
+ * g_owner_pid says that any timer call was made.
  * Not a pthread_atfork handler: _Fork() runs none, and its child may call
  * timer_settime, timer_gettime and timer_getoverrun. */
 hidden void __fbx_timer_fork_child(void)
 {
-	if (!g_owner_pid) return;   /* no timer call has been made */
 	pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
 	g_lock = fresh;
+	if (!g_owner_pid) return;   /* the tables were never used */
 	fbx_reset_state();
 }
 

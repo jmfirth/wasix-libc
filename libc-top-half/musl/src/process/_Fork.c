@@ -73,6 +73,26 @@ static volatile int *const *const copy_locks[] = {
 };
 #define N_COPY_LOCKS (sizeof copy_locks / sizeof *copy_locks)
 
+/* A vfork's parent, resumed, with every signal blocked: a child killed while it
+ * held one of these never released it, and the parent, on the same thread,
+ * would wait for itself in the rest of the close. What a child left half done
+ * under them the close puts back (the undo records, the cwd mirror) or is whole
+ * at every store (the preopens and shm inodes). malloc's and stdio's locks are
+ * not freed: their data is not whole, and Linux leaves them held as well.
+ *
+ * This does not cover every kill. The host stops a killed process at any
+ * instruction, and between the store that takes a lock and the one that records
+ * the holder (__lock.c) nothing says whose it is. Nor does it cover the locks of
+ * state Linux keeps in the kernel that are not listed here: mman.c's four, the
+ * guest message queues' and the timers' (firebox#HFX). */
+hidden void __fbx_vfork_child_unlock(void)
+{
+#ifdef _REENTRANT
+	for (int i = 0; i < N_COPY_LOCKS; i++)
+		if (*copy_locks[i]) __firebox_lock_sweep_wake_one(*copy_locks[i]);
+#endif
+}
+
 /* time/timer_create.c: the child has no timers and no manager thread. */
 extern hidden void __fbx_timer_fork_child(void);
 static void dummy_child(void) { }

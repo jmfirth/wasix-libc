@@ -15,8 +15,10 @@ static pthread_key_t next_key;
 #ifndef __wasilibc_unmodified_upstream
 /* fork() holds the key lock across the copy (as upstream musl since 1.2.3), so a
  * child does not inherit it held by a thread it lacks: every exiting thread
- * scans the keys under it. A writer blocks application signals, so that a
- * handler that forks does not wait for the thread it interrupted. */
+ * scans the keys under it. Every holder blocks application signals: a handler
+ * that forked would wait for the writer it interrupted, and in the child it
+ * would reset the lock under a reader, whose unlock then left it held for
+ * ever. */
 hidden void __pthread_key_atfork(int who)
 {
 	if (who<0) __pthread_rwlock_rdlock(&key_lock);
@@ -32,14 +34,23 @@ static void key_wrlock(sigset_t *old, int *saved)
 	__pthread_rwlock_wrlock(&key_lock);
 }
 
-static void key_wrunlock(const sigset_t *old, int saved)
+static void key_unlock(const sigset_t *old, int saved)
 {
 	__pthread_rwlock_unlock(&key_lock);
 	if (saved) pthread_sigmask(SIG_SETMASK, old, 0);
 }
+
+static void key_rdlock(sigset_t *old, int *saved)
+{
+	sigset_t app;
+	sigfillset(&app);
+	*saved = pthread_sigmask(SIG_BLOCK, &app, old) == 0;
+	__pthread_rwlock_rdlock(&key_lock);
+}
 #else
+#define key_rdlock(old, saved) __pthread_rwlock_rdlock(&key_lock)
 #define key_wrlock(old, saved) __pthread_rwlock_wrlock(&key_lock)
-#define key_wrunlock(old, saved) __pthread_rwlock_unlock(&key_lock)
+#define key_unlock(old, saved) __pthread_rwlock_unlock(&key_lock)
 #endif
 
 static void nodtor(void *dummy)
@@ -73,12 +84,12 @@ int __pthread_key_create(pthread_key_t *k, void (*dtor)(void *))
 	do {
 		if (!keys[j]) {
 			keys[next_key = *k = j] = dtor;
-			key_wrunlock(&old, saved);
+			key_unlock(&old, saved);
 			return 0;
 		}
 	} while ((j=(j+1)%PTHREAD_KEYS_MAX) != next_key);
 
-	key_wrunlock(&old, saved);
+	key_unlock(&old, saved);
 	return EAGAIN;
 }
 
@@ -100,7 +111,7 @@ int __pthread_key_delete(pthread_key_t k)
 
 	keys[k] = 0;
 
-	key_wrunlock(&set, saved);
+	key_unlock(&set, saved);
 #ifdef __wasilibc_unmodified_upstream
 	__restore_sigs(&set);
 #endif
@@ -111,25 +122,26 @@ int __pthread_key_delete(pthread_key_t k)
 void __pthread_tsd_run_dtors()
 {
 	pthread_t self = __pthread_self();
-	int i, j;
+	int i, j, saved;
+	sigset_t old;
 	for (j=0; self->tsd_used && j<PTHREAD_DESTRUCTOR_ITERATIONS; j++) {
-		__pthread_rwlock_rdlock(&key_lock);
+		key_rdlock(&old, &saved);
 		self->tsd_used = 0;
 		for (i=0; i<PTHREAD_KEYS_MAX; i++) {
 			void *val = self->tsd[i];
 			void (*dtor)(void *) = keys[i];
 			self->tsd[i] = 0;
 			if (val && dtor && dtor != nodtor) {
-				__pthread_rwlock_unlock(&key_lock);
+				key_unlock(&old, saved);
 #ifdef __wasilibc_unmodified_upstream
 				dtor(val);
 #else
 				__FBX_CALL_V1(dtor, val);  /* firebox#DFZ: see fbx_fncall.h */
 #endif
-				__pthread_rwlock_rdlock(&key_lock);
+				key_rdlock(&old, &saved);
 			}
 		}
-		__pthread_rwlock_unlock(&key_lock);
+		key_unlock(&old, saved);
 	}
 }
 

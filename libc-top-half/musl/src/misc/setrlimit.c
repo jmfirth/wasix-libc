@@ -10,6 +10,7 @@
 #include <__wasilibc_mq.h>
 #include <__wasilibc_rlimit.h>
 #include "lock.h"
+#include "atomic.h"
 #include <signal.h>
 // firebox#1GJ: __wasix_resource_set_nofile + __WASI_ERRNO_* (api.h pulls in
 // api_firebox.h) — the host wire that makes RLIMIT_NOFILE actually enforced.
@@ -246,9 +247,12 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 	}
 	struct rlimit_vfork_undo *undo = rlimit_undo;
 	if (undo && !(undo->dirty & (1u << resource))) {
-		undo->dirty |= 1u << resource;
 		undo->set_mask |= rlimit_set_mask & (1u << resource);
 		undo->lim[resource] = rlimits[resource];
+		/* Marked last: a child killed in between must not have an unsaved
+		 * limit put back. */
+		a_barrier();
+		undo->dirty |= 1u << resource;
 	}
 	rlimits[resource] = *rlim;
 	rlimit_set_mask |= (1u << resource);

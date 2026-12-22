@@ -151,7 +151,10 @@ static int internal_register_preopened_fd(__wasi_fd_t fd, const char *relprefix)
         spare_capacity = want;
         preopen_lock();
     }
-    preopens[num_preopens++] = (preopen) { prefix, fd, };
+    // Counted last: a vfork child killed in between leaves the table whole.
+    preopens[num_preopens] = (preopen) { prefix, fd, };
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    num_preopens++;
     assert_invariants();
     preopen_unlock();
     free(spare);

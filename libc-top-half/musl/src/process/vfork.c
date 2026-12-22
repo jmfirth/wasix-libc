@@ -89,8 +89,8 @@ hidden size_t __fbx_sig_vfork_size(void);
 hidden void __fbx_sig_vfork_prepare(void *);
 hidden void __fbx_sig_vfork_enter(void *);
 hidden void *__fbx_sig_vfork_leave(void *);
-hidden void __fbx_sig_vfork_unlock(void *);
 hidden void __fbx_sig_vfork_end(void *, int);
+hidden void __fbx_vfork_child_unlock(void);   // _Fork.c
 hidden void *__fbx_sig_vfork_abandoned(void *);
 hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_prepare(void *) __attribute__((__weak__));
@@ -141,7 +141,7 @@ static void fbx_vfork_enter(void *block) {
 // frame no longer holds the pointer and whose child always entered (it
 // returns to the parent only by _exit or exec).
 static void fbx_vfork_close(void *open, int resume) {
-  __fbx_sig_vfork_unlock(open);
+  __fbx_vfork_child_unlock();
   if (__fbx_rlimit_vfork_end)
     __fbx_rlimit_vfork_end((unsigned char *)open +
                            FBX_VFORK_ALIGN(__fbx_sig_vfork_size()));

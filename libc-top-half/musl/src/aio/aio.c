@@ -481,6 +481,11 @@ static int submit(struct aiocb *cb, int op, volatile int **held)
 	pthread_attr_t a;
 	sigset_t allmask, origmask;
 	pthread_t td;
+	/* Blocked before the first aio lock, as the rule above requires: a handler
+	 * that forked while this thread held the map lock waited for it for ever
+	 * (upstream musl blocks inside __aio_get_queue, for its write lock only). */
+	sigfillset(&allmask);
+	pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
 	struct aio_queue *q = __aio_get_queue(cb->aio_fildes, 1);
 	struct aio_args args = { .cb = cb, .op = op, .q = q };
 	sem_init(&args.sem, 0, 0);
@@ -506,11 +511,14 @@ static int submit(struct aiocb *cb, int op, volatile int **held)
 		if (errno == EBADF && (op == LIO_READ || op == LIO_WRITE)) {
 			cb->__ret = -1;
 			cb->__err = EBADF;
+			pthread_sigmask(SIG_SETMASK, &origmask, 0);
 			return 0;
 		}
-		if (errno != EBADF) errno = EAGAIN;
+		int err = errno == EBADF ? EBADF : EAGAIN;
 		cb->__ret = -1;
-		cb->__err = errno;
+		cb->__err = err;
+		pthread_sigmask(SIG_SETMASK, &origmask, 0);
+		errno = err;   /* a handler may have run */
 		return -1;
 	}
 	q->ref++;
@@ -527,8 +535,6 @@ static int submit(struct aiocb *cb, int op, volatile int **held)
 		pthread_attr_setguardsize(&a, 0);
 	}
 	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-	sigfillset(&allmask);
-	pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
 	cb->__err = EINPROGRESS;
 	if (__pthread_create(&td, &a, io_thread_func, &args)) {
 		pthread_mutex_lock(&q->lock);

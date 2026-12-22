@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <signal.h>
 #include "lock.h"
+#include "atomic.h"
 
 // firebox#61X (Stage-1 1b-libc): a process-local set of the st_ino values of the
 // /dev/shm objects this process has opened (shm_open / sem_open). The mman.c
@@ -64,8 +65,12 @@ void __wasix_register_shm_inode(ino_t ino)
 	}
 	// On overflow we silently skip: that object's MAP_SHARED falls back to the
 	// legacy private path (graceful degradation — never a mis-shared mapping).
-	if (__wasix_shm_inode_count < WASIX_SHM_INODE_MAX)
-		__wasix_shm_inodes[__wasix_shm_inode_count++] = ino;
+	if (__wasix_shm_inode_count < WASIX_SHM_INODE_MAX) {
+		/* Counted last: a vfork child killed in between leaves the table whole. */
+		__wasix_shm_inodes[__wasix_shm_inode_count] = ino;
+		a_barrier();
+		__wasix_shm_inode_count++;
+	}
 	shm_inode_unlock(&old, saved);
 }
 

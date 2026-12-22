@@ -194,6 +194,11 @@ struct pthread {
 	 *
 	 * See class_lesson_thread_teardown_via_guest_asyncify_escape.md
 	 * and work/tasks/459-pthread-exit-wake-emit-fix/README.md. */
+	/* A threaded fork() holds 19 at once (fork.c's list, malloc's,
+	 * _Fork.c's copy_locks), so its last 3 go unrecorded. That matters only
+	 * if the thread ends inside fork(). Not raised for it: this struct's
+	 * layout is shared by objects that are not always rebuilt together, and
+	 * its size must not change. More slots, if ever needed, go in TLS. */
 #define __FIREBOX_HELD_LOCKS_CAP 16
 	volatile int *firebox_held_locks[__FIREBOX_HELD_LOCKS_CAP];
 	unsigned firebox_held_locks_count;
