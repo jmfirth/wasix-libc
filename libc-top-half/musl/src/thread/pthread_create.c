@@ -61,6 +61,10 @@ weak_alias(dummy_0, __membarrier_init);
  * re-sleep). Waking too few would leave waiters orphaned and defeat
  * the fix. priv=1 matches the __wake call inside __unlock.
  *
+ * The sweep WRITES to every address still on the list (0, then the wake), so
+ * a lock must leave the list before its memory goes away: see LOCK_DIES in
+ * lock.h (firebox#H38).
+ *
  * After the sweep, count is zeroed so a subsequent (impossible-but-
  * cheap-to-defend) re-entry doesn't double-wake. The array slots
  * are left as-is; they are unreachable once the count is zero.

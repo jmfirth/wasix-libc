@@ -177,10 +177,12 @@ struct pthread {
 	 *
 	 * Sweep-wake fix shape: every successful __lock acquisition
 	 * records the lock-word address in this array; every __unlock
-	 * release removes it. __pthread_exit walks the array just before
-	 * __wasi_thread_exit and emits __wake(addr, INT_MAX, 1) for every
-	 * remaining entry — closing the orphan regardless of which side
-	 * of the asyncify state machine the teardown actually executed.
+	 * release removes it, as does LOCK_DIES (lock.h) for a lock whose
+	 * memory goes away while held. __pthread_exit walks the array just
+	 * before __wasi_thread_exit, stores 0 at every remaining address and
+	 * emits __wake(addr, INT_MAX, 1) — closing the orphan regardless of
+	 * which side of the asyncify state machine the teardown actually
+	 * executed.
 	 *
 	 * 16 slots is empirically ample — the deepest measured __lock
 	 * nesting in any cluster witness (Ruby gem install, Python

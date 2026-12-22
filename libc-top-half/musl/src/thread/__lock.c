@@ -40,6 +40,9 @@
  * the match is usually at slot count-1). On match we swap-with-end
  * and decrement count — the array semantics are an unordered set,
  * not a stack, so the swap is safe. */
+/* firebox#H38: the exit sweep stores 0 at every address still in the array,
+ * so an entry must be removed before the lock's memory goes away (freed, or
+ * its frame returned), even if the lock is never released: LOCK_DIES, lock.h. */
 /* firebox#473 (2026-05-23): exposed as hidden symbols (was: static) so
  * the file-lock primitive in stdio/__lockfile.c can use the same
  * per-thread held-lock array for orphan-protection. The lock-word
@@ -257,9 +260,9 @@ void __unlock(volatile int *l)
 		/* firebox#456 Phase 9: deregister BEFORE the release-to-waiters
 		 * atomic. If we deregistered after, a __pthread_exit racing
 		 * with us could sweep this address (which we genuinely no
-		 * longer hold) and emit a spurious __wake — harmless but
-		 * wasteful. Doing it first means the sweep only ever wakes
-		 * addresses we provably still hold. */
+		 * longer hold) and store 0 there, releasing the lock under its
+		 * next holder. Doing it first means the sweep only ever writes
+		 * to addresses we provably still hold. */
 		__firebox_deregister_held_lock(l);
 #endif
 		if (a_fetch_add(l, -(INT_MIN + 1)) != (INT_MIN + 1)) {
