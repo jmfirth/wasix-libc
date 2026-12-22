@@ -136,6 +136,29 @@ extern int32_t __wasilibc_shm_file(uint32_t op, int fd, uint64_t len, uint64_t *
 #define WASIX_SHM_FILE_COPY_MAP 6
 #define WASIX_SHM_FILE_COPY_SYNC 7
 #define WASIX_SHM_FILE_COPY_UNMAP 8
+#define WASIX_SHM_FILE_HOLD 9
+
+// firebox#FE3: a mapping's own reference to the file open at `fd`, or of
+// another such reference. A Linux mapping holds its file without a descriptor:
+// open() still returns the lowest number, /proc/self/fd and RLIMIT_NOFILE do
+// not count it, close_range() cannot close it, exec ends it, and munmap()
+// releases none of the process's fcntl locks. A duplicate made by dup() breaks
+// all of that, so it is only the way out on a host that lacks HOLD (EINVAL).
+// Closed with close() or __wasi_fd_close(). Raw imports only, so it may be
+// called with an mman lock held. Returns -1 with errno set.
+static int wasix_hold_file(int fd) {
+    uint64_t held = 0;
+    int e = __wasilibc_shm_file(WASIX_SHM_FILE_HOLD, fd, 0, &held);
+    if (e == 0) return (int)held;
+    if (e == EINVAL) {
+        int copy = -1;
+        const __wasi_errno_t w = __wasi_fd_dup((__wasi_fd_t)fd, &copy);
+        if (w == 0) return copy;
+        e = __wasilibc_errno_from_wasi(w);
+    }
+    errno = e;
+    return -1;
+}
 
 // Browsers cannot alias a native window into linear memory. Give the host the
 // address libc allocated, so it can seed and publish the copy even on a trap.
@@ -1180,13 +1203,6 @@ static void wasix_window_op_release(void) {
 static void wasix_window_close(int fd) {
     (void)__wasi_fd_close((__wasi_fd_t)fd);
 }
-static int wasix_window_dup(int fd) {
-    int copy;
-    const __wasi_errno_t e = __wasi_fd_dup((__wasi_fd_t)fd, &copy);
-    if (e == 0) return copy;
-    errno = __wasilibc_errno_from_wasi(e);
-    return -1;
-}
 
 // Returns 1 if registered. On a full registry returns 0 and leaves `fd` to the
 // caller (the inode-pin callers close it; an anonymous mapping must not exist
@@ -1551,7 +1567,7 @@ static int wasix_window_unmap_range(uintptr_t start, uintptr_t end) {
         // A hole in the middle: the part after it becomes a view of its own,
         // with its own descriptor for its pin and its claim.
         int tail_fd = -1;
-        if (fd >= 0 && (tail_fd = wasix_window_dup(fd)) < 0) {
+        if (fd >= 0 && (tail_fd = wasix_hold_file(fd)) < 0) {
             errno = ENOMEM;
             return -1;
         }
@@ -1773,7 +1789,7 @@ static int wasix_fixed_writeback_locked(int i, uintptr_t s, uintptr_t e, int unm
 static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
     // firebox#MMP: the split tail of a written-back mapping needs its own fd; dup
     // it before anything changes, so a failure leaves the registry as it was.
-    // Raw imports throughout (fd_dup, fd_close): close() is a cancellation point,
+    // Raw imports throughout (shm_file, fd_close): close() is a cancellation point,
     // and the caller holds g_vma_lock (see wasix_fixed_disarm_writeback).
     int tail_fd = -1, tail_src = -1;
     for (int i = 0; i < g_fixed_count; i++) {
@@ -1782,19 +1798,15 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
         if (fa < a && b < fb) {
             if (g_fixed_count >= WASIX_MMAN_FIXED_MAX) return -1;
             if (g_fixed_maps[i].wb_fd >= 0) {
-                int nfd = -1;
-                if (__wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].wb_fd, &nfd) != 0)
+                if ((tail_fd = wasix_hold_file(g_fixed_maps[i].wb_fd)) < 0)
                     return -1;
-                tail_fd = nfd;
             }
             // firebox#8PN: and so does the tail of a private file mapping.
             if (g_fixed_maps[i].src_fd >= 0) {
-                int nfd = -1;
-                if (__wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].src_fd, &nfd) != 0) {
+                if ((tail_src = wasix_hold_file(g_fixed_maps[i].src_fd)) < 0) {
                     if (tail_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)tail_fd);
                     return -1;
                 }
-                tail_src = nfd;
             }
         }
     }
@@ -1916,14 +1928,14 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     // writing (see `wb_armed`). Read before g_vma_lock: fcntl is a syscall.
     if ((flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0 &&
         ((prot & PROT_WRITE) || wasix_fd_writable_raw(fd)) &&
-        (wb_fd = dup(fd)) < 0)
+        (wb_fd = wasix_hold_file(fd)) < 0)
         return MAP_FAILED;
     // firebox#8PN: a MAP_PRIVATE file mapping keeps a dup of its fd too, so
     // madvise(MADV_DONTNEED) can drop the private copy of a page and read the
     // file's bytes again, as Linux refaults it from the page cache.
     int src_fd = -1;
     const int private_file = !(flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0;
-    if (private_file && (src_fd = dup(fd)) < 0) {
+    if (private_file && (src_fd = wasix_hold_file(fd)) < 0) {
         if (wb_fd >= 0) (void)close(wb_fd);
         return MAP_FAILED;
     }
@@ -2679,7 +2691,7 @@ static void *wasix_fixed_file_view(void *addr, size_t length, int prot, int flag
         errno = error;
         return MAP_FAILED;
     }
-    const int held = wasix_window_dup(fd);
+    const int held = wasix_hold_file(fd);
     if (held < 0) return MAP_FAILED;
     uint64_t base = 0;
     const uint64_t end = ((uint64_t)offset + (uint64_t)length + WASIX_MMAN_SYS_PAGE_SIZE - 1) &
@@ -2752,7 +2764,7 @@ static void *wasix_mmap_fixed_window(void *addr, size_t length, int prot, int fd
     // firebox#RST B3: the host resolves `fd` exactly as MAP does, so a MAP_FIXED
     // over a /dev/shm object maps the object shm_open+mmap maps — never a
     // zero-filled twin keyed by st_ino — and the page cache seeds and claims it.
-    const int held = wasix_window_dup(fd);
+    const int held = wasix_hold_file(fd);
     if (held < 0) return MAP_FAILED;
     uint64_t at = (uint64_t)a;
     const int32_t map_error =
@@ -3448,7 +3460,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
                 errno = ENOMEM;
                 return MAP_FAILED;
             }
-            const int held = dup(fd);
+            const int held = wasix_hold_file(fd);
             if (held < 0) return MAP_FAILED;
             uint64_t base = 0;
             // The host call and the adoption are one step for a munmap of
@@ -3592,7 +3604,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
     // past EOF stays zero from the memset above). ANON mappings are already
     // fully zeroed.
     if ((flags & MAP_ANON) == 0) {
-        int new_fd = dup(fd);
+        int new_fd = wasix_hold_file(fd);
 
         if (new_fd < 0) {
             // firebox#TTB: POSIX mmap returns MAP_FAILED on error, never NULL,
@@ -4701,10 +4713,10 @@ static int wasix_fixed_split_at_locked(uintptr_t x) {
         if (g_fixed_count >= WASIX_MMAN_FIXED_MAX) return -1;
         int wb = -1, src = -1;
         if (g_fixed_maps[i].wb_fd >= 0 &&
-            __wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].wb_fd, &wb) != 0)
+            (wb = wasix_hold_file(g_fixed_maps[i].wb_fd)) < 0)
             return -1;
         if (g_fixed_maps[i].src_fd >= 0 &&
-            __wasi_fd_dup((__wasi_fd_t)g_fixed_maps[i].src_fd, &src) != 0) {
+            (src = wasix_hold_file(g_fixed_maps[i].src_fd)) < 0) {
             if (wb >= 0) (void)__wasi_fd_close((__wasi_fd_t)wb);
             return -1;
         }
@@ -5196,7 +5208,7 @@ static void *wasix_mremap_impl(void *old_address, size_t old_size, size_t new_si
         // bytes reach the object, then its claim is released) and the
         // new one is made; should that fail, the old view is put back where it
         // was, as Linux leaves a mapping it could not move.
-        const int obj = dup(wfd);
+        const int obj = wasix_hold_file(wfd);
         if (obj < 0) return MAP_FAILED;
         (void)msync(old_address, old_len, MS_SYNC);
         if (munmap(old_address, old_len) != 0) {
