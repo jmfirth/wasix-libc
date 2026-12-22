@@ -782,12 +782,27 @@ void __aio_atfork(int who)
 		pthread_rwlock_rdlock(&maplock);
 		return;
 	}
-	if (who>0 && map) for (int a=0; a<(-1U/2+1)>>24; a++)
+	if (!who) {
+		pthread_rwlock_unlock(&maplock);
+		return;
+	}
+	/* As upstream musl (1.2.3): the child has no requests. The lock is taken
+	 * by fork(), not _Fork(), so a child of _Fork() can find it held by a
+	 * thread it does not have; no further aio is possible there, and the map
+	 * can simply be dropped. */
+	aio_fd_cnt = 0;
+	if (pthread_rwlock_tryrdlock(&maplock)) {
+		map = 0;
+		return;
+	}
+	if (map) for (int a=0; a<(-1U/2+1)>>24; a++)
 		if (map[a]) for (int b=0; b<256; b++)
 			if (map[a][b]) for (int c=0; c<256; c++)
 				if (map[a][b][c]) for (int d=0; d<256; d++)
 					map[a][b][c][d] = 0;
-	pthread_rwlock_unlock(&maplock);
+	/* Re-initialized, not unlocked: more than one thread of the parent may
+	 * have been reading it. */
+	pthread_rwlock_init(&maplock, 0);
 }
 
 weak_alias(aio_cancel, aio_cancel64);

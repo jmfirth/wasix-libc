@@ -8,9 +8,33 @@
 char *__wasilibc_cwd = "/";
 
 #ifdef _REENTRANT
+#include <signal.h>
+/* A leaf lock, taken by _Fork across the copy (_Fork.c, copy_locks, has the
+ * rule): a holder only reads or replaces the mirror. It allocates nothing, and
+ * the application signals are blocked, so a handler that resolves a pathname or
+ * forks does not wait for the thread it interrupted. The saved mask is the
+ * holder's. */
 static volatile int lock[1];
-void __wasilibc_cwd_lock(void) { LOCK(lock); }
-void __wasilibc_cwd_unlock(void) { UNLOCK(lock); }
+__attribute__((__visibility__("hidden")))
+volatile int *const __wasilibc_cwd_lockptr = lock;
+static sigset_t lock_sigs;
+static int lock_saved;
+void __wasilibc_cwd_lock(void)
+{
+    sigset_t app, old;
+    sigfillset(&app);
+    const int saved = pthread_sigmask(SIG_BLOCK, &app, &old) == 0;
+    LOCK(lock);
+    lock_sigs = old;
+    lock_saved = saved;
+}
+void __wasilibc_cwd_unlock(void)
+{
+    const sigset_t old = lock_sigs;
+    const int saved = lock_saved;
+    UNLOCK(lock);
+    if (saved) pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
 #else
 #define __wasilibc_cwd_lock() (void)0
 #define __wasilibc_cwd_unlock() (void)0
@@ -70,23 +94,30 @@ char *getcwd(char *buf, size_t size)
 
 char *getcwd_legacy(char *buf, size_t size)
 {
+    /* A NULL buffer is allocated outside the lock, for the length last seen. */
+    char *own = NULL;
+    if (!buf) size = 0;
     __wasilibc_cwd_lock();
-    if (!buf) {
-        buf = strdup(__wasilibc_cwd);
-        if (!buf) {
+    size_t need = strlen(__wasilibc_cwd) + 1;
+    while (!buf && size < need) {
+        __wasilibc_cwd_unlock();
+        free(own);
+        size = need;
+        own = malloc(size);
+        if (!own) {
             errno = ENOMEM;
-            __wasilibc_cwd_unlock();
             return NULL;
         }
-    } else {
-        size_t len = strlen(__wasilibc_cwd);
-        if (size < len + 1) {
-            errno = ERANGE;
-            __wasilibc_cwd_unlock();
-            return NULL;
-        }
-        strcpy(buf, __wasilibc_cwd);
+        __wasilibc_cwd_lock();
+        need = strlen(__wasilibc_cwd) + 1;
     }
+    char *dst = buf ? buf : own;
+    if (size >= need)
+        memcpy(dst, __wasilibc_cwd, need);
     __wasilibc_cwd_unlock();
-    return buf;
+    if (size < need) {
+        errno = ERANGE;
+        return NULL;
+    }
+    return dst;
 }

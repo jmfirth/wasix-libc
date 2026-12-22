@@ -52,23 +52,18 @@ static void do_setrlimit(void *p)
 //
 // One lock covers the table, set mask, hard-limit checks and memory ceilings.
 //
-// The lock is not on fork.c's lock list, so a fork child can inherit it held by
-// a thread it does not have -- and _Fork itself reads RLIMIT_NPROC from this
-// table, so such a child could not even fork again. A process with exactly one
-// thread cannot have the lock legitimately held when it enters here (the lock
-// is not recursive and nothing blocks while holding it), so a held lock seen
-// with one thread is that inherited one, and is cleared before it is taken.
+// _Fork holds the lock across the copy (_Fork.c, copy_locks), so a child finds it
+// free and the table whole.
 //
-// Why not the lock list, or pthread_atfork handlers: the shared libc exports
-// every symbol it defines and imports a function table sized by the addresses
-// it takes, so a named lock pointer or a handler is a new provider generation.
-// Both were tried (36280117, bd8256e0) and both minted one.
 // Application signals are blocked from before the lock until after it: the
 // holder calls the host and loops, both places a handler can start, and one
 // that calls setrlimit(), getrlimit() or fork() (which reads RLIMIT_NPROC)
 // would wait for the thread it interrupted.
 #ifdef _REENTRANT
 static volatile int rlimit_lock[1];
+hidden volatile int *const __rlimit_lockptr = rlimit_lock;
+#else
+hidden volatile int *const __rlimit_lockptr = 0;
 #endif
 
 static void rlimit_acquire(sigset_t *old, int *saved)
@@ -76,9 +71,6 @@ static void rlimit_acquire(sigset_t *old, int *saved)
 	sigset_t app;
 	sigfillset(&app);
 	*saved = pthread_sigmask(SIG_BLOCK, &app, old) == 0;
-#ifdef _REENTRANT
-	if (!libc.threads_minus_1) rlimit_lock[0] = 0;
-#endif
 	LOCK(rlimit_lock);
 }
 

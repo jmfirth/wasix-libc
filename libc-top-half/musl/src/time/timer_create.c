@@ -191,9 +191,9 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp, timer_t *restrict
  * FORK: POSIX — timers are NOT inherited across fork(). The child inherits the
  * table's MEMORY but not the manager thread, so an inherited timer is inert.
  * We make that faithful+safe two ways: (1) a pid guard resets the table on the
- * first timer call in a new process, and (2) a pthread_atfork child handler
- * resets the table and reinitializes the lock/cond (covering the case where
- * fork raced the manager holding the lock). A post-fork child that creates its
+ * first timer call in a new process, and (2) _Fork's child side resets the
+ * table and reinitializes the lock (covering the case where fork raced the
+ * manager holding the lock). A post-fork child that creates its
  * own timer therefore gets a fresh manager (Open POSIX timer_create/8-1,
  * fork/18-1, functional/twoptimers). */
 
@@ -281,7 +281,6 @@ struct fbx_timer {
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             g_mgr_started;
-static int             g_atfork_done;
 static pid_t           g_owner_pid;
 static struct fbx_timer g_timers[FBX_TIMER_MAX];
 /* firebox#SGV — the manager parks on this word, not on a condvar: a
@@ -486,11 +485,14 @@ static void fbx_reset_state(void)
 	g_owner_pid = getpid();
 }
 
-/* pthread_atfork child handler: the child has no manager thread and inherits
- * no timers. Reinit the lock (single-threaded in the child, so a plain
- * re-initialization is safe even if fork raced a held lock) and clear state. */
-static void fbx_atfork_child(void)
+/* Called by _Fork in the child, which has no manager thread and inherits no
+ * timers. Reinit the lock (single-threaded in the child, so a plain
+ * re-initialization is safe even if fork raced a held lock) and clear state.
+ * Not a pthread_atfork handler: _Fork() runs none, and its child may call
+ * timer_settime, timer_gettime and timer_getoverrun. */
+hidden void __fbx_timer_fork_child(void)
 {
+	if (!g_owner_pid) return;   /* no timer call has been made */
 	pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
 	g_lock = fresh;
 	fbx_reset_state();
@@ -765,10 +767,6 @@ static void *fbx_timer_manager(void *arg)
 /* Ensure the manager thread exists. Called with g_lock held. */
 static int fbx_ensure_manager_locked(void)
 {
-	if (!g_atfork_done) {
-		pthread_atfork(0, 0, fbx_atfork_child);
-		g_atfork_done = 1;
-	}
 	if (!g_mgr_started) {
 		pthread_attr_t a;
 		pthread_t mt;

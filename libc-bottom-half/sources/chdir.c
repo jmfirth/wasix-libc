@@ -279,24 +279,33 @@ static const char *make_absolute(const char *path, char *inline_buf, char **heap
     // Otherwise we'll take the current directory, add a `/`, and then add the
     // input `path`. Note that this doesn't do any normalization (like removing
     // `/./`).
-    __wasilibc_cwd_lock();
-    size_t cwd_len = strlen(__wasilibc_cwd);
-    size_t path_len = path ? strlen(path) : 0;
-    int need_slash = __wasilibc_cwd[cwd_len - 1] == '/' ? 0 : 1;
-    size_t alloc_len = cwd_len + path_len + 1 + need_slash;
+    //
+    // The cwd is copied under its lock; the rest is this call's own storage.
+    // A longer block is allocated with the lock dropped (getcwd.c says why),
+    // and the cwd is measured again.
+    const size_t path_len = path ? strlen(path) : 0;
     char *make_absolute_buf = inline_buf;
-    if (alloc_len > MAKE_ABSOLUTE_INLINE) {
-        make_absolute_buf = malloc(alloc_len);
-        if (make_absolute_buf == NULL) {
+    size_t cap = MAKE_ABSOLUTE_INLINE, cwd_len;
+    int need_slash;
+    for (;;) {
+        __wasilibc_cwd_lock();
+        cwd_len = strlen(__wasilibc_cwd);
+        need_slash = __wasilibc_cwd[cwd_len - 1] == '/' ? 0 : 1;
+        const size_t alloc_len = cwd_len + path_len + 1 + need_slash;
+        if (alloc_len <= cap) {
+            memcpy(make_absolute_buf, __wasilibc_cwd, cwd_len + 1);
             __wasilibc_cwd_unlock();
+            break;
+        }
+        __wasilibc_cwd_unlock();
+        free(*heap);
+        *heap = make_absolute_buf = malloc(alloc_len);
+        if (make_absolute_buf == NULL) {
             errno = ENOMEM;
             return NULL;
         }
-        *heap = make_absolute_buf;
+        cap = alloc_len;
     }
-    // The cwd is copied under its lock; the rest is this call's own storage.
-    strcpy(make_absolute_buf, __wasilibc_cwd);
-    __wasilibc_cwd_unlock();
 
 #if defined(_REENTRANT) && !defined(__linux__)
     if (path[0] == 0 || !strcmp(path, ".") || !strcmp(path, "./")) {

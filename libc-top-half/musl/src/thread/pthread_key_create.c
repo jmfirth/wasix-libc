@@ -12,6 +12,36 @@ static pthread_rwlock_t key_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 static pthread_key_t next_key;
 
+#ifndef __wasilibc_unmodified_upstream
+/* fork() holds the key lock across the copy (as upstream musl since 1.2.3), so a
+ * child does not inherit it held by a thread it lacks: every exiting thread
+ * scans the keys under it. A writer blocks application signals, so that a
+ * handler that forks does not wait for the thread it interrupted. */
+hidden void __pthread_key_atfork(int who)
+{
+	if (who<0) __pthread_rwlock_rdlock(&key_lock);
+	else if (!who) __pthread_rwlock_unlock(&key_lock);
+	else key_lock = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
+}
+
+static void key_wrlock(sigset_t *old, int *saved)
+{
+	sigset_t app;
+	sigfillset(&app);
+	*saved = pthread_sigmask(SIG_BLOCK, &app, old) == 0;
+	__pthread_rwlock_wrlock(&key_lock);
+}
+
+static void key_wrunlock(const sigset_t *old, int saved)
+{
+	__pthread_rwlock_unlock(&key_lock);
+	if (saved) pthread_sigmask(SIG_SETMASK, old, 0);
+}
+#else
+#define key_wrlock(old, saved) __pthread_rwlock_wrlock(&key_lock)
+#define key_wrunlock(old, saved) __pthread_rwlock_unlock(&key_lock)
+#endif
+
 static void nodtor(void *dummy)
 {
 }
@@ -36,29 +66,32 @@ int __pthread_key_create(pthread_key_t *k, void (*dtor)(void *))
 	/* Purely a sentinel value since null means slot is free. */
 	if (!dtor) dtor = nodtor;
 
-	__pthread_rwlock_wrlock(&key_lock);
+	sigset_t old;
+	int saved;
+	key_wrlock(&old, &saved);
 	pthread_key_t j = next_key;
 	do {
 		if (!keys[j]) {
 			keys[next_key = *k = j] = dtor;
-			__pthread_rwlock_unlock(&key_lock);
+			key_wrunlock(&old, saved);
 			return 0;
 		}
 	} while ((j=(j+1)%PTHREAD_KEYS_MAX) != next_key);
 
-	__pthread_rwlock_unlock(&key_lock);
+	key_wrunlock(&old, saved);
 	return EAGAIN;
 }
 
 int __pthread_key_delete(pthread_key_t k)
 {
 	sigset_t set;
+	int saved;
 	pthread_t self = __pthread_self(), td=self;
 
 #ifdef __wasilibc_unmodified_upstream
 	__block_app_sigs(&set);
 #endif
-	__pthread_rwlock_wrlock(&key_lock);
+	key_wrlock(&set, &saved);
 
 	__tl_lock();
 	do td->tsd[k] = 0;
@@ -67,7 +100,7 @@ int __pthread_key_delete(pthread_key_t k)
 
 	keys[k] = 0;
 
-	__pthread_rwlock_unlock(&key_lock);
+	key_wrunlock(&set, saved);
 #ifdef __wasilibc_unmodified_upstream
 	__restore_sigs(&set);
 #endif

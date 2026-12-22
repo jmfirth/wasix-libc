@@ -43,6 +43,41 @@ extern void __fbx_clear_pending_on_fork(void);
 extern int __wasix_mman_fork_lock(void);
 extern void __wasix_mman_fork_unlock(void);
 
+/* firebox#5DN: the locks an async-signal-safe call takes, which a child of
+ * either fork() or _Fork() may therefore make, in a process that had other
+ * threads: a pathname's (the cwd mirror and the preopen table), the
+ * shared-memory inode set, the rlimit table (fork() itself reads it) and the
+ * signal actions, which every handler's dispatch reads too. A child that
+ * copied one held by a thread it does not have waited for it forever. They are
+ * held across the copy, so the data is whole as well as the lock free.
+ *
+ * Each is a leaf: its holder takes no other lock, allocates nothing, and has
+ * the application signals blocked, so no handler can fork inside it. That is
+ * what lets them be taken here, after malloc's lock, in any order. A lock
+ * whose holder allocates belongs in fork(), before malloc's. */
+extern hidden volatile int *const __wasilibc_cwd_lockptr;
+extern hidden volatile int *const __wasilibc_preopen_lockptr;
+extern hidden volatile int *const __shm_inode_lockptr;
+extern hidden volatile int *const __rlimit_lockptr;
+extern hidden volatile int *const __eintr_handler_lockptr;
+static volatile int *const dummy_lockptr = 0;
+weak_alias(dummy_lockptr, __wasilibc_cwd_lockptr);
+weak_alias(dummy_lockptr, __wasilibc_preopen_lockptr);
+weak_alias(dummy_lockptr, __shm_inode_lockptr);
+static volatile int *const *const copy_locks[] = {
+	&__wasilibc_cwd_lockptr,
+	&__wasilibc_preopen_lockptr,
+	&__shm_inode_lockptr,
+	&__rlimit_lockptr,
+	&__eintr_handler_lockptr,
+};
+#define N_COPY_LOCKS (sizeof copy_locks / sizeof *copy_locks)
+
+/* time/timer_create.c: the child has no timers and no manager thread. */
+extern hidden void __fbx_timer_fork_child(void);
+static void dummy_child(void) { }
+weak_alias(dummy_child, __fbx_timer_fork_child);
+
 // firebox#AB2 — RLIMIT_NPROC fork admission control.
 //
 // Linux fails fork()/clone() with EAGAIN in copy_process when the calling
@@ -81,7 +116,6 @@ pid_t _Fork(int copy_mem)
 	}
 #endif
 	__block_all_sigs(&set);
-	__aio_atfork(-1);
 	LOCK(__abort_lock);
 #ifdef __wasilibc_unmodified_upstream
 #ifdef SYS_fork
@@ -99,14 +133,24 @@ pid_t _Fork(int copy_mem)
 	 * check through proc_fork, so the answer cannot go stale and the child does
 	 * not inherit one held by a thread it lacks. They are taken last, after
 	 * every libc lock fork() and this function hold: no mman lock holder takes
-	 * a libc lock, so the order cannot invert (see __wasix_mman_fork_lock). */
-	const int mman_locked = copy_mem;
-	if (mman_locked && __wasix_mman_fork_lock())
+	 * a libc lock, so the order cannot invert (the rule is at mman.c's
+	 * g_window_op_lock). */
+	const int copy_locked = copy_mem;
+	if (copy_locked)
+		for (int i = 0; i < N_COPY_LOCKS; i++)
+			if (*copy_locks[i]) LOCK(*copy_locks[i]);
+	if (copy_locked && __wasix_mman_fork_lock())
 		err = __WASI_ERRNO_NOMEM;
 	else
 		err = __wasi_proc_fork(copy_mem, &pid);
-	if (mman_locked)
+	if (copy_locked) {
 		__wasix_mman_fork_unlock();
+		for (int i = N_COPY_LOCKS; i-- > 0; )
+			if (*copy_locks[i]) {
+				if (err == 0 && pid == 0) LOCK_FORK_CHILD(*copy_locks[i]);
+				else UNLOCK(*copy_locks[i]);
+			}
+	}
 	if (err != 0) {
 		/* firebox#87F/#XBX — TRANSLATE the WASI errno into the guest's own
 		 * numbering before it becomes `errno`. `__wasi_proc_fork` returns a
@@ -173,13 +217,23 @@ pid_t _Fork(int copy_mem)
 #endif
 		self->robust_list.off = 0;
 		self->robust_list.pending = 0;
+#ifndef __wasilibc_unmodified_upstream
+		/* Another thread's pthread_setschedparam() of this one may have
+		 * held it; the child's own pthread_exit takes it. */
+		self->killlock[0] = 0;
+#endif
 		self->next = self->prev = self;
 		__thread_list_lock = 0;
 		libc.threads_minus_1 = 0;
 		if (libc.need_locks) libc.need_locks = -1;
+		LOCK_FORK_CHILD(__abort_lock);
+		__aio_atfork(1);
+#ifndef __wasilibc_unmodified_upstream
+		__fbx_timer_fork_child();
+#endif
+	} else {
+		UNLOCK(__abort_lock);
 	}
-	UNLOCK(__abort_lock);
-	__aio_atfork(!ret);
 	__restore_sigs(&set);
 	return __syscall_ret(ret);
 }

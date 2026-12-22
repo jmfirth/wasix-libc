@@ -191,6 +191,15 @@ hidden void __firebox_lock_sweep_wake_one(volatile int *l)
 	 * UNLOCK already ran (healthy path — the common case), or we never
 	 * acquired the lock in this dynamic extent in the first place. */
 }
+
+/* See lock.h. The held-list entry goes too: left there, this thread's exit
+ * sweep would later free the lock under whichever thread then holds it, and
+ * every generation of fork children added another set. */
+hidden void __lock_fork_child(volatile int *l)
+{
+	__firebox_deregister_held_lock(l);
+	a_store(l, 0);
+}
 #endif
 
 void __lock(volatile int *l)

@@ -244,6 +244,8 @@ static volatile struct k_sigaction __eintr_handler_callbacks[_NSIG];
  * the futex "has waiters" bit (1) with a "signals blocked" flag and
  * deadlocks under re-entrant __wasm_signal dispatch. See issue #24. */
 volatile int __eintr_handler_lock[1];
+/* _Fork holds it across the copy (_Fork.c, copy_locks). */
+hidden volatile int *const __eintr_handler_lockptr = __eintr_handler_lock;
 
 /* Replace one signal action and its host-readable mirrors as one serialized
  * maintenance operation.
@@ -303,6 +305,8 @@ struct __fbx_sig_vfork_undo {
 	 * parent's blocked, raised, then unblocked SIGUSR1 never ran; Alpine
 	 * abbc135a7d39 runs it. */
 	int inline_delivery_depth;
+	/* firebox#5DN -- how many libc locks the vforking thread held. */
+	unsigned held_locks;
 	/* firebox#47K -- the child's pending set (struct __fbx_vfork_pend, which
 	 * follows this record in the block), and the one it replaced. */
 	struct __fbx_vfork_pend *pend, *pend_outer;
@@ -3000,6 +3004,7 @@ hidden void __fbx_sig_vfork_prepare(void *block)
 	u->handler_frames = __fbx_handler_frame_count;
 	u->abort_final_tid = __fbx_abort_final_tid;
 	u->inline_delivery_depth = __fbx_inline_delivery_depth;
+	u->held_locks = self ? self->firebox_held_locks_count : 0;
 	u->pend = (struct __fbx_vfork_pend *)(u + 1);
 	u->pend_outer = __fbx_vfork_pend;
 	u->outer = __fbx_sig_undo;
@@ -3072,6 +3077,23 @@ hidden void *__fbx_sig_vfork_abandoned(void *block)
 	__fbx_vfork_pend = u->pend_outer;
 	__fbx_sig_undo = 0;
 	return u;
+}
+
+/* firebox#5DN — the first step after __fbx_sig_vfork_leave: a child killed in
+ * a host call it made holding a libc lock (setrlimit's and sigaction's make
+ * one) never released it, and the parent, on the same thread, would wait for
+ * itself in the rest of the close. Frees what this thread took since the
+ * vfork(), as __pthread_exit does for an exiting thread. */
+hidden void __fbx_sig_vfork_unlock(void *block)
+{
+#ifdef _REENTRANT
+	struct __fbx_sig_vfork_undo *u = block;
+	struct pthread *self = __pthread_self();
+	if (!self) return;
+	while (self->firebox_held_locks_count > u->held_locks)
+		__firebox_lock_sweep_wake_one(
+			self->firebox_held_locks[self->firebox_held_locks_count - 1]);
+#endif
 }
 
 /* The rest of the close, after __fbx_sig_vfork_leave, with every signal on

@@ -79,8 +79,37 @@ static struct fbx_mq_queue g_queues[FBX_MQ_MAX_QUEUES];
 static struct fbx_mq_desc g_descs[FBX_MQ_MAX_DESC];
 static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void mq_lock(void) { pthread_mutex_lock(&g_mq_lock); }
-static void mq_unlock(void) { pthread_mutex_unlock(&g_mq_lock); }
+/* The holder's signal mask: application signals are blocked while the lock is
+ * held, so that a handler that forks, or uses a queue, does not wait for the
+ * thread it interrupted. Written only by the holder. */
+static sigset_t g_mq_sigs;
+static int g_mq_saved;
+
+static void mq_lock(void)
+{
+	sigset_t app, old;
+	sigfillset(&app);
+	int saved = pthread_sigmask(SIG_BLOCK, &app, &old) == 0;
+	pthread_mutex_lock(&g_mq_lock);
+	g_mq_sigs = old;
+	g_mq_saved = saved;
+}
+
+static void mq_unlock(void)
+{
+	const sigset_t old = g_mq_sigs;
+	const int saved = g_mq_saved;
+	pthread_mutex_unlock(&g_mq_lock);
+	if (saved) pthread_sigmask(SIG_SETMASK, &old, 0);
+}
+
+/* fork() holds the queues across the copy, before malloc's lock: a sender
+ * allocates and a receiver frees under them. */
+hidden void __fbx_mq_guest_atfork(int who)
+{
+	if (who < 0) mq_lock();
+	else mq_unlock();
+}
 
 /* Strip a single leading slash (POSIX names are "/name"); reject over-length.
  * Mirrors musl's public wrappers, which already strip before the syscall, so

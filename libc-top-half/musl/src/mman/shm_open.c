@@ -32,11 +32,10 @@
 static ino_t __wasix_shm_inodes[WASIX_SHM_INODE_MAX];
 static int __wasix_shm_inode_count;
 static volatile int __wasix_shm_inode_lock[1];
+hidden volatile int *const __shm_inode_lockptr = __wasix_shm_inode_lock;
 
 // firebox#2BB: a handler can be entered in the scan below (the #8B5 loop-header
-// signal poll) and can call mmap or fork. mmap's window path holds
-// g_window_op_lock while it waits for this lock, and fork takes that one, so a
-// handler that forks here closes the cycle with a thread mapping a window file.
+// signal poll) and can call mmap or fork, which both take this lock.
 // Application signals stay blocked from before the lock until after it is
 // released, the shape mman.c's own locks use (wasix_mman_sigs), and arrive
 // then. pthread_sigmask, not __block_app_sigs: its SIG_SETMASK delivers in

@@ -5,6 +5,7 @@
 #include "pthread_impl.h"
 #include "fork_impl.h"
 #include "stdio_impl.h"
+#include "aio_impl.h"
 #include "fbx_fork.h"
 
 static volatile int *const dummy_lockptr = 0;
@@ -22,6 +23,8 @@ weak_alias(dummy_lockptr, __timezone_lockptr);
 weak_alias(dummy_lockptr, __vmlock_lockptr);
 #else
 extern volatile int *const __gettext_lockptr;
+extern hidden volatile int *const __services_lockptr;
+weak_alias(dummy_lockptr, __services_lockptr);
 weak_alias(dummy_lockptr, __dlerror_lockptr);
 weak_alias(dummy_lockptr, __bump_lockptr);
 #endif
@@ -38,6 +41,9 @@ static volatile int *const *const atfork_locks[] = {
 	&__syslog_lockptr,
 	&__timezone_lockptr,
 	&__bump_lockptr,
+#ifndef __wasilibc_unmodified_upstream
+	&__services_lockptr,
+#endif
 };
 
 static void dummy(int x) { }
@@ -46,6 +52,18 @@ weak_alias(dummy, __fork_handler);
 #endif
 weak_alias(dummy, __malloc_atfork);
 weak_alias(dummy, __ldso_atfork);
+#ifndef __wasilibc_unmodified_upstream
+/* The locks below whose holders allocate, so fork takes them before malloc's.
+ * aio's was taken inside _Fork, after malloc's, against a thread submitting its
+ * first request on a descriptor (upstream musl moved it here for the same
+ * reason); the thread-key lock was not taken at all, nor was the guest message
+ * queues'. */
+extern hidden void __pthread_key_atfork(int);
+extern hidden void __fbx_mq_guest_atfork(int);
+weak_alias(dummy, __aio_atfork);
+weak_alias(dummy, __pthread_key_atfork);
+weak_alias(dummy, __fbx_mq_guest_atfork);
+#endif
 
 #ifdef __wasilibc_unmodified_upstream
 static void dummy_0(void) { }
@@ -201,6 +219,11 @@ pid_t _fork_internal(int copy_mem)
 	int need_locks = libc.need_locks > 0;
 	if (need_locks) {
 		__ldso_atfork(-1);
+#ifndef __wasilibc_unmodified_upstream
+		__pthread_key_atfork(-1);
+		__aio_atfork(-1);
+		__fbx_mq_guest_atfork(-1);
+#endif
 		__inhibit_ptc();
 		for (int i=0; i<sizeof atfork_locks/sizeof *atfork_locks; i++)
 			if (*atfork_locks[i]) LOCK(*atfork_locks[i]);
@@ -225,9 +248,14 @@ pid_t _fork_internal(int copy_mem)
 		for (int i=0; i<sizeof atfork_locks/sizeof *atfork_locks; i++)
 			if (*atfork_locks[i])
 				if (ret) UNLOCK(*atfork_locks[i]);
-				else **atfork_locks[i] = 0;
+				else LOCK_FORK_CHILD(*atfork_locks[i]);
 		if (!ret) reset_stdio_locks_in_child(self);
 		__release_ptc();
+#ifndef __wasilibc_unmodified_upstream
+		__fbx_mq_guest_atfork(!ret);
+		if (ret) __aio_atfork(0);   /* the child's is _Fork's */
+		__pthread_key_atfork(!ret);
+#endif
 		__ldso_atfork(!ret);
 	}
 #ifdef __wasilibc_unmodified_upstream

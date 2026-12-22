@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <uthash.h>
 #include "lock.h"
 #include "libc.h"
@@ -14,18 +15,23 @@ static int services_ready;
 static volatile int services_lock[1];
 #endif
 
-/* The lock is not on fork.c's lock list (a named lock pointer or an atfork
- * handler would be a new provider generation: the shared libc exports every
- * symbol and imports a table sized by the function addresses it takes). So a
- * fork child can inherit the lock held by a thread it does not have, and a
- * table that thread was half-way through building. A process with one thread
- * cannot have the lock legitimately held on entry, so it is cleared first; and
- * a table that is not marked ready is rebuilt from nothing. */
-static void services_lock_acquire(void) {
+/* On fork.c's lock list, before malloc's: building the table allocates. The
+ * application signals are blocked while it is held, so that a handler that
+ * forks does not wait for the thread it interrupted. */
 #ifdef _REENTRANT
-  if (!libc.threads_minus_1) services_lock[0] = 0;
+hidden volatile int *const __services_lockptr = services_lock;
 #endif
+
+static void services_lock_acquire(sigset_t *old, int *saved) {
+  sigset_t app;
+  sigfillset(&app);
+  *saved = pthread_sigmask(SIG_BLOCK, &app, old) == 0;
   LOCK(services_lock);
+}
+
+static void services_lock_release(const sigset_t *old, int saved) {
+  UNLOCK(services_lock);
+  if (saved) pthread_sigmask(SIG_SETMASK, old, 0);
 }
 
 services_entry_t *get_entry(const char *name) {
@@ -42,9 +48,11 @@ void add_entry(int idx, char *name, int svcs_len, const struct service *svc) {
 }
 
 void init_services(void) {
-	services_lock_acquire();
+	sigset_t old;
+	int saved;
+	services_lock_acquire(&old, &saved);
 	if (services_ready) {
-		UNLOCK(services_lock);
+		services_lock_release(&old, saved);
 		return;
 	}
 	services = NULL;
@@ -5035,5 +5043,5 @@ void init_services(void) {
 	};
 	add_entry(1000, "els", 2, svc_1000);
 	services_ready = 1;
-	UNLOCK(services_lock);
+	services_lock_release(&old, saved);
 }
