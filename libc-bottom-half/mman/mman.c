@@ -113,6 +113,9 @@ extern int __wasix_is_shm_inode(ino_t ino);
 // however this process ends — exit, _exit, exec, a fatal signal — not only at
 // msync/munmap. A writable regular file and a /dev/shm object take the same path.
 //   WASIX_SHM_FILE_MAP      map fd's object; *inout_offset := the window address.
+//   WASIX_SHM_FILE_MAP_READ_ONLY
+//                           MAP at the object's other window address, for read-
+//                           only views (firebox#WAR).
 //   WASIX_SHM_FILE_SYNC     msync: write the segment's stores to the file now.
 //   WASIX_SHM_FILE_UNMAP    this process no longer maps the object (its last
 //                           munmap of it).
@@ -137,6 +140,7 @@ extern int32_t __wasilibc_shm_file(uint32_t op, int fd, uint64_t len, uint64_t *
 #define WASIX_SHM_FILE_COPY_SYNC 7
 #define WASIX_SHM_FILE_COPY_UNMAP 8
 #define WASIX_SHM_FILE_HOLD 9
+#define WASIX_SHM_FILE_MAP_READ_ONLY 10
 
 // firebox#FE3: a mapping's own reference to the file open at `fd`, or of
 // another such reference. A Linux mapping holds its file without a descriptor:
@@ -177,6 +181,17 @@ static int wasix_copy_map(int fd, uintptr_t addr, size_t len, off_t offset, int 
 }
 
 static int wasix_fd_writable_raw(int fd);
+
+// firebox#WAR: whether a MAP_SHARED mapping of `fd` goes through the shared
+// window: it must show every later write to the object. A read-only mapping can
+// skip that only if its descriptor is read-only too. One open for writing is the
+// way SQLite, LMDB and others work: they change the file with pwrite() and read
+// it back through the mapping, and a copy made here gave them old pages. The
+// residual: with a read-only descriptor, a write by somebody else is not seen.
+static int wasix_shared_in_window(const struct stat *st, int prot, int fd) {
+    return __wasix_is_shm_inode(st->st_ino) ||
+           (S_ISREG(st->st_mode) && ((prot & PROT_WRITE) || wasix_fd_writable_raw(fd)));
+}
 
 static int wasix_copy_file(int fd) {
     struct stat st;
@@ -2614,7 +2629,9 @@ static void *wasix_window_adopt(uintptr_t base, int held, off_t offset, int prot
     // same addresses, so they cannot carry different protections: a PROT_READ
     // view over part of a read-write one would make the read-write one fault,
     // and nothing would restore it when the read-only view went. Refuse a view
-    // whose protection differs from an overlapping live view's instead.
+    // whose protection differs from an overlapping live view's instead. (#WAR: a
+    // file has a second place for its read-only views, so this takes an
+    // mprotect() of one view, or PROT_NONE beside PROT_READ.)
     int conflict = 0;
     {
         const uintptr_t end = addr + wasix_posix_extent(length);
@@ -2622,7 +2639,8 @@ static void *wasix_window_adopt(uintptr_t base, int held, off_t offset, int prot
         for (int i = 0; i < g_window_count && !conflict; i++) {
             const uintptr_t wa = g_window_maps[i].addr;
             if (wa < end && addr < wa + wasix_posix_extent(g_window_maps[i].length))
-                conflict = g_window_maps[i].prot != prot || g_window_maps[i].mixed;
+                conflict = wasix_host_prot(g_window_maps[i].prot) != wasix_host_prot(prot) ||
+                           g_window_maps[i].mixed;
         }
         wasix_window_lock_release();
     }
@@ -3045,7 +3063,7 @@ static void *wasix_mmap_fixed_replace(void *addr, size_t length, int prot, int f
     struct stat st;
     const int mappable =
         !anon && (flags & MAP_SHARED) != 0 && fd >= 0 && fstat(fd, &st) == 0 &&
-        (__wasix_is_shm_inode(st.st_ino) || (S_ISREG(st.st_mode) && (prot & PROT_WRITE) != 0));
+        wasix_shared_in_window(&st, prot, fd);
     int obj = -1, tried = 0;
     void *r = MAP_FAILED;
     for (;;) {
@@ -3445,7 +3463,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
     if ((flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) != 0) return MAP_FAILED;
-        if (__wasix_is_shm_inode(st.st_ino) || (S_ISREG(st.st_mode) && (prot & PROT_WRITE))) {
+        if (wasix_shared_in_window(&st, prot, fd)) {
             const uint64_t mask = WASIX_MMAN_SYS_PAGE_SIZE - 1;
             uint64_t end;
             if (offset < 0 || __builtin_add_overflow((uint64_t)offset, (uint64_t)length, &end) ||
@@ -3460,21 +3478,34 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
                 errno = ENOMEM;
                 return MAP_FAILED;
             }
-            const int held = wasix_hold_file(fd);
-            if (held < 0) return MAP_FAILED;
-            uint64_t base = 0;
-            // The host call and the adoption are one step for a munmap of
-            // another view of this file in another thread (g_window_op_lock).
-            wasix_window_op_acquire();
-            const int32_t err = __wasilibc_shm_file(WASIX_SHM_FILE_MAP, held, end & ~mask, &base);
-            void *r = MAP_FAILED;
-            if (!err)
-                r = wasix_window_adopt((uintptr_t)base, held, offset, prot, length, &st);
-            else
-                wasix_window_close(held);
-            wasix_window_op_release();
-            if (!err)
-                return r;
+            // firebox#WAR: a file has two places in the window, one for writable
+            // views and one for read-only ones, since one address cannot carry
+            // both protections. If views already there refuse this one (see
+            // wasix_window_adopt), the other place may take it. A runtime without
+            // the second place answers EINVAL.
+            const int read_only = !(prot & PROT_WRITE);
+            int32_t err = 0;
+            for (int i = 0; i < 2; i++) {
+                const int op = (i == 0) == read_only ? WASIX_SHM_FILE_MAP_READ_ONLY
+                                                     : WASIX_SHM_FILE_MAP;
+                const int held = wasix_hold_file(fd);
+                if (held < 0) return MAP_FAILED;
+                uint64_t base = 0;
+                // The host call and the adoption are one step for a munmap of
+                // another view of this file in another thread (g_window_op_lock).
+                wasix_window_op_acquire();
+                const int32_t e = __wasilibc_shm_file(op, held, end & ~mask, &base);
+                void *r = MAP_FAILED;
+                if (!e)
+                    r = wasix_window_adopt((uintptr_t)base, held, offset, prot, length, &st);
+                else
+                    wasix_window_close(held);
+                wasix_window_op_release();
+                if (r != MAP_FAILED)
+                    return r;
+                if (e != EINVAL || i == 0) err = e ? e : ENOMEM;
+                if (e && e != EINVAL) break;
+            }
             // ENOTSUP: this memory has no window. The browser copies through
             // its host-tracked protocol (#MH9) below. A native memory without
             // a window (wasm64 non-threaded with a large max, a non-Static
@@ -3486,7 +3517,8 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
                 errno = err;
                 return MAP_FAILED;
             }
-            fork_local = !wasix_copy_supported();
+            // A read-only copy has no stores a child could miss.
+            fork_local = (prot & PROT_WRITE) && !wasix_copy_supported();
         }
     }
 
