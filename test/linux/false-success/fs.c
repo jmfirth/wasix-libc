@@ -153,6 +153,57 @@ static int row_inet_families(void)
 	return ok;
 }
 
+/* A lookup for one family answers with that family only, and says "no data"
+ * rather than "no such name" when the name has other addresses. */
+static int row_lookup_family(int af, const char *want, const char *other)
+{
+	struct addrinfo hints = {0}, *res = NULL;
+	char text[INET6_ADDRSTRLEN];
+	hints.ai_family = af;
+	hints.ai_socktype = SOCK_STREAM;
+	int r = getaddrinfo("localhost", NULL, &hints, &res);
+	if (r) { WHY("getaddrinfo: %s", gai_strerror(r)); return 0; }
+	for (struct addrinfo *p = res; p; p = p->ai_next)
+		if (p->ai_family != af) { WHY("ai_family %d for %d", p->ai_family, af); return 0; }
+	freeaddrinfo(res);
+	hints.ai_flags = AI_NUMERICHOST;
+	if ((r = getaddrinfo(other, NULL, &hints, &res)) != EAI_NODATA) {
+		WHY("getaddrinfo(%s) = %d, want EAI_NODATA", other, r);
+		return 0;
+	}
+	struct hostent *h = gethostbyname2("localhost", af);
+	if (!h || h->h_addrtype != af || !h->h_addr_list[0]) { WHY("gethostbyname2: no address"); return 0; }
+	inet_ntop(af, h->h_addr_list[0], text, sizeof text);
+	if (strcmp(text, want)) { WHY("gethostbyname2: %s, want %s", text, want); return 0; }
+	if (gethostbyname2(other, af) || h_errno != NO_DATA) { WHY("gethostbyname2(%s): h_errno %d", other, h_errno); return 0; }
+	return 1;
+}
+
+/* gethostbyname2 refuses any other family. This is Firebox's answer, not
+ * Linux's, so the row is built for wasm only: Alpine succeeds, with h_length 4
+ * and IPv6 addresses cut to 4 bytes, and Debian's glibc aborts. */
+#ifdef __wasm__
+static int row_lookup_family_other(void)
+{
+	static const int families[] = { AF_UNSPEC, AF_UNIX, 99, -1 };
+	for (size_t i = 0; i < sizeof families / sizeof *families; i++) {
+		struct hostent he, *h = &he;
+		char buf[1024];
+		int herr = 0;
+		int r = gethostbyname2_r("localhost", families[i], &he, buf, sizeof buf, &h, &herr);
+		if (r != ENOTSUP || h || herr != NO_RECOVERY) {
+			WHY("family %d: %d, h_errno %d, want ENOTSUP and NO_RECOVERY", families[i], r, herr);
+			return 0;
+		}
+		if (gethostbyname2("localhost", families[i]) || h_errno != NO_RECOVERY) {
+			WHY("family %d: gethostbyname2: h_errno %d", families[i], h_errno);
+			return 0;
+		}
+	}
+	return 1;
+}
+#endif
+
 /* getaddrinfo ai_family / ai_socktype (address_family FROM on the resolver
  * path, sock_type by name). */
 static int row_getaddrinfo(const char *host, int want_family)
@@ -1182,6 +1233,11 @@ int main(int argc, char **argv)
 	ROW("sa_family_returns", row_inet_families());
 	ROW("getaddrinfo_numeric", row_getaddrinfo("127.0.0.1", AF_INET));
 	ROW("getaddrinfo_localhost", row_getaddrinfo("localhost", AF_INET));
+	ROW("lookup_family_inet", row_lookup_family(AF_INET, "127.0.0.1", "::1"));
+	ROW("lookup_family_inet6", row_lookup_family(AF_INET6, "::1", "127.0.0.1"));
+#ifdef __wasm__
+	ROW("lookup_family_other", row_lookup_family_other());
+#endif
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
 	ROW("dlopen_now_global", row_dlopen_global(libdir));

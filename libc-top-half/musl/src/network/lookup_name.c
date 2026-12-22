@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -80,7 +81,7 @@ static int name_from_hosts(struct address buf[static MAXADDRS], char canon[stati
 		case 0:
 			continue;
 		default:
-			badfam = EAI_NONAME;
+			badfam = EAI_NODATA;
 			break;
 		}
 
@@ -136,14 +137,19 @@ static int name_from_dns_search(struct address buf[static MAXADDRS], char canon[
   }
 
   for (int i = 0; (i < (int) naddrs) && (i < MAXADDRS); i++) {
-    buf[i] = (struct address){
-      .family = __fbx_wire_af_from(addrs[i].tag), /* census: address_family FROM */
+    /* The host resolves every family at once; keep what was asked for, as
+     * name_from_dns does by sending only that family's query. */
+    int af = __fbx_wire_af_from(addrs[i].tag);
+    if (family != AF_UNSPEC && family != af) continue;
+    buf[rv] = (struct address){
+      .family = af, /* census: address_family FROM */
       .scopeid = 0,
       .sortkey = 0,
     };
-    memcpy(buf[i].addr, &addrs[i].u, 16);
+    memcpy(buf[rv].addr, &addrs[i].u, 16);
     rv++;
   }
+  if (!rv && naddrs) rv = EAI_NODATA;
 
   cleanup:
     free(addrs);
