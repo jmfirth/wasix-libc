@@ -824,14 +824,15 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
 // munmap — and when a later MAP_FIXED replaces it — as the private-copy path's
 // do. -1 for every other fixed mapping. Before this a MAP_FIXED|MAP_SHARED file
 // mapping's stores were silently dropped (a false success).
+// The flags are bit-fields to keep a row small: the zeroed table is written when
+// a program starts, so every process holds all of it. Both registries' rows are
+// changed only under their lock.
 static struct {
     uintptr_t addr;
     size_t len;
-    int owned;
     int wb_fd;
-    int host_copy;
+    int src_fd;        // firebox#8PN: see `kind`
     off_t wb_off;
-    int anon_shared;   // firebox#6RT: MAP_SHARED anonymous (or /dev/zero) memory (fork refuses)
     int prot;          // firebox#KPQ: the entry's protection. firebox#8PN: exact —
                        // mprotect() of part of an entry splits it, as Linux splits
                        // a VMA, so DONTNEED can put back the protection it lifts
@@ -840,14 +841,16 @@ static struct {
     // and leaves shared memory alone (it is the object's). `src_fd` is a dup of
     // a MAP_PRIVATE file mapping's descriptor, its file read again from
     // `wb_off + (x - addr)`; -1 for every other kind.
-    int kind;          // WASIX_VMA_*
-    int src_fd;
+    unsigned kind : 3;        // WASIX_VMA_*
+    unsigned owned : 1;
+    unsigned host_copy : 1;
+    unsigned anon_shared : 1; // firebox#6RT: MAP_SHARED anonymous (or /dev/zero) memory (fork refuses)
     // #3HP: `wb_fd` is also held for a read-only MAP_SHARED file mapping whose
     // descriptor was open for writing, since mprotect() can make it writable;
     // its stores are written back only once it has been writable (`wb_armed`),
     // so a mapping never written does not write stale bytes over the file.
-    int wb_armed;
-    int forked;        // #3HP: as `struct map`'s
+    unsigned wb_armed : 1;
+    unsigned forked : 1;      // #3HP: as `struct map`'s
 } g_fixed_maps[WASIX_MMAN_FIXED_MAX];
 static int g_fixed_count;
 
@@ -1086,20 +1089,23 @@ static void wasix_pgf_unmap_locked(uintptr_t a, uintptr_t b) {
 static struct {
     uintptr_t addr;
     int fd;            // held (dup'd) backing fd — inode-pin AND writeback target
-    off_t offset;      // addr - offset is the base of the host segment
-    size_t length;     // user-requested mapping length (the writeback extent)
-    int writeback;     // 1 => regular-file MAP_SHARED PROT_WRITE (flush on sync)
+    unsigned writeback : 2;
+                       // 1 => regular-file MAP_SHARED PROT_WRITE (flush on sync)
                        // 2 => firebox#GAG: the host page cache owns the bytes;
                        //      msync/munmap tell the host (shm_file), the guest
                        //      never copies them itself
-    dev_t dev;         // firebox#MMP: the mapped object's identity, so a later
-    ino_t ino;         // mapping of the same object seeds from the window's bytes
-    int unshared;      // firebox#6RT: an unnamed object standing in for PRIVATE
+    unsigned unshared : 1;
+                       // firebox#6RT: an unnamed object standing in for PRIVATE
                        // memory (a MAP_FIXED|MAP_PRIVATE|MAP_ANON over a window
                        // address). A fork would share it, so fork() refuses.
-    int prot;          // firebox#KPQ: the mapping's protection, for mremap()
-    int mixed;         // #3HP: an mprotect() changed only part of the view, so
+    unsigned mixed : 1;
+                       // #3HP: an mprotect() changed only part of the view, so
                        // `prot` is not the protection of all of its pages
+    off_t offset;      // addr - offset is the base of the host segment
+    size_t length;     // user-requested mapping length (the writeback extent)
+    int prot;          // firebox#KPQ: the mapping's protection, for mremap()
+    dev_t dev;         // firebox#MMP: the mapped object's identity, so a later
+    ino_t ino;         // mapping of the same object seeds from the window's bytes
 } g_window_maps[WASIX_MMAN_WINDOW_MAX];
 static int g_window_count;
 
