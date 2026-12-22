@@ -10,6 +10,7 @@
 #include <__wasilibc_mq.h>
 #include <__wasilibc_rlimit.h>
 #include "lock.h"
+#include <signal.h>
 // firebox#1GJ: __wasix_resource_set_nofile + __WASI_ERRNO_* (api.h pulls in
 // api_firebox.h) — the host wire that makes RLIMIT_NOFILE actually enforced.
 #include <wasi/api.h>
@@ -62,15 +63,31 @@ static void do_setrlimit(void *p)
 // every symbol it defines and imports a function table sized by the addresses
 // it takes, so a named lock pointer or a handler is a new provider generation.
 // Both were tried (36280117, bd8256e0) and both minted one.
+// Application signals are blocked from before the lock until after it: the
+// holder calls the host and loops, both places a handler can start, and one
+// that calls setrlimit(), getrlimit() or fork() (which reads RLIMIT_NPROC)
+// would wait for the thread it interrupted.
 #ifdef _REENTRANT
 static volatile int rlimit_lock[1];
-#define RLIMIT_LOCK() do { \
-	if (!libc.threads_minus_1) rlimit_lock[0] = 0; \
-	LOCK(rlimit_lock); \
-} while (0)
-#else
-#define RLIMIT_LOCK() do { } while (0)
 #endif
+
+static void rlimit_acquire(sigset_t *old, int *saved)
+{
+	sigset_t app;
+	sigfillset(&app);
+	*saved = pthread_sigmask(SIG_BLOCK, &app, old) == 0;
+#ifdef _REENTRANT
+	if (!libc.threads_minus_1) rlimit_lock[0] = 0;
+#endif
+	LOCK(rlimit_lock);
+}
+
+static void rlimit_release(const sigset_t *old, int saved)
+{
+	UNLOCK(rlimit_lock);
+	if (saved) pthread_sigmask(SIG_SETMASK, old, 0);
+}
+
 static struct rlimit rlimits[RLIM_NLIMITS];
 static unsigned rlimit_set_mask;
 
@@ -167,9 +184,11 @@ static void get_stored_rlimit_locked(int resource, struct rlimit *rlim) {
 }
 
 void __wasilibc_get_stored_rlimit(int resource, struct rlimit *rlim) {
-	RLIMIT_LOCK();
+	sigset_t old;
+	int saved;
+	rlimit_acquire(&old, &saved);
 	get_stored_rlimit_locked(resource, rlim);
-	UNLOCK(rlimit_lock);
+	rlimit_release(&old, saved);
 }
 
 static int setrlimit_locked(int resource, const struct rlimit *rlim) {
@@ -273,7 +292,9 @@ hidden void __fbx_rlimit_vfork_end(void *block)
 	/* Only the closing vfork's own record (process/vfork.c). */
 	if (!undo || undo != block) return;
 	rlimit_undo = 0;
-	RLIMIT_LOCK();
+	sigset_t old;
+	int saved;
+	rlimit_acquire(&old, &saved);
 	for (int r = 0; r < RLIM_NLIMITS; r++) {
 		if (!(undo->dirty & (1u << r))) continue;
 		rlimits[r] = undo->lim[r];
@@ -281,7 +302,7 @@ hidden void __fbx_rlimit_vfork_end(void *block)
 	}
 	if (undo->dirty & ((1u << RLIMIT_DATA) | (1u << RLIMIT_AS)))
 		apply_memory_rlimits();
-	UNLOCK(rlimit_lock);
+	rlimit_release(&old, saved);
 	// A vfork child's own bracket closing: its parent's is open again.
 	rlimit_undo = undo->outer;
 }
@@ -312,9 +333,11 @@ int setrlimit(int resource, const struct rlimit *rlim)
 	}
 	return 0;
 #else
-	RLIMIT_LOCK();
+	sigset_t old;
+	int saved;
+	rlimit_acquire(&old, &saved);
 	int ret = setrlimit_locked(resource, rlim);
-	UNLOCK(rlimit_lock);
+	rlimit_release(&old, saved);
 	return ret;
 #endif
 }
