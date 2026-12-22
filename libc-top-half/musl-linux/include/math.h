@@ -58,9 +58,12 @@ static __inline unsigned __FLOAT_BITS(float __f)
 	__u.__f = __f;
 	return __u.__i;
 }
-static __inline unsigned long long __DOUBLE_BITS(double __f)
+/* Clang diagnoses ULL literals expanded at a C89 or C++98 call site,
+ * even in system macros. Keep the extension in a header declaration. */
+typedef unsigned long long __math_uint64_t;
+static __inline __math_uint64_t __DOUBLE_BITS(double __f)
 {
-	union {double __f; unsigned long long __i;} __u;
+	union {double __f; __math_uint64_t __i;} __u;
 	__u.__f = __f;
 	return __u.__i;
 }
@@ -70,24 +73,27 @@ static __inline unsigned long long __DOUBLE_BITS(double __f)
 	sizeof(x) == sizeof(double) ? __fpclassify(x) : \
 	__fpclassifyl(x) )
 
+#define __DOUBLE_ABS_MASK ((__math_uint64_t)-1>>1)
+#define __DOUBLE_INF_BITS ((__math_uint64_t)0x7ff<<52)
+
 #define isinf(x) ( \
 	sizeof(x) == sizeof(float) ? (__FLOAT_BITS(x) & 0x7fffffff) == 0x7f800000 : \
-	sizeof(x) == sizeof(double) ? (__DOUBLE_BITS(x) & -1ULL>>1) == 0x7ffULL<<52 : \
+	sizeof(x) == sizeof(double) ? (__DOUBLE_BITS(x) & __DOUBLE_ABS_MASK) == __DOUBLE_INF_BITS : \
 	__fpclassifyl(x) == FP_INFINITE)
 
 #define isnan(x) ( \
 	sizeof(x) == sizeof(float) ? (__FLOAT_BITS(x) & 0x7fffffff) > 0x7f800000 : \
-	sizeof(x) == sizeof(double) ? (__DOUBLE_BITS(x) & -1ULL>>1) > 0x7ffULL<<52 : \
+	sizeof(x) == sizeof(double) ? (__DOUBLE_BITS(x) & __DOUBLE_ABS_MASK) > __DOUBLE_INF_BITS : \
 	__fpclassifyl(x) == FP_NAN)
 
 #define isnormal(x) ( \
 	sizeof(x) == sizeof(float) ? ((__FLOAT_BITS(x)+0x00800000) & 0x7fffffff) >= 0x01000000 : \
-	sizeof(x) == sizeof(double) ? ((__DOUBLE_BITS(x)+(1ULL<<52)) & -1ULL>>1) >= 1ULL<<53 : \
+	sizeof(x) == sizeof(double) ? ((__DOUBLE_BITS(x)+((__math_uint64_t)1<<52)) & __DOUBLE_ABS_MASK) >= (__math_uint64_t)1<<53 : \
 	__fpclassifyl(x) == FP_NORMAL)
 
 #define isfinite(x) ( \
 	sizeof(x) == sizeof(float) ? (__FLOAT_BITS(x) & 0x7fffffff) < 0x7f800000 : \
-	sizeof(x) == sizeof(double) ? (__DOUBLE_BITS(x) & -1ULL>>1) < 0x7ffULL<<52 : \
+	sizeof(x) == sizeof(double) ? (__DOUBLE_BITS(x) & __DOUBLE_ABS_MASK) < __DOUBLE_INF_BITS : \
 	__fpclassifyl(x) > FP_INFINITE)
 
 int __signbit(double);
