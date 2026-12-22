@@ -153,10 +153,14 @@ static void fbx_vfork_close(void *open, int resume) {
 
 static void fbx_vfork_end(void *block) {
   // Records left open inside this one by a child killed in its own vfork():
-  // innermost first, each putting back what it recorded.
-  void *abandoned;
-  while (block && (abandoned = __fbx_sig_vfork_abandoned(block)))
-    fbx_vfork_close(abandoned, 0);
+  // innermost first, each putting back what it recorded. The first question is
+  // asked outside the loop, whose head is a delivery point: once it is entered
+  // every signal is blocked.
+  void *abandoned = block ? __fbx_sig_vfork_abandoned(block) : 0;
+  if (abandoned)
+    do
+      fbx_vfork_close(abandoned, 0);
+    while ((abandoned = __fbx_sig_vfork_abandoned(block)));
   void *open = __fbx_sig_vfork_leave(block);
   if (!open) {
     free(block);

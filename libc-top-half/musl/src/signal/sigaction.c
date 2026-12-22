@@ -310,8 +310,10 @@ struct __fbx_sig_vfork_undo {
 	/* firebox#47K -- the child's pending set (struct __fbx_vfork_pend, which
 	 * follows this record in the block), and the one it replaced. */
 	struct __fbx_vfork_pend *pend, *pend_outer;
-	/* The bracket this one was opened inside: a vfork child that vforks. */
+	/* The bracket this one was opened inside: a vfork child that vforks, and
+	 * how many brackets deep this one is. */
 	struct __fbx_sig_vfork_undo *outer;
+	int depth;
 };
 static __FBX_THREAD_LOCAL struct __fbx_sig_vfork_undo *__fbx_sig_undo;
 /* firebox#47K -- non-null exactly while this thread is a vfork child: its
@@ -3008,6 +3010,7 @@ hidden void __fbx_sig_vfork_prepare(void *block)
 	u->pend = (struct __fbx_vfork_pend *)(u + 1);
 	u->pend_outer = __fbx_vfork_pend;
 	u->outer = __fbx_sig_undo;
+	u->depth = u->outer ? u->outer->depth + 1 : 1;
 }
 
 /* In the child, first: from here this thread's pending set is the child's,
@@ -3065,16 +3068,21 @@ hidden void *__fbx_sig_vfork_leave(void *block)
  * ended B as A's child, and its bracket for C never closed. Leaves the
  * innermost such record, as leave() does, and returns it, for a close that
  * restores what it recorded and resumes nobody (__fbx_sig_vfork_end with
- * resume = 0); 0 when the open record is the caller's own, or not inside it. */
+ * resume = 0); 0 when the open record is the caller's own, or not inside it.
+ *
+ * The pending set becomes the CALLER's, the live process whose vfork() is
+ * returning, and not the one the record replaced: that was B's, which is freed
+ * with B, and a signal for A dispatched during this close was lost in it.
+ *
+ * Records on one thread nest, so the open one is inside the caller's exactly
+ * when it is deeper; walking `outer` instead is a loop, where a signal can be
+ * delivered while the dead child's dispositions are still in force. */
 hidden void *__fbx_sig_vfork_abandoned(void *block)
 {
-	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
-	if (!u || u == block) return 0;
-	struct __fbx_sig_vfork_undo *o = u->outer;
-	while (o && o != block) o = o->outer;
-	if (!o) return 0;
+	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo, *caller = block;
+	if (!u || u->depth <= caller->depth) return 0;
 	fbx_vfork_block_all();
-	__fbx_vfork_pend = u->pend_outer;
+	__fbx_vfork_pend = caller->pend_outer;
 	__fbx_sig_undo = 0;
 	return u;
 }
