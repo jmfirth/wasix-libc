@@ -1,4 +1,5 @@
 #include "pthread_impl.h"
+#include "lock.h"
 
 #ifndef __wasilibc_unmodified_upstream
 #include <common/clock.h>
@@ -187,6 +188,8 @@ int __pthread_cond_timedwait(pthread_cond_t *restrict c, pthread_mutex_t *restri
 	} else {
 		/* Lock barrier first to control wake order. */
 		lock(&node.barrier);
+		/* Never unlocked: it ends with this frame. */
+		LOCK_DIES(&node.barrier);
 	}
 
 relock:
