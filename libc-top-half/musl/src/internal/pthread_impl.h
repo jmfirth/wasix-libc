@@ -177,10 +177,12 @@ struct pthread {
 	 *
 	 * Sweep-wake fix shape: every successful __lock acquisition
 	 * records the lock-word address in this array; every __unlock
-	 * release removes it. __pthread_exit walks the array just before
-	 * __wasi_thread_exit and emits __wake(addr, INT_MAX, 1) for every
-	 * remaining entry — closing the orphan regardless of which side
-	 * of the asyncify state machine the teardown actually executed.
+	 * release removes it, as does LOCK_DIES (lock.h) for a lock whose
+	 * memory goes away while held. __pthread_exit walks the array just
+	 * before __wasi_thread_exit, stores 0 at every remaining address and
+	 * emits __wake(addr, INT_MAX, 1) — closing the orphan regardless of
+	 * which side of the asyncify state machine the teardown actually
+	 * executed.
 	 *
 	 * 16 slots is empirically ample — the deepest measured __lock
 	 * nesting in any cluster witness (Ruby gem install, Python
@@ -261,7 +263,7 @@ enum {
  * (__vi[8]) and wasm64 (__vi[14]) pthread_rwlock_t layouts, so this is an
  * ABI-safe internal use (no struct size/field change). 0 means "no write
  * owner"; a live thread's tid is always non-zero (main = 0x3fffffff, host-
- * allocated threads = 1..0x1fffffff), so 0 never collides with an owner.
+ * allocated threads count up from 1), so 0 never collides with an owner.
  * Used by pthread_rwlock_wrlock/timedwrlock to return EDEADLK on a self-
  * deadlocking re-acquire instead of blocking forever. */
 #define _rw_owner __u.__vi[3]
@@ -395,6 +397,13 @@ hidden void __tl_sync(pthread_t);
 
 #ifndef __wasilibc_unmodified_upstream
 #define WASIX_INITIAL_LOCK_TID 0x3fffffff
+/* firebox#RBJ — an owner no thread is, for lock words that hold a tid: a
+ * stream locked by getc or putc, which do not say by whom, and a robust mutex
+ * that is not recoverable. musl uses 0x3fffffff for both, above any Linux tid;
+ * here that is the initial thread's own tid, which took such a stream for its
+ * own and wrote to it unlocked. The host has no reserved ids: it counts up from
+ * 1 and would have to create a billion processes and threads to get here. */
+#define WASIX_NO_LOCK_TID 0x3ffffffe
 extern hidden int __wasilibc_initial_thread_id;
 #endif
 

@@ -16,12 +16,9 @@ int __lockfile(FILE *f)
 	 * an asyncify-rewound stdio call (fclose, fflush, fread, __fseeko,
 	 * ftell, fwrite, vfprintf — all 7 callers of __lockfile use the
 	 * FLOCK macro family) gets transparently woken at thread teardown
-	 * with no per-caller change. The pointer is stable: &f->lock is
-	 * inside the FILE struct, which outlives any individual stdio
-	 * call. Worst case (FILE freed before sweep): the address is dead
-	 * memory but Phase 9 just reads `addr` and emits __wake(addr,...)
-	 * which is harmless on freed memory in the asyncify class (no
-	 * dereference, just an opaque host-side wake). See work/tasks/473-*
+	 * with no per-caller change. The sweep stores 0 at the address
+	 * before it wakes, so the lock must be off the list before the FILE
+	 * is freed: fclose does that (firebox#H38). See work/tasks/473-*
 	 * and class_lesson_thread_teardown_via_guest_asyncify_escape. */
 	if (!owner) { __firebox_register_held_lock(&f->lock); return 1; }
 #else
@@ -45,8 +42,8 @@ void __unlockfile(FILE *f)
 	 * same ordering rationale as __unlock in __lock.c — a concurrent
 	 * __pthread_exit sweep on this thread must not observe the lock
 	 * as on-our-held-list AFTER it has been released to other
-	 * threads, or we'd emit a spurious wake on an address some other
-	 * stdio caller now legitimately holds. Note we deregister
+	 * threads, or it would release a lock some other stdio caller now
+	 * legitimately holds. Note we deregister
 	 * unconditionally (regardless of MAYBE_WAITERS): the held-list
 	 * entry exists for any acquire that returned 1 from __lockfile,
 	 * regardless of whether waiters arrived later. */

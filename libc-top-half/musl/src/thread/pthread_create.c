@@ -61,6 +61,10 @@ weak_alias(dummy_0, __membarrier_init);
  * re-sleep). Waking too few would leave waiters orphaned and defeat
  * the fix. priv=1 matches the __wake call inside __unlock.
  *
+ * The sweep WRITES to every address still on the list (0, then the wake), so
+ * a lock must leave the list before its memory goes away: see LOCK_DIES in
+ * lock.h (firebox#H38).
+ *
  * After the sweep, count is zeroed so a subsequent (impossible-but-
  * cheap-to-defend) re-entry doesn't double-wake. The array slots
  * are left as-is; they are unreachable once the count is zero.
@@ -286,12 +290,13 @@ _Noreturn void __pthread_exit(void *result)
 		firebox_pthread_exit_sweep_wake(self);
 		fbx_queue_exited_detached(self);
 #else
-		free(self->map_base);
 		/* firebox#456 Phase 9 — wake any waiters on locks this thread
 		 * acquired but did not release through a normal __unlock
 		 * (e.g. because the asyncify-rewound continuation skipped the
-		 * release). DETACHED-exit path. */
+		 * release). DETACHED-exit path. Before the free: the list it
+		 * reads is in the block (firebox#H38). */
 		firebox_pthread_exit_sweep_wake(self);
+		free(self->map_base);
 #endif
 		for (;;) __wasi_thread_exit(0);
 	}

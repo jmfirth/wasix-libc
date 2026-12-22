@@ -1,5 +1,6 @@
 #include "stdio_impl.h"
 #include <stdlib.h>
+#include "lock.h"
 
 #ifdef __wasilibc_unmodified_upstream
 static void dummy(FILE *f) { }
@@ -34,6 +35,9 @@ int fclose(FILE *f)
 	__ofl_unlock();
 
 	free(f->getln_buf);
+	/* Still held when the caller took it before the FLOCK above: flockfile,
+	 * or freopen closing the stream it failed on. */
+	LOCK_DIES(&f->lock);
 	free(f);
 
 	return r;

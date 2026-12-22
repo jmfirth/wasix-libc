@@ -1,4 +1,5 @@
 #include "pthread_impl.h"
+#include "lock.h"
 
 #ifndef __wasilibc_unmodified_upstream
 #include <common/clock.h>
@@ -68,8 +69,8 @@ static inline void unlock(volatile int *l)
 	 * same ordering rationale as __unlock in __lock.c and __unlockfile
 	 * in __lockfile.c (#473): a concurrent __pthread_exit sweep on this
 	 * thread must not observe the lock as on-our-held-list AFTER it has
-	 * been released to other threads, or we'd emit a spurious wake on
-	 * an address some other cv caller now legitimately holds. */
+	 * been released to other threads, or it would release a lock some
+	 * other cv caller now legitimately holds. */
 	__firebox_deregister_held_lock(l);
 #endif
 	if (a_swap(l, 0)==2)
@@ -85,8 +86,8 @@ static inline void unlock_requeue(volatile int *l, volatile int *r, int w)
 	 * either c->_c_lock or a node.barrier acquired via lock() above.
 	 * Without deregistration here, the held-list entry survives the
 	 * a_store(l, 0) release, and a subsequent __pthread_exit sweep
-	 * would emit a spurious wake on a lock-word some other waiter now
-	 * legitimately holds. */
+	 * would store 0 in a lock-word some other waiter now legitimately
+	 * holds. */
 	__firebox_deregister_held_lock(l);
 #endif
 	a_store(l, 0);
@@ -187,6 +188,8 @@ int __pthread_cond_timedwait(pthread_cond_t *restrict c, pthread_mutex_t *restri
 	} else {
 		/* Lock barrier first to control wake order. */
 		lock(&node.barrier);
+		/* Never unlocked: it ends with this frame. */
+		LOCK_DIES(&node.barrier);
 	}
 
 relock:

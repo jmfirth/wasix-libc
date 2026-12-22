@@ -7,7 +7,15 @@ __attribute__((__noinline__))
 #endif
 static int locking_getc(FILE *f)
 {
-	if (a_cas(&f->lock, 0, MAYBE_WAITERS-1)) __lockfile(f);
+	if (a_cas(&f->lock, 0, WASIX_NO_LOCK_TID)) {
+		/* firebox#H38 — __lockfile puts the lock on the thread's held-lock
+		 * list, so __unlockfile must take it off: the bare a_swap below
+		 * would leave it there for the thread's exit to write to. */
+		__lockfile(f);
+		int c = getc_unlocked(f);
+		__unlockfile(f);
+		return c;
+	}
 	int c = getc_unlocked(f);
 	if (a_swap(&f->lock, 0) & MAYBE_WAITERS)
 		__wake(&f->lock, 1, 1);

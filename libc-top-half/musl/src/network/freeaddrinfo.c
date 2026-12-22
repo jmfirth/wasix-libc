@@ -11,6 +11,8 @@ void freeaddrinfo(struct addrinfo *p)
 	struct aibuf *b = (void *)((char *)p - offsetof(struct aibuf, ai));
 	b -= b->slot;
 	LOCK(b->lock);
-	if (!(b->ref -= cnt)) free(b);
-	else UNLOCK(b->lock);
+	if (!(b->ref -= cnt)) {
+		LOCK_DIES(b->lock);
+		free(b);
+	} else UNLOCK(b->lock);
 }
