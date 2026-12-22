@@ -282,7 +282,7 @@ hidden void __fbx_rlimit_vfork_enter(void *block)
 	rlimit_undo = block;
 }
 
-hidden void __fbx_rlimit_vfork_end(void *block)
+hidden void __fbx_rlimit_vfork_close(void *block)
 {
 	struct rlimit_vfork_undo *undo = rlimit_undo;
 	/* Only the closing vfork's own record (process/vfork.c). */

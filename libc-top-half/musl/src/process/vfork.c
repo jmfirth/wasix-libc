@@ -89,13 +89,13 @@ hidden size_t __fbx_sig_vfork_size(void);
 hidden void __fbx_sig_vfork_prepare(void *);
 hidden void __fbx_sig_vfork_enter(void *);
 hidden void *__fbx_sig_vfork_leave(void *);
-hidden void __fbx_sig_vfork_end(void *, int);
+hidden void __fbx_sig_vfork_close(void *, int);
 hidden void __fbx_vfork_child_unlock(void);   // _Fork.c
 hidden void *__fbx_sig_vfork_abandoned(void *);
 hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_prepare(void *) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_enter(void *) __attribute__((__weak__));
-hidden void __fbx_rlimit_vfork_end(void *) __attribute__((__weak__));
+hidden void __fbx_rlimit_vfork_close(void *) __attribute__((__weak__));
 __attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __attribute__((__weak__));
 
 #define FBX_VFORK_ALIGN(n) (((n) + 15) & ~(size_t)15)
@@ -142,12 +142,12 @@ static void fbx_vfork_enter(void *block) {
 // returns to the parent only by _exit or exec).
 static void fbx_vfork_close(void *open, int resume) {
   __fbx_vfork_child_unlock();
-  if (__fbx_rlimit_vfork_end)
-    __fbx_rlimit_vfork_end((unsigned char *)open +
+  if (__fbx_rlimit_vfork_close)
+    __fbx_rlimit_vfork_close((unsigned char *)open +
                            FBX_VFORK_ALIGN(__fbx_sig_vfork_size()));
   if (__wasilibc_cwd_vfork_end)
     __wasilibc_cwd_vfork_end();
-  __fbx_sig_vfork_end(open, resume);
+  __fbx_sig_vfork_close(open, resume);
   free(open);
 }
 
@@ -419,5 +419,16 @@ _Noreturn void __vfork_restore() {
 }
 
 #endif /* __wasm_exception_handling__ */
+
+#ifndef __linux__
+/* The bracket's first shape. The legacy family links libc.so with --export-all,
+ * so these names were exports, and a libc that keeps its name keeps its
+ * exports. No program calls them, and the bracket they opened is gone, so a
+ * call stops the program. They go when the family does (firebox#B16). */
+hidden void __fbx_sig_vfork_begin(void *block) { abort(); }
+hidden void *__fbx_sig_vfork_end(void) { abort(); }
+hidden void __fbx_rlimit_vfork_begin(void *block) { abort(); }
+hidden void __fbx_rlimit_vfork_end(void) { abort(); }
+#endif
 
 #endif /* __wasilibc_unmodified_upstream */

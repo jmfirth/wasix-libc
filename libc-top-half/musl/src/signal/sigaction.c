@@ -275,7 +275,7 @@ hidden volatile int *const __eintr_handler_lockptr = __eintr_handler_lock;
  * (__fbx_sig_vfork_enter), so this thread's undo record is non-null exactly
  * while it is the vfork child. The first time the child
  * replaces a signal's action, the parent's action, flags and handler type are
- * saved; __fbx_sig_vfork_end(), on the parent's resume, puts back exactly the
+ * saved; __fbx_sig_vfork_close(), on the parent's resume, puts back exactly the
  * signals the child touched. A sibling thread of the parent is not the child,
  * has no record, and its sigaction() during the window stays the parent's, as
  * it would on Linux. The callback registration and the terminating-signal
@@ -506,7 +506,7 @@ __FBX_THREAD_LOCAL int __fbx_inline_delivery_depth;
  * has no later reader to mislead. A reset would open a window where the
  * polyfill has run and the field reads 0 — the exact false success this
  * removes. The one exception is a vfork child's _Exit, which returns into the
- * PARENT: __fbx_sig_vfork_end puts back the parent's value (firebox#J13), and
+ * PARENT: __fbx_sig_vfork_close puts back the parent's value (firebox#J13), and
  * the parent never ran the polyfill, so no such window opens. */
 volatile int __fbx_terminating_sig;
 
@@ -1071,7 +1071,7 @@ int __fbx_rtsigq_count(int sig) {
  *     child). The parent thread is suspended in vfork() and takes it when it
  *     resumes, so no host call is involved: __fbx_vfork_tkill_lender() pends
  *     it in the parent's own tables and the parent thread's own words, and
- *     __fbx_sig_vfork_end drains them once the parent's mask is back.
+ *     __fbx_sig_vfork_close drains them once the parent's mask is back.
  *
  * The host is not asked to tell the two apart: it sees a tid in both.
  */
@@ -3028,7 +3028,7 @@ hidden void __fbx_sig_vfork_enter(void *block)
 /* firebox#3TX — in the parent, first, as vfork() returns the child's pid.
  * Every signal is blocked on this thread and its pending set is the parent's
  * again, before any delivery point: a signal that arrives during the rest of
- * the close (__fbx_sig_vfork_end, whose locks are host calls) pends in the
+ * the close (__fbx_sig_vfork_close, whose locks are host calls) pends in the
  * parent's own set, judged by nobody until the parent's dispositions and mask
  * are back. The undo record is off too, so the rewrite is not itself
  * recorded. Stores only: the mask is written word by word, not by a loop.
@@ -3069,7 +3069,7 @@ hidden void *__fbx_sig_vfork_leave(void *block)
  * killed inside its own vfork() (A vforks B, B vforks C, C kills B): the host
  * ended B as A's child, and its bracket for C never closed. Leaves the
  * innermost such record, as leave() does, and returns it, for a close that
- * restores what it recorded and resumes nobody (__fbx_sig_vfork_end with
+ * restores what it recorded and resumes nobody (__fbx_sig_vfork_close with
  * resume = 0); 0 when the open record is the caller's own, or not inside it.
  *
  * The pending set becomes the CALLER's, the live process whose vfork() is
@@ -3091,7 +3091,7 @@ hidden void *__fbx_sig_vfork_abandoned(void *block)
 
 /* The rest of the close, after __fbx_sig_vfork_leave, with every signal on
  * this thread held pending in the parent's set. */
-hidden void __fbx_sig_vfork_end(void *block, int resume)
+hidden void __fbx_sig_vfork_close(void *block, int resume)
 {
 	struct __fbx_sig_vfork_undo *u = block;
 	LOCK(__eintr_handler_lock);
