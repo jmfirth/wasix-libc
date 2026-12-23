@@ -281,28 +281,12 @@ static int wasix_host_prot(int prot);
 // the first guest page-table allocation. Class lesson:
 // class_lesson_wasix_libc_emulated_mmap_unaligned.
 //
-// Layout after the fix (guard-page-prefix header):
-//
-//     base                                     base + WASIX_MMAN_PAGE_SIZE
-//     |                                         |
-//     v                                         v
-//     +-----------------------------------------+--------- ... ---------+
-//     | struct map header  | unused padding ... | user memory (length)  |
-//     +-----------------------------------------+--------- ... ---------+
-//     ^                                         ^
-//     | the allocator returns here              | returned to caller
-//
-// We allocate `length + WASIX_MMAN_PAGE_SIZE` bytes, page-aligned, from the
-// reservation allocator (wasix_res_alloc). The first page holds the header; the
-// remaining bytes are the user-visible mapping. The returned pointer is `base +
-// WASIX_MMAN_PAGE_SIZE`, which is page-aligned because base is.
-// Cost: one wasted page (4 KiB) per mmap — accepted as the price of
-// POSIX compliance for the emulated path.
-//
-// firebox#FWX: munmap()/msync() find a mapping's header through the private
-// fragment table (see g_frags), never by reading below an arbitrary addr; the
-// header is still `(struct map *)((char *)addr - WASIX_MMAN_PAGE_SIZE)` for the
-// mapping's FIRST byte.
+// The body of a mapping is page-aligned memory from the reservation allocator
+// (wasix_res_alloc) and nothing else. Its record (struct map) lay in a page in front of
+// it until a program was found to map that page itself: it had unmapped the range
+// around it, so by all it knew the page was free. What mman records lives in memory of
+// its own (wasix_own_alloc), which no unmapped range ever contains. munmap() and
+// msync() find a mapping through the fragment table (see g_frags, firebox#FWX).
 
 #define WASIX_MMAN_PAGE_SIZE ((size_t)4096)
 
@@ -320,10 +304,8 @@ static int wasix_host_prot(int prot);
 //   - the partial-page zero-fill extent past EOF for ordinary RW mappings
 //     (mmap/11-4/5/6).
 // It is DISTINCT from two other page constants that must NOT track it:
-//   - WASIX_MMAN_PAGE_SIZE (4096): the allocator-side alignment of an ordinary
-//     mapping's header-prefix page. A malloc-backing implementation detail — it
-//     numerically equals the POSIX page today, but is a separate concept
-//     (header-prefix layout, not POSIX addr/offset semantics).
+//   - WASIX_MMAN_PAGE_SIZE (4096): the granularity of mman's own allocators. It
+//     numerically equals the POSIX page today, but is a separate concept.
 //   - the host page (wasix_host_page(), measured: 4 KiB on x86-64 Linux, 16 KiB
 //     on Apple Silicon): the unit a mapping owns alone so the host can enforce
 //     its protections exactly (firebox#KPQ; it was a fixed 64 KiB before).
@@ -426,19 +408,8 @@ static int wasix_range_unmapped(const void *addr, size_t len) {
 // into the range of an unmapped one was found to lie on malloc's free list, so that
 // the next malloc() overwrote it.
 
-// firebox#7KH: a struct-tail poison marking an already-unmapped header. Before
-// #FWX it made a REPEATED munmap of a not-yet-reused range a DEFINED silent
-// `return 0` (Linux munmap of an unmapped range succeeds) instead of a
-// double-free / trap; since #FWX munmap never reads a header — an unmapped range
-// simply has no fragment — and the poison is kept only as a marker. It lives
-// at the END of struct map precisely so it
-// survives a free-list node clobbering the payload start. `dead_magic` is only
-// ever 0 (live, set explicitly at map time) or WASIX_MMAN_DEAD (poisoned), so the
-// guard never false-positives on a fresh mapping. NO ABORT / __builtin_trap /
-// unreachable is introduced anywhere on the munmap path (the #W7T ghost mandate).
-#define WASIX_MMAN_DEAD ((size_t)0xDEADD00Du)
-
 struct map {
+    uintptr_t addr;    // the first byte; a mapping's record is not next to it
     int prot;
     int flags;
     off_t offset;
@@ -447,20 +418,6 @@ struct map {
                        // (wasix_host_page, firebox#KPQ)
     int fd;
     int host_copy;
-    // firebox#SAH: host-mprotect bookkeeping.
-    //   prefix         distance from the user addr back to the allocation's base:
-    //                  one host page (wasix_host_page), so the body is host-page
-    //                  isolated and a host protection never reaches a neighbour
-    //                  (firebox#KPQ: every mapping; before it only one mapped with
-    //                  a sub-RW protection, at a fixed 64 KiB). The header
-    //                  always sits at addr - WASIX_MMAN_PAGE_SIZE either way, so
-    //                  munmap()/msync() header recovery is uniform.
-    //   host_protected 1 iff the body's host pages were mprotect'd to a sub-RW
-    //                  protection and must be restored to RW before they are given
-    //                  back (a still-PROT_NONE page handed
-    //                  back to the allocator would fault a normal access).
-    size_t prefix;
-    int host_protected;
     // firebox#6RT: 1 for MAP_SHARED anonymous memory (MAP_ANON, or a MAP_SHARED
     // of /dev/zero) that lives here, process-local, because no window took it.
     // fork() refuses while one lives (__wasix_mman_fork_lock), whatever its
@@ -487,15 +444,12 @@ struct map {
     // fork). See `wasix_shared_copy_upgrade_refused`.
     int forked;
     // firebox#FWX: fragment accounting, both guarded by g_vma_lock. `nfrags` is
-    // how many fragment-table entries point at this header; `inflight` how many
+    // how many fragment-table entries point at this record; `inflight` how many
     // pieces taken out of those fragments are still being released (or pinned by
     // msync) outside the lock. The backing is released exactly once, by whoever
     // drops the pair to (0, 0).
     size_t nfrags;
     size_t inflight;
-    // firebox#7KH: double-unmap poison, at the END of the struct so a reservation
-    // free-list node written at the payload start cannot reach it.
-    size_t dead_magic;   // 0 while live; WASIX_MMAN_DEAD once unmapped
 };
 
 // ── firebox#7KH: reservation allocator for private mappings ─────────────────────
@@ -522,7 +476,8 @@ struct wasix_res_node {
     struct wasix_res_node *next;   // next free extent, ascending address
     size_t len;                    // extent length, multiple of WASIX_MMAN_PAGE_SIZE
 };
-static struct wasix_res_node *g_res_free_head;
+static struct wasix_res_node *g_res_free_head;   // holes: unmapped, or never handed out
+static struct wasix_res_node *g_own_free_head;   // free memory of mman's own, see wasix_own_alloc
 
 // firebox#2BB: a signal handler may call mmap, munmap or fork, and a handler
 // runs on the thread it interrupts. If that thread holds one of the spinlocks
@@ -607,9 +562,9 @@ static uintptr_t wasix_res_grow(size_t pages) {
 // extent this is a repeated free (double-munmap of a reservation) — silently
 // ignore it: Linux munmap of an already-unmapped range succeeds, and a trap here
 // is forbidden (munmap/2-1, the #W7T ghost row). Caller holds g_res_lock.
-static void wasix_res_free_insert(uintptr_t base, size_t len) {
+static void wasix_list_insert(struct wasix_res_node **head, uintptr_t base, size_t len) {
     if (len == 0) return;
-    struct wasix_res_node **pp = &g_res_free_head;
+    struct wasix_res_node **pp = head;
     struct wasix_res_node *prev = NULL, *n;
     // Walk to the first extent at or past base.
     while ((n = *pp) != NULL && (uintptr_t)n < base) {
@@ -636,13 +591,17 @@ static void wasix_res_free_insert(uintptr_t base, size_t len) {
     *pp = nn;
 }
 
+static void wasix_res_free_insert(uintptr_t base, size_t len) {
+    wasix_list_insert(&g_res_free_head, base, len);
+}
+
 // First-fit carve of an `align`-aligned block of exactly `want` bytes (want a
 // multiple of WASIX_MMAN_PAGE_SIZE) from the free list. Head splinter [n, aligned)
 // and tail splinter [aligned+want, n_end) are 4096-granular (align ≥ 4096 and
 // every extent is 4096-granular, so a non-empty splinter is ≥ 4096 ≥ sizeof(node))
 // and stay on the list. Returns NULL if no extent fits. Caller holds g_res_lock.
-static void *wasix_res_carve(size_t align, size_t want) {
-    struct wasix_res_node **pp = &g_res_free_head;
+static void *wasix_list_carve(struct wasix_res_node **head, size_t align, size_t want) {
+    struct wasix_res_node **pp = head;
     struct wasix_res_node *n;
     while ((n = *pp) != NULL) {
         uintptr_t nbase = (uintptr_t)n;
@@ -690,7 +649,7 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
     wasix_res_lock_acquire();
 
     // (1) First-fit carve from the free list (reused memory — always stale).
-    void *r = wasix_res_carve(align, want);
+    void *r = wasix_list_carve(&g_res_free_head, align, want);
     if (r) {
         wasix_res_lock_release();
         *needs_zero = 1;
@@ -725,7 +684,7 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
                 } else {
                     wasix_res_free_insert(got, grown);   // foreign grow: fresh extent
                 }
-                r = wasix_res_carve(align, want);
+                r = wasix_list_carve(&g_res_free_head, align, want);
                 if (r) {
                     wasix_res_lock_release();
                     *needs_zero = 1;              // carve spans reused memory → stale
@@ -751,6 +710,100 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
     return (void *)base;
 }
 
+// ── firebox#MQ9: memory of mman's own ────────────────────────────────────────
+// The tables below and the mappings' records. A program may map any page it has
+// unmapped again with MAP_FIXED, so nothing mman needs may lie in such a page: this
+// memory comes from memory.grow and never touches the hole list. Its extents are
+// known, so that to every call here it is unmapped (wasix_own_overlaps). Each new
+// extent is as large as all before it, which keeps them few.
+#define WASIX_OWN_MAX 48
+static struct { uintptr_t a, b; } g_own[WASIX_OWN_MAX];
+static int g_own_count;
+
+static size_t wasix_own_round(size_t bytes) {
+    return (bytes + WASIX_MMAN_PAGE_SIZE - 1) & ~(size_t)(WASIX_MMAN_PAGE_SIZE - 1);
+}
+
+// Page-aligned memory for `bytes`, or NULL. Caller holds g_res_lock.
+static void *wasix_own_alloc_locked(size_t bytes) {
+    const size_t want = wasix_own_round(bytes);
+    if (want < bytes) return NULL;
+    void *r = wasix_list_carve(&g_own_free_head, WASIX_MMAN_PAGE_SIZE, want);
+    if (r != NULL) return r;
+    size_t have = 0;
+    for (int i = 0; i < g_own_count; i++) have += g_own[i].b - g_own[i].a;
+    size_t pages = want / 65536 + (want % 65536 != 0);
+    uintptr_t base = (uintptr_t)-1;
+    if (have / 65536 > pages && (base = wasix_res_grow(have / 65536)) != (uintptr_t)-1)
+        pages = have / 65536;
+    if (base == (uintptr_t)-1 && (base = wasix_res_grow(pages)) == (uintptr_t)-1) return NULL;
+    const uintptr_t end = base + pages * (size_t)65536;
+    if (g_own_count > 0 && g_own[g_own_count - 1].b == base) {
+        g_own[g_own_count - 1].b = end;
+    } else if (g_own_count < WASIX_OWN_MAX) {
+        g_own[g_own_count].a = base;
+        g_own[g_own_count++].b = end;
+    } else {
+        wasix_res_free_insert(base, end - base);
+        return NULL;
+    }
+    wasix_list_insert(&g_own_free_head, base, end - base);
+    return wasix_list_carve(&g_own_free_head, WASIX_MMAN_PAGE_SIZE, want);
+}
+
+static void *wasix_own_alloc(size_t bytes) {
+    wasix_res_lock_acquire();
+    void *r = wasix_own_alloc_locked(bytes);
+    wasix_res_lock_release();
+    return r;
+}
+
+static void wasix_own_free(void *p, size_t bytes) {
+    if (p == NULL) return;
+    wasix_res_lock_acquire();
+    wasix_list_insert(&g_own_free_head, (uintptr_t)p, wasix_own_round(bytes));
+    wasix_res_lock_release();
+}
+
+// Does [a, b) overlap memory of mman's own? Caller holds g_res_lock.
+static int wasix_own_overlaps_locked(uintptr_t a, uintptr_t b) {
+    for (int i = 0; i < g_own_count; i++)
+        if (g_own[i].a < b && a < g_own[i].b) return 1;
+    return 0;
+}
+
+// The mappings' records, a page of them at a time. Zeroed.
+union wasix_map_slot {
+    struct map m;
+    union wasix_map_slot *next;
+};
+static union wasix_map_slot *g_map_slots;
+
+static struct map *wasix_map_new(void) {
+    wasix_res_lock_acquire();
+    if (g_map_slots == NULL) {
+        union wasix_map_slot *page = wasix_own_alloc_locked(WASIX_MMAN_PAGE_SIZE);
+        for (size_t i = 0; page != NULL && i < WASIX_MMAN_PAGE_SIZE / sizeof *page; i++) {
+            page[i].next = g_map_slots;
+            g_map_slots = &page[i];
+        }
+    }
+    union wasix_map_slot *slot = g_map_slots;
+    if (slot != NULL) g_map_slots = slot->next;
+    wasix_res_lock_release();
+    if (slot == NULL) return NULL;
+    memset(slot, 0, sizeof *slot);
+    return &slot->m;
+}
+
+static void wasix_map_drop(struct map *m) {
+    union wasix_map_slot *slot = (union wasix_map_slot *)m;
+    wasix_res_lock_acquire();
+    slot->next = g_map_slots;
+    g_map_slots = slot;
+    wasix_res_lock_release();
+}
+
 // firebox#796: MAP_FIXED support for blink's wasm64 linear mapping.
 //
 // Blink built for wasm64 has CAN_64BIT=1 → HasLinearMapping() true → it places
@@ -772,7 +825,7 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
 // exactly as Linux trims and splits a VMA — munmap of any page-aligned range
 // unmaps whatever part of each entry it covers and leaves the rest mapped. Before
 // #FWX an entry was keyed by its start address alone: munmap of a sub-range that
-// did not begin at a start fell through to the malloc-header path and failed
+// did not begin at a start fell through to the private path and failed
 // EINVAL (jemalloc's chunk trim and blink's FreeVirtual under blink64 linear
 // mode, #FWX), and munmap of a HEAD sub-range dropped the WHOLE entry and donated
 // the still-live tail to the hole list, where the next NOREPLACE or anonymous
@@ -852,19 +905,17 @@ static void wasix_vma_lock_release(void) {
 }
 
 // ── firebox#FWX: the private-mapping fragment table ──────────────────────────
-// A malloc-/reservation-backed mapping keeps its struct map header in-band, one
-// page below its first byte, and before #FWX munmap/msync found it ONLY from
-// there — so they could act on a mapping only at its exact start, and munmap
+// Before #FWX munmap/msync acted on a mapping only at its exact start, and munmap
 // refused every other range with EINVAL ("We don't support partial munmapping").
 // Linux unmaps any page-aligned range: a sub-range, a range spanning several
 // mappings, a range with unmapped holes in it. Finding the mapping that covers an
 // arbitrary address needs an out-of-band index, so every live private mapping is
 // recorded here as one or more FRAGMENTS — [start, end) page ranges that all
-// point at the mapping's single header. munmap trims, removes or splits
+// point at the mapping's single record. munmap trims, removes or splits
 // fragments; the backing itself is released when its last fragment is gone and
 // no release of one of its pieces is still in flight (struct map nfrags/inflight).
-// The table's storage comes from the reservation allocator (never malloc), and it
-// grows by doubling. Unsorted: lookups are linear, as g_fixed_maps' always were.
+// The table's storage is mman's own (wasix_own_alloc), and it grows by doubling.
+// Unsorted: lookups are linear, as g_fixed_maps' always were.
 struct wasix_frag {
     uintptr_t start;
     uintptr_t end;
@@ -896,9 +947,9 @@ static size_t g_frag_cap;
 // stack are VMAs too), so they live here, as page ranges, rather than in the
 // three mapping registries: sorted, disjoint, merged when neighbours agree, and
 // never holding a range with no bit set. A new mapping starts with none of them
-// (mmap() clears its range) and munmap() drops them with the pages. The storage
-// comes from the reservation allocator and grows by doubling, like the fragment
-// table, and is guarded by g_vma_lock.
+// (mmap() clears its range) and munmap() drops them with the pages. The storage is
+// mman's own and grows by doubling, like the fragment table's, and is guarded by
+// g_vma_lock.
 #define WASIX_PG_LOCKED 1u
 #define WASIX_PG_WIPE 2u
 #define WASIX_PG_DONTFORK 4u
@@ -914,12 +965,6 @@ static struct wasix_pgflags *g_pgf;
 static size_t g_pgf_count;
 static size_t g_pgf_cap;
 
-// The bytes a table of `cap` `elt`-byte entries occupies in the reservation
-// allocator (it rounds every allocation to its page).
-static size_t wasix_table_bytes(size_t cap, size_t elt) {
-    return (cap * elt + WASIX_MMAN_PAGE_SIZE - 1) & ~(size_t)(WASIX_MMAN_PAGE_SIZE - 1);
-}
-
 // Room for `extra` more entries. Caller holds g_vma_lock; takes g_res_lock.
 static int wasix_pgf_reserve_locked(size_t extra) {
     if (g_pgf_count + extra <= g_pgf_cap) return 0;
@@ -929,15 +974,10 @@ static int wasix_pgf_reserve_locked(size_t extra) {
     }
     size_t bytes;
     if (__builtin_mul_overflow(ncap, sizeof(struct wasix_pgflags), &bytes)) return -1;
-    int needs_zero;
-    struct wasix_pgflags *n = wasix_res_alloc(WASIX_MMAN_PAGE_SIZE, bytes, &needs_zero);
+    struct wasix_pgflags *n = wasix_own_alloc(bytes);
     if (n == NULL) return -1;
     if (g_pgf_count) memcpy(n, g_pgf, g_pgf_count * sizeof *n);
-    if (g_pgf != NULL) {
-        wasix_res_lock_acquire();
-        wasix_res_free_insert((uintptr_t)g_pgf, wasix_table_bytes(g_pgf_cap, sizeof *n));
-        wasix_res_lock_release();
-    }
+    wasix_own_free(g_pgf, g_pgf_cap * sizeof *n);
     g_pgf = n;
     g_pgf_cap = ncap;
     return 0;
@@ -1601,7 +1641,7 @@ static int wasix_page_is_spare_locked(uintptr_t p) {
     }
     for (size_t i = 0; i < g_frag_count; i++) {
         const struct map *m = g_frags[i].hdr;
-        const uintptr_t body = (uintptr_t)m + WASIX_MMAN_PAGE_SIZE;
+        const uintptr_t body = m->addr;
         if (body + wasix_posix_extent(m->length) <= p && p < body + m->body_len) return 1;
     }
     return wasix_res_overlaps_hole(p, p + WASIX_MMAN_SYS_PAGE_SIZE);
@@ -1979,8 +2019,18 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
             errno = EEXIST;
             return MAP_FAILED;
         }
-        // Plain MAP_FIXED overwrites (Linux semantics). Whatever part of the span
-        // was a hole is taken off the list so it is never handed out twice.
+        // Plain MAP_FIXED overwrites (Linux semantics), but not what mman needs to
+        // go on. No mapping was ever there, so only a guessed address gets this.
+        if (wasix_own_overlaps_locked(target, span_end)) {
+            wasix_res_lock_release();
+            wasix_vma_lock_release();
+            if (wb_fd >= 0) (void)close(wb_fd);
+            if (src_fd >= 0) (void)close(src_fd);
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        // Whatever part of the span was a hole is taken off the list so it is never
+        // handed out twice.
         wasix_res_take_overlap(target, span_end);
     }
     const int tail = view && end < hp_end && wasix_res_take_range(end, hp_end);
@@ -2228,9 +2278,8 @@ static int wasix_mmap_check_file_preconditions(int prot, int flags, int fd,
 
 // ── firebox#FWX: private-fragment helpers (see the table note above) ─────────
 
-// The mapping's first byte: its header sits one WASIX_MMAN_PAGE_SIZE below it.
 static uintptr_t wasix_map_addr0(const struct map *m) {
-    return (uintptr_t)m + WASIX_MMAN_PAGE_SIZE;
+    return m->addr;
 }
 
 // The POSIX extent of a mapping: its length rounded up to the 4096 page. An
@@ -2241,7 +2290,7 @@ static size_t wasix_map_extent(const struct map *m) {
 }
 
 // Make room for `extra` more fragments. Caller holds g_vma_lock; takes g_res_lock.
-// Returns 0, or -1 when the reservation allocator is exhausted.
+// Returns 0, or -1 when memory is exhausted.
 static int wasix_frags_reserve(size_t extra) {
     if (g_frag_count + extra <= g_frag_cap) return 0;
     size_t ncap = g_frag_cap ? g_frag_cap : 256;
@@ -2250,17 +2299,10 @@ static int wasix_frags_reserve(size_t extra) {
     }
     size_t bytes;
     if (__builtin_mul_overflow(ncap, sizeof(struct wasix_frag), &bytes)) return -1;
-    int needs_zero;
-    struct wasix_frag *n = wasix_res_alloc(WASIX_MMAN_PAGE_SIZE, bytes, &needs_zero);
+    struct wasix_frag *n = wasix_own_alloc(bytes);
     if (n == NULL) return -1;
     if (g_frag_count) memcpy(n, g_frags, g_frag_count * sizeof(struct wasix_frag));
-    if (g_frags != NULL) {
-        size_t old = (g_frag_cap * sizeof(struct wasix_frag) + WASIX_MMAN_PAGE_SIZE - 1) &
-                     ~(size_t)(WASIX_MMAN_PAGE_SIZE - 1);
-        wasix_res_lock_acquire();
-        wasix_res_free_insert((uintptr_t)g_frags, old);
-        wasix_res_lock_release();
-    }
+    wasix_own_free(g_frags, g_frag_cap * sizeof(struct wasix_frag));
     g_frags = n;
     g_frag_cap = ncap;
     return 0;
@@ -2295,7 +2337,7 @@ static int wasix_map_is_writable_shared_file(const struct map *m) {
 }
 
 // Take ONE piece of [a, b) out of the fragment table: remove, trim or split the
-// first fragment that overlaps it, pin its header (inflight), and return 1; or 0
+// first fragment that overlaps it, pin its record (inflight), and return 1; or 0
 // when nothing in [a, b) is mapped. A split needs one free slot, which the caller
 // reserved before its first take. With `shared_only`, only fragments of writable
 // MAP_SHARED file mappings are considered (firebox#MMP). Caller holds g_vma_lock.
@@ -2344,7 +2386,7 @@ static int wasix_frags_would_split_locked(uintptr_t a, uintptr_t b, int shared_o
     return 0;
 }
 
-// The fragment containing `addr`, pinned (inflight) so its header outlives a
+// The fragment containing `addr`, pinned (inflight) so its record outlives a
 // concurrent munmap; NULL when no private mapping covers it. *end receives the
 // fragment's end. Caller holds g_vma_lock.
 static struct map *wasix_frags_pin_locked(uintptr_t addr, uintptr_t *end) {
@@ -2422,29 +2464,26 @@ static void wasix_res_give_back_locked(uintptr_t s, uintptr_t e) {
     }
 }
 
-static void wasix_res_give_back(void *base, size_t len) {
+// mmap() of `m` failed: its memory and its record go back. Keeps errno.
+static void wasix_map_abandon(struct map *m) {
     const int e = errno;
     wasix_vma_lock_acquire();
-    wasix_res_give_back_locked((uintptr_t)base, (uintptr_t)base + len);
+    wasix_res_give_back_locked(m->addr, m->addr + m->body_len);
     wasix_vma_lock_release();
+    wasix_map_drop(m);
     errno = e;
 }
 
-// Release the backing once no fragment and no in-flight piece remains. Every
+// Release the mapping once no fragment and no in-flight piece remains. Every
 // fragment piece already went back to the hole list on its own; what is left is the
-// header prefix, the host-page slack after the last page, and the dup'd fd.
+// host-page slack after the last page, the dup'd fd and the record.
 static void wasix_map_finalize(struct map *m) {
     const uintptr_t addr0 = wasix_map_addr0(m);
-    const size_t prefix = m->prefix;
-    const size_t ext = wasix_map_extent(m);
-    const size_t body_len = m->body_len;
     const int fd = m->fd;
-    // firebox#7KH: poison the header before releasing it (see WASIX_MMAN_DEAD).
-    m->dead_magic = WASIX_MMAN_DEAD;
     wasix_vma_lock_acquire();
-    wasix_res_give_back_locked(addr0 + ext, addr0 + body_len);
-    wasix_res_give_back_locked(addr0 - prefix, addr0);
+    wasix_res_give_back_locked(addr0 + wasix_map_extent(m), addr0 + m->body_len);
     wasix_vma_lock_release();
+    wasix_map_drop(m);
     if (fd >= 0) close(fd);
 }
 
@@ -3186,54 +3225,28 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
         }
     }
 
-    // firebox#SAH/#KPQ: the header lives in a host-page prefix, so the body starts
-    // on a host page of its own and a protection of the body never reaches the
-    // header. The header sits at addr - WASIX_MMAN_PAGE_SIZE (uniform
-    // munmap()/msync() recovery).
-    const size_t prefix = body_page;
-
-    // Compute allocation size: rounded body plus one full prefix page for the
-    // header. Overflow-check before allocating.
-    size_t buf_len = 0;
-    if (__builtin_add_overflow(body_len, prefix, &buf_len)) {
-        errno = ENOMEM;
-        return MAP_FAILED;
-    }
-
     // firebox#7KH: a mapping is a VMA reservation, not heap. `needs_zero` records
     // whether the memory is STALE: only when it is reused from the hole list (a fresh
-    // memory.grow extent is zero by wasm semantics). (base + prefix) is the
-    // user-visible mapping, prefix-aligned (host-page aligned) because base is.
+    // memory.grow extent is zero by wasm semantics). It is host-page aligned and
+    // body_len long, so the mapping has its host pages to itself (firebox#KPQ).
+    struct map *map = wasix_map_new();
     int needs_zero = 1;
-    void *base = wasix_res_alloc(prefix, buf_len, &needs_zero);
-    if (!base) {
+    void *base = map == NULL ? NULL : wasix_res_alloc(body_page, body_len, &needs_zero);
+    if (base == NULL) {
+        if (map != NULL) wasix_map_drop(map);
         errno = ENOMEM;                       // POSIX mmap exhaustion errno
         return MAP_FAILED;
     }
+    addr = base;
 
-    // User-visible mapping starts one prefix past the alloc base.
-    addr = (char *)base + prefix;
-
-    // Initialize the header — it sits exactly one WASIX_MMAN_PAGE_SIZE below the
-    // user addr regardless of prefix, so munmap()/msync() recover it uniformly
-    // (for a 4 KiB prefix this is `base` itself; for a larger host-page prefix
-    // it is the last 4 KiB slot of the prefix).
-    struct map *map = (struct map *)((char *)addr - WASIX_MMAN_PAGE_SIZE);
+    map->addr = (uintptr_t)addr;
     map->prot = prot;
     map->flags = flags;
     map->offset = offset;
     map->length = length;
     map->body_len = body_len;
-    map->prefix = prefix;
-    map->host_protected = 0;
     map->anon_shared = anon_shared;   // firebox#6RT: process-local, fork refuses
     map->fork_local = fork_local;     // #3HP: likewise
-    map->forked = 0;
-    map->host_copy = 0;
-    map->nfrags = 0;                  // firebox#FWX: registered below, once seeded
-    map->inflight = 0;
-    map->dead_magic = 0;              // live (poisoned to WASIX_MMAN_DEAD in munmap)
-    map->has_ino = 0;                 // firebox#MMP: set below for a file mapping
 
     // firebox#7C5/#7KH: the ENTIRE body must be zero up front, so the partial-page
     // tail [filelen, body_len) of a file mapping reads as zero (11-4/5/6) and an ANON
@@ -3266,7 +3279,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
             // and must preserve dup()'s errno (e.g. EMFILE) rather than
             // overwriting it with EINVAL. (The fd-validity precondition above
             // already caught EBADF; this guards the remaining dup failures.)
-            wasix_res_give_back(base, buf_len);
+            wasix_map_abandon(map);
             return MAP_FAILED;
         }
 
@@ -3276,7 +3289,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
                                wasix_posix_extent(length), offset, prot, 0) < 0) {
                 const int e = errno;
                 close(new_fd);
-                wasix_res_give_back(base, buf_len);
+                wasix_map_abandon(map);
                 errno = e;
                 return MAP_FAILED;
             }
@@ -3301,7 +3314,7 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
                 const int e = errno;
                 close(new_fd);
                 errno = e;
-                wasix_res_give_back(base, buf_len);
+                wasix_map_abandon(map);
                 return MAP_FAILED;
             }
             if (nread == 0)
@@ -3361,10 +3374,8 @@ static void *wasix_mmap_impl(void *addr, size_t length, int prot, int flags,
     // exactly the no-MMU degradation the browser profile declares via
     // sysconf(_SC_MEMORY_PROTECTION) == -1. `body_len` is host-page aligned, so
     // the host mprotect covers whole host pages that back ONLY this mapping.
-    if (enforce &&
-        __wasilibc_mprotect_host((uintptr_t)addr, body_len, wasix_host_prot(prot)) == 0) {
-        map->host_protected = 1;
-    }
+    if (enforce)
+        (void)__wasilibc_mprotect_host((uintptr_t)addr, body_len, wasix_host_prot(prot));
 
     // firebox#FWX: record the mapping in the fragment table, so munmap/msync can
     // find it from ANY address inside it. firebox#9VY-24: the fragment counts
@@ -3438,8 +3449,8 @@ int munmap(void *addr, size_t length) {
     // hold, so the unmap is atomic: no other thread can map into a piece this
     // call has freed and then have this call unmap it as well. The fixed registry
     // is trimmed in place (bookkeeping, plus the owned pieces' return to the hole
-    // list). The private pieces are collected — into a stack buffer, or one from
-    // the reservation allocator when many fragments overlap — and released after
+    // list). The private pieces are collected — into a stack buffer, or one of
+    // mman's own when many fragments overlap — and released after
     // the lock is dropped: write-back, the host-protection lift, the hole-list
     // return and the backing's final release run syscalls. Every
     // shortfall (a split slot, the piece buffer) is ENOMEM before anything has
@@ -3457,10 +3468,8 @@ int munmap(void *addr, size_t length) {
         return -1;
     }
     if (n > sizeof stack_pcs / sizeof stack_pcs[0]) {
-        int needs_zero;
-        pcs_bytes = (n * sizeof(struct wasix_piece) + WASIX_MMAN_PAGE_SIZE - 1) &
-                    ~(size_t)(WASIX_MMAN_PAGE_SIZE - 1);
-        pcs = wasix_res_alloc(WASIX_MMAN_PAGE_SIZE, pcs_bytes, &needs_zero);
+        pcs_bytes = n * sizeof(struct wasix_piece);
+        pcs = wasix_own_alloc(pcs_bytes);
         if (pcs == NULL) {
             wasix_vma_lock_release();
             errno = ENOMEM;
@@ -3469,11 +3478,7 @@ int munmap(void *addr, size_t length) {
     }
     if (wasix_fixed_unmap_locked(a, b) != 0) {
         wasix_vma_lock_release();
-        if (pcs_bytes) {
-            wasix_res_lock_acquire();
-            wasix_res_free_insert((uintptr_t)pcs, pcs_bytes);
-            wasix_res_lock_release();
-        }
+        if (pcs_bytes) wasix_own_free(pcs, pcs_bytes);
         errno = ENOMEM;
         return -1;
     }
@@ -3483,11 +3488,7 @@ int munmap(void *addr, size_t length) {
     wasix_pgf_unmap_locked(a, b);
     wasix_vma_lock_release();
     for (size_t i = 0; i < k; i++) wasix_piece_release(&pcs[i]);
-    if (pcs_bytes) {
-        wasix_res_lock_acquire();
-        wasix_res_free_insert((uintptr_t)pcs, pcs_bytes);
-        wasix_res_lock_release();
-    }
+    if (pcs_bytes) wasix_own_free(pcs, pcs_bytes);
     return 0;
 }
 
@@ -3503,7 +3504,7 @@ int msync (void *addr, size_t length, int flags) {
     // standalone msync/* tests never call mlockall, so g_mlock_mode==0 for them ->
     // no spurious EBUSY. (A per-range lock model is possible but the coarse
     // MCL_CURRENT-active flag is faithful for the corpus, and window mappings carry
-    // no struct map header to hang per-range state on.)
+    // no struct map to hang per-range state on.)
     if ((flags & MS_INVALIDATE) && (wasix_mlock_mode() & MCL_CURRENT)) {
         errno = EBUSY;
         return -1;
@@ -3588,12 +3589,12 @@ int msync (void *addr, size_t length, int flags) {
 }
 
 // firebox#25D: does [a, b) overlap a HOLE mman itself tracks (a munmap'd owned
-// range, or an unused tail of a grow)? Those are the only in-bounds pages mman can
-// PROVE are unmapped. Takes g_res_lock.
+// range, or an unused tail of a grow), or memory of mman's own? Those are the only
+// in-bounds pages mman can PROVE are unmapped. Takes g_res_lock.
 static int wasix_res_overlaps_hole(uintptr_t a, uintptr_t b) {
-    int hit = 0;
     wasix_res_lock_acquire();
-    for (struct wasix_res_node *n = g_res_free_head; n != NULL; n = n->next) {
+    int hit = wasix_own_overlaps_locked(a, b);
+    for (struct wasix_res_node *n = g_res_free_head; n != NULL && !hit; n = n->next) {
         uintptr_t nbase = (uintptr_t)n;
         if (nbase >= b) break;                    // address-ordered
         if (nbase + n->len > a) { hit = 1; break; }
@@ -3735,8 +3736,7 @@ static uintptr_t wasix_min_above(uintptr_t m, uintptr_t v, uintptr_t x) {
 // (the order munmap() and mremap() use). Memory none of them owns is a hole
 // when it is outside linear memory, on the reservation allocator's hole list,
 // or mman's own — a private mapping's allocation outside its fragments (the
-// header prefix, the host-page slack, a piece munmap() could not free) and the
-// two tables. Everything else (static data, the stack, the malloc heap) is
+// host-page slack) and mman's own memory. Everything else (static data, the stack, the malloc heap) is
 // private anonymous memory of unknown protection: on Linux it is a private
 // VMA too. Caller holds g_vma_lock; takes g_window_lock and g_res_lock.
 static void wasix_seg_at_locked(uintptr_t x, uintptr_t lim, struct wasix_seg *g) {
@@ -3805,7 +3805,7 @@ static void wasix_seg_at_locked(uintptr_t x, uintptr_t lim, struct wasix_seg *g)
         for (size_t i = 0; i < g_frag_count; i++) {
             end = wasix_min_above(end, g_frags[i].start, x);
             const struct map *m = g_frags[i].hdr;
-            const uintptr_t lo = wasix_map_addr0(m) - m->prefix;
+            const uintptr_t lo = wasix_map_addr0(m);
             const uintptr_t hi = wasix_map_addr0(m) + m->body_len;
             if (lo <= x && x < hi) {
                 hole = 1;
@@ -3814,25 +3814,18 @@ static void wasix_seg_at_locked(uintptr_t x, uintptr_t lim, struct wasix_seg *g)
                 end = wasix_min_above(end, lo, x);
             }
         }
-        const uintptr_t tables[2][2] = {
-            {(uintptr_t)g_frags,
-             (uintptr_t)g_frags + wasix_table_bytes(g_frag_cap, sizeof(struct wasix_frag))},
-            {(uintptr_t)g_pgf,
-             (uintptr_t)g_pgf + wasix_table_bytes(g_pgf_cap, sizeof(struct wasix_pgflags))},
-        };
-        for (int i = 0; i < 2; i++) {
-            if (tables[i][0] == tables[i][1]) continue;
-            if (tables[i][0] <= x && x < tables[i][1]) {
-                hole = 1;
-                if (tables[i][1] < end) end = tables[i][1];
-            } else {
-                end = wasix_min_above(end, tables[i][0], x);
-            }
-        }
         const uintptr_t mem = (uintptr_t)__builtin_wasm_memory_size(0) * (uintptr_t)65536;
         if (x >= mem) hole = 1;
         else if (mem < end) end = mem;
         wasix_res_lock_acquire();
+        for (int i = 0; i < g_own_count; i++) {
+            if (g_own[i].a <= x && x < g_own[i].b) {
+                hole = 1;
+                if (g_own[i].b < end) end = g_own[i].b;
+            } else {
+                end = wasix_min_above(end, g_own[i].a, x);
+            }
+        }
         for (struct wasix_res_node *n = g_res_free_head; n != NULL; n = n->next) {
             const uintptr_t nb = (uintptr_t)n;
             if (nb >= end) break;                 // address-ordered
@@ -4305,7 +4298,7 @@ void *mremap(void *, size_t, size_t, int, ...);
 // way one VMA has one), and hand the host the range.
 
 // Split the fragment that strictly contains `x` (start < x < end) into two with
-// the same header and protection, so a protection change can stop at `x`.
+// the same record and protection, so a protection change can stop at `x`.
 // Returns -1 when no fragment slot is left. Caller holds g_vma_lock.
 static int wasix_frags_split_at_locked(uintptr_t x) {
     for (size_t i = 0; i < g_frag_count; i++) {
@@ -4566,7 +4559,12 @@ static int wasix_mprotect_impl(void *addr, size_t len, int prot) {
             if (g_frags[i].end == pend && a0 + m->body_len > pend && nslack < 16) {
                 slack[nslack].a = pend;
                 slack[nslack].b = a0 + m->body_len;
-                nslack++;
+                // A page where the program has mapped something since is not slack.
+                for (int k = 0; k < g_fixed_count; k++)
+                    if (g_fixed_maps[k].addr < slack[nslack].b &&
+                        pend < g_fixed_maps[k].addr + g_fixed_maps[k].len)
+                        slack[nslack].b = g_fixed_maps[k].addr > pend ? g_fixed_maps[k].addr : pend;
+                nslack += slack[nslack].b > pend;
             }
         }
     }
@@ -4834,11 +4832,10 @@ static void *wasix_mremap_impl(void *old_address, size_t old_size, size_t new_si
     if (new_len == old_len && !(flags & MREMAP_FIXED) && !(flags & MREMAP_DONTUNMAP))
         return old_address;
 
-    // Grow (or move). The backing of a mapping here is one allocation with its
-    // header in front, which cannot be extended in place, so growth always moves —
-    // and without MREMAP_MAYMOVE that is ENOMEM, the Linux answer when the pages
-    // after the mapping are taken. Shared memory that lives only here cannot be moved:
-    // it is ONE object, and a copy would split it.
+    // Grow (or move). A mapping here is one allocation, which is not extended in
+    // place, so growth always moves, and without MREMAP_MAYMOVE that is ENOMEM, the
+    // Linux answer when the pages after the mapping are taken. Shared memory that
+    // lives only here cannot be moved: it is ONE object, and a copy would split it.
     if (!(flags & MREMAP_MAYMOVE) || v.anon_shared) {
         errno = ENOMEM;
         return MAP_FAILED;
