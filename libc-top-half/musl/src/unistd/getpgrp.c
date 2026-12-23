@@ -21,6 +21,11 @@
  * getpgid(0) here is total. If it ever were not, it would report -1/errno
  * rather than invent a pgid.
  */
+
+/* Nothing reads it any more. Shared libcs of this name have exported it since #388,
+ * and a new build under an old name keeps every name the old one had (firebox#R5M). */
+int __wasilibc_pgrp;
+
 pid_t getpgrp(void)
 {
 #ifdef __wasilibc_unmodified_upstream
