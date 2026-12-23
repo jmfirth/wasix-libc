@@ -839,11 +839,8 @@ static void wasix_map_drop(struct map *m) {
 #define WASIX_VMA_PRIVATE_FILE 2
 #define WASIX_VMA_SHARED_ANON 3
 #define WASIX_VMA_SHARED_FILE 4
-// `owned` (firebox#RZA): 1 iff mman PROVED the range unowned when it mapped it
-// (a MAP_FIXED_NOREPLACE success, or a MAP_FIXED that landed wholly in fresh
-// growth / a tracked hole). Only an owned range is handed back to the hole list
-// on munmap — donating memory mman never owned would let the reservation
-// allocator hand out someone else's live bytes. `len` is page-rounded.
+// Whose the memory under an entry is, is not in the entry: see g_held. `len` is
+// page-rounded.
 // `wb_fd`/`wb_off` (firebox#MMP): for a writable MAP_SHARED file mapping (#3HP:
 // or one that may become writable; see `wb_armed`), a dup of
 // its fd and the file offset of `addr`, so its stores reach the file at msync and
@@ -868,7 +865,6 @@ static struct {
     // a MAP_PRIVATE file mapping's descriptor, its file read again from
     // `wb_off + (x - addr)`; -1 for every other kind.
     unsigned kind : 3;        // WASIX_VMA_*
-    unsigned owned : 1;
     unsigned host_copy : 1;
     unsigned anon_shared : 1; // firebox#6RT: MAP_SHARED anonymous (or /dev/zero) memory (fork refuses)
     // #3HP: `wb_fd` is also held for a read-only MAP_SHARED file mapping whose
@@ -881,8 +877,6 @@ static struct {
     // of the mappings in g_window_maps are. `wb_fd` is the mapping's own reference,
     // and nothing is written back.
     unsigned view : 1;
-    // The rest of the entry's last host page is mman's and goes with the entry.
-    unsigned tail : 1;
 } g_fixed_maps[WASIX_MMAN_FIXED_MAX];
 static int g_fixed_count;
 
@@ -993,6 +987,78 @@ static size_t wasix_pgf_need_locked(uintptr_t a, uintptr_t b, unsigned set) {
         if (g_pgf[i].start < b && a < g_pgf[i].end) covered++;
     }
     return splits + (set ? covered + 1 : 0);
+}
+
+// ── firebox#WAR, firebox#SRN: pages that wait for a fixed mapping ────────────
+// Pages of the heap that no mapping owns, but that cannot be on the hole list yet: a
+// fixed mapping lies on them, or a shared one shows its file there, because it has
+// part of their host page. One rule covers every way such a page comes about (a
+// MAP_FIXED into a hole, a mapping unmapped under a fixed one, a shared mapping
+// unmapped in part), and one place takes it back: when a fixed mapping goes,
+// wasix_held_sweep_locked moves to the hole list what nothing covers or shows any
+// more. Until then nobody may write there, not even a hole list's links: the bytes
+// would go into the file.
+//
+// Memory that mman cannot prove to be nobody's (malloc's, static data) is never
+// here, so a MAP_FIXED on it and its munmap() give nothing away (firebox#RZA).
+//
+// Sorted, disjoint and merged; in mman's own memory. Changed only with g_vma_lock and
+// g_res_lock held.
+static struct wasix_range { uintptr_t a, b; } *g_held;
+static size_t g_held_count;
+static size_t g_held_cap;
+
+static int wasix_held_reserve_locked(size_t extra) {
+    if (g_held_count + extra <= g_held_cap) return 0;
+    size_t ncap = g_held_cap ? g_held_cap : 256, bytes;
+    while (ncap < g_held_count + extra)
+        if (__builtin_mul_overflow(ncap, (size_t)2, &ncap)) return -1;
+    if (__builtin_mul_overflow(ncap, sizeof *g_held, &bytes)) return -1;
+    struct wasix_range *n = wasix_own_alloc_locked(bytes);
+    if (n == NULL) return -1;
+    if (g_held_count) {
+        memcpy(n, g_held, g_held_count * sizeof *n);
+        wasix_list_insert(&g_own_free_head, (uintptr_t)g_held,
+                          wasix_own_round(g_held_cap * sizeof *n));
+    }
+    g_held = n;
+    g_held_cap = ncap;
+    return 0;
+}
+
+// Without room for the entry the pages are lost: never used again, so never twice.
+static void wasix_held_add_locked(uintptr_t a, uintptr_t b) {
+    if (a >= b || wasix_held_reserve_locked(1) != 0) return;
+    size_t i = 0, j;
+    while (i < g_held_count && g_held[i].b < a) i++;
+    for (j = i; j < g_held_count && g_held[j].a <= b; j++) {
+        if (g_held[j].a < a) a = g_held[j].a;
+        if (g_held[j].b > b) b = g_held[j].b;
+    }
+    memmove(&g_held[i + 1], &g_held[j], (g_held_count - j) * sizeof *g_held);
+    g_held_count = g_held_count + 1 - (j - i);
+    g_held[i].a = a;
+    g_held[i].b = b;
+}
+
+// Take [a, b), which lies in one entry, off the list. -1 without room for a split.
+static int wasix_held_cut_locked(uintptr_t a, uintptr_t b) {
+    if (wasix_held_reserve_locked(1) != 0) return -1;
+    size_t i = 0;
+    while (g_held[i].b <= a) i++;
+    const struct wasix_range r = g_held[i];
+    const size_t left = (r.a < a) + (b < r.b);
+    memmove(&g_held[i + left], &g_held[i + 1], (g_held_count - i - 1) * sizeof *g_held);
+    g_held_count = g_held_count + left - 1;
+    if (r.a < a) {
+        g_held[i].a = r.a;
+        g_held[i++].b = a;
+    }
+    if (b < r.b) {
+        g_held[i].a = b;
+        g_held[i].b = r.b;
+    }
+    return 0;
 }
 
 // Insert `e` at index `i`. Caller reserved the slot.
@@ -1546,36 +1612,12 @@ static int wasix_fixed_overlaps(uintptr_t a, uintptr_t b) {
     return 0;
 }
 
-// firebox#RZA: remove [a, b) from the hole list iff it lies WHOLLY inside ONE
-// free extent — the only case in which mman can prove nobody owns it. Returns 1
-// on success (the range now belongs to the caller), 0 otherwise (list
-// untouched). a and b are WASIX_MMAN_PAGE_SIZE-aligned, as is every extent, so a
-// non-empty splinter is >= 4096 >= sizeof(node). Caller holds g_res_lock.
-static int wasix_res_take_range(uintptr_t a, uintptr_t b) {
-    struct wasix_res_node **pp = &g_res_free_head;
-    struct wasix_res_node *n;
-    while ((n = *pp) != NULL) {
-        uintptr_t nbase = (uintptr_t)n;
-        uintptr_t nend = nbase + n->len;
-        if (nbase > a) return 0;              // address-ordered: nothing further can contain a
-        if (a < nend) {
-            if (b > nend) return 0;           // runs past this extent into owned memory
-            struct wasix_res_node *chain = n->next;
-            if (nend > b) {
-                struct wasix_res_node *t = (struct wasix_res_node *)b;
-                t->len = (size_t)(nend - b);
-                t->next = chain;
-                chain = t;
-            }
-            if (a > nbase) {
-                n->len = (size_t)(a - nbase);
-                n->next = chain;
-                chain = n;
-            }
-            *pp = chain;
-            return 1;
-        }
-        pp = &n->next;
+// firebox#RZA: does [a, b) lie WHOLLY inside ONE hole? The only case in which mman can
+// prove that nobody owns it. Caller holds g_res_lock.
+static int wasix_res_is_hole(uintptr_t a, uintptr_t b) {
+    for (const struct wasix_res_node *n = g_res_free_head; n != NULL; n = n->next) {
+        if ((uintptr_t)n > a) return 0;       // address-ordered: nothing further can contain a
+        if (a < (uintptr_t)n + n->len) return b <= (uintptr_t)n + n->len;
     }
     return 0;
 }
@@ -1583,14 +1625,20 @@ static int wasix_res_take_range(uintptr_t a, uintptr_t b) {
 // firebox#RZA: remove EVERY part of [a, b) from the hole list, whatever else it
 // overlaps. A plain MAP_FIXED overwrites what is there (Linux semantics), and the
 // bytes it now occupies must never be carved out again by the reservation
-// allocator. Caller holds g_res_lock.
-static void wasix_res_take_overlap(uintptr_t a, uintptr_t b) {
+// allocator. They wait in g_held for the mapping to go (`hold`), or are lost if there
+// will be no entry for it. Returns -1, nothing changed, without memory for g_held.
+// Caller holds g_vma_lock and g_res_lock.
+static int wasix_res_take_overlap(uintptr_t a, uintptr_t b, int hold) {
+    size_t pieces = 1;
+    for (const struct wasix_res_node *h = g_res_free_head; h != NULL && (uintptr_t)h < b; h = h->next)
+        pieces += (uintptr_t)h + h->len > a;
+    if (hold && wasix_held_reserve_locked(pieces) != 0) return -1;
     struct wasix_res_node **pp = &g_res_free_head;
     struct wasix_res_node *n;
     while ((n = *pp) != NULL) {
         uintptr_t nbase = (uintptr_t)n;
         uintptr_t nend = nbase + n->len;
-        if (nbase >= b) return;
+        if (nbase >= b) break;
         if (nend <= a) { pp = &n->next; continue; }
         struct wasix_res_node *chain = n->next;
         struct wasix_res_node **next_pp = pp;
@@ -1608,23 +1656,70 @@ static void wasix_res_take_overlap(uintptr_t a, uintptr_t b) {
         }
         *pp = chain;
         pp = next_pp;
+        if (hold) wasix_held_add_locked(nbase > a ? nbase : a, nend < b ? nend : b);
     }
+    return 0;
 }
 
-// firebox#WAR: shrink [*s, *e), which was unmapped, to the host pages that no
-// shared mapping shows any more. Only they are ordinary memory again.
-// Caller holds g_vma_lock.
-static void wasix_view_trim_locked(uintptr_t *s, uintptr_t *e) {
+// The first part of [s, e) on which a fixed mapping lies (`shown`: or that a shared
+// one shows, having part of the host page). Returns where it begins, e if there is
+// none, and in *after where it ends. Caller holds g_vma_lock.
+static uintptr_t wasix_fixed_next_locked(uintptr_t s, uintptr_t e, int shown, uintptr_t *after) {
     const uintptr_t hp = wasix_host_page();
-    const uintptr_t lo = *s & ~(hp - 1), hi = (*e + hp - 1) & ~(hp - 1);
+    uintptr_t next = e;
+    *after = e;
     for (int i = 0; i < g_fixed_count; i++) {
-        if (!g_fixed_maps[i].view) continue;
-        const uintptr_t fa = g_fixed_maps[i].addr;
-        const uintptr_t fb = fa + g_fixed_maps[i].len;
-        if (fa < lo + hp && lo < fb && *s < lo + hp) *s = lo + hp;
-        if (fa < hi && hi - hp < fb && *e > hi - hp) *e = hi - hp;
+        uintptr_t fa = g_fixed_maps[i].addr;
+        uintptr_t fb = fa + g_fixed_maps[i].len;
+        if (shown && g_fixed_maps[i].view) {
+            fa &= ~(hp - 1);
+            fb = (fb + hp - 1) & ~(hp - 1);
+        }
+        if (fa < s) fa = s;
+        if (fa < next && s < fb) {
+            next = fa;
+            *after = fb < e ? fb : e;
+        }
     }
-    if (*s > *e) *s = *e;
+    return next;
+}
+
+// Is some page of [a, b) in g_held with no fixed mapping on it? The program has none
+// there. Caller holds g_vma_lock.
+static int wasix_held_unmapped_locked(uintptr_t a, uintptr_t b) {
+    for (size_t i = 0; i < g_held_count; i++) {
+        uintptr_t s = g_held[i].a > a ? g_held[i].a : a;
+        const uintptr_t e = g_held[i].b < b ? g_held[i].b : b;
+        while (s < e) {
+            uintptr_t after;
+            if (wasix_fixed_next_locked(s, e, 0, &after) != s) return 1;
+            s = after;
+        }
+    }
+    return 0;
+}
+
+// Fixed mappings in [a, b) are gone: what no other one covers or shows is free.
+// Any host protection is lifted first: the free-list node is written into the piece,
+// and the next owner expects RW. Caller holds g_vma_lock; takes g_res_lock.
+static void wasix_held_sweep_locked(uintptr_t a, uintptr_t b) {
+    for (size_t i = 0; a < b;) {
+        while (i < g_held_count && g_held[i].b <= a) i++;
+        if (i == g_held_count || g_held[i].a >= b) return;
+        const uintptr_t s = g_held[i].a > a ? g_held[i].a : a;
+        uintptr_t after;
+        const uintptr_t e =
+            wasix_fixed_next_locked(s, g_held[i].b < b ? g_held[i].b : b, 1, &after);
+        a = after;
+        if (s == e) continue;
+        a = e;
+        wasix_host_widen_rw(s, (size_t)(e - s));
+        wasix_res_lock_acquire();
+        // Without room to split the entry the pages stay in it, for the next time.
+        if (wasix_held_cut_locked(s, e) == 0) wasix_res_free_insert(s, (size_t)(e - s));
+        wasix_res_lock_release();
+        i = 0;
+    }
 }
 
 // firebox#WAR: may a shared mapping's host page cover the page at `p`, which is
@@ -1632,13 +1727,13 @@ static void wasix_view_trim_locked(uintptr_t *s, uintptr_t *e) {
 // own end. Caller holds g_vma_lock; takes g_res_lock.
 static int wasix_res_overlaps_hole(uintptr_t a, uintptr_t b);
 static int wasix_page_is_spare_locked(uintptr_t p) {
-    const uintptr_t hp = wasix_host_page();
     if ((uint64_t)p >= (uint64_t)__builtin_wasm_memory_size(0) * 65536) return 1;
     for (int i = 0; i < g_fixed_count; i++) {
         const uintptr_t fb = g_fixed_maps[i].addr + g_fixed_maps[i].len;
         if (g_fixed_maps[i].addr <= p && p < fb) return 0;
-        if (g_fixed_maps[i].tail && fb <= p && p < ((fb + hp - 1) & ~(hp - 1))) return 1;
     }
+    for (size_t i = 0; i < g_held_count; i++)
+        if (g_held[i].a <= p && p < g_held[i].b) return 1;
     for (size_t i = 0; i < g_frag_count; i++) {
         const struct map *m = g_frags[i].hdr;
         const uintptr_t body = m->addr;
@@ -1717,13 +1812,14 @@ static int wasix_fixed_writeback_locked(int i, uintptr_t s, uintptr_t e, int unm
 // At most one entry can strictly contain the range (entries never overlap), so at
 // most one new slot is needed; if the registry is full that is ENOMEM — the Linux
 // answer when a split would exceed the mapping limit — and nothing is changed.
-// Returns 0, or -1 for that ENOMEM. Caller holds g_vma_lock (not g_res_lock).
+// Returns 0, or -1 for that ENOMEM, or when the host cannot take a shared mapping
+// away. Caller holds g_vma_lock (not g_res_lock).
 static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
     // firebox#MMP: the split tail of a written-back mapping needs its own fd; dup
     // it before anything changes, so a failure leaves the registry as it was.
     // Raw imports throughout (shm_file, fd_close): close() is a cancellation point,
     // and the caller holds g_vma_lock (see wasix_fixed_disarm_writeback).
-    int tail_fd = -1, tail_src = -1;
+    int tail_fd = -1, tail_src = -1, rc = 0;
     for (int i = 0; i < g_fixed_count; i++) {
         uintptr_t fa = g_fixed_maps[i].addr;
         uintptr_t fb = fa + g_fixed_maps[i].len;
@@ -1748,14 +1844,19 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
         if (!(fa < b && a < fb)) { i++; continue; }
         uintptr_t s = fa > a ? fa : a;
         uintptr_t e = fb < b ? fb : b;
-        int owned = g_fixed_maps[i].owned;
         const int wb_fd = g_fixed_maps[i].wb_fd;
         const int src_fd = g_fixed_maps[i].src_fd;
         const off_t wb_off = g_fixed_maps[i].wb_off;
         const int view = g_fixed_maps[i].view;
-        const int tail = g_fixed_maps[i].tail && e == fb;
         // firebox#MMP: the piece's stores reach the file before it goes away.
-        wasix_fixed_writeback_locked(i, s, e, 1, 0);
+        if (wasix_fixed_writeback_locked(i, s, e, 1, 0) != 0 && view) {
+            // The host still shows the file there, so the mapping stays: ENOMEM, as
+            // where Linux cannot split one. What went before it is gone.
+            if (tail_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)tail_fd);
+            if (tail_src >= 0) (void)__wasi_fd_close((__wasi_fd_t)tail_src);
+            rc = -1;
+            break;
+        }
         if (s == fa && e == fb) {
             if (wb_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)wb_fd);
             if (src_fd >= 0) (void)__wasi_fd_close((__wasi_fd_t)src_fd);
@@ -1769,11 +1870,9 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
                 g_fixed_maps[i].wb_off = wb_off + (off_t)(e - fa);
             } else {                                           // tail (and maybe middle)
                 g_fixed_maps[i].len = (size_t)(s - fa);
-                if (e == fb) g_fixed_maps[i].tail = 0;
                 if (e != fb) {                                 // middle: split off the tail
                     g_fixed_maps[g_fixed_count].addr = e;
                     g_fixed_maps[g_fixed_count].len = (size_t)(fb - e);
-                    g_fixed_maps[g_fixed_count].owned = owned;
                     g_fixed_maps[g_fixed_count].wb_fd = wb_fd >= 0 ? tail_fd : -1;
                     g_fixed_maps[g_fixed_count].host_copy = g_fixed_maps[i].host_copy;
                     g_fixed_maps[g_fixed_count].wb_off = wb_off + (off_t)(e - fa);
@@ -1784,8 +1883,6 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
                     g_fixed_maps[g_fixed_count].wb_armed = g_fixed_maps[i].wb_armed;
                     g_fixed_maps[g_fixed_count].forked = g_fixed_maps[i].forked;
                     g_fixed_maps[g_fixed_count].view = view;
-                    g_fixed_maps[g_fixed_count].tail = g_fixed_maps[i].tail;
-                    g_fixed_maps[i].tail = 0;
                     g_fixed_count++;
                 }
             }
@@ -1797,25 +1894,16 @@ static int wasix_fixed_unmap_locked(uintptr_t a, uintptr_t b) {
         // or reuses it next — lift the protection over the unmapped piece so a
         // later legal access does not fault on a dead mapping's prot.
         // firebox#WAR: as far as no other shared mapping has part of its host page.
-        const uintptr_t end = e;
-        if (view) {
-            const uintptr_t hp = wasix_host_page();
-            if (tail) e = (e + hp - 1) & ~(hp - 1);
-            wasix_view_trim_locked(&s, &e);
-        }
-        if (s < e) wasix_host_widen_rw(s, (size_t)(e - s));
-        // firebox#RZA: an OWNED piece goes back on the hole list, so a later
-        // MAP_FIXED_NOREPLACE (or anon reservation) may reuse it — but only if no
-        // other live fixed mapping still covers any of it.
-        if (!owned && tail && s < end) s = end < e ? end : e;
-        if ((owned || tail) && s < e) {
-            wasix_res_lock_acquire();
-            if (!wasix_fixed_overlaps(s, e))
-                wasix_res_free_insert(s, (size_t)(e - s));
-            wasix_res_lock_release();
+        while (s < e) {
+            uintptr_t after;
+            const uintptr_t next = wasix_fixed_next_locked(s, e, 1, &after);
+            if (s < next) wasix_host_widen_rw(s, (size_t)(next - s));
+            s = after;
         }
     }
-    return 0;
+    const uintptr_t hp = wasix_host_page(), end = (b + hp - 1) & ~(hp - 1);
+    wasix_held_sweep_locked(a & ~(hp - 1), end < b ? b : end);
+    return rc;
 }
 
 static int wasix_fixed_unmap_shared_files(uintptr_t a, uintptr_t b);
@@ -1923,7 +2011,6 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         if (wb_fd >= 0) (void)close(wb_fd);
         return MAP_FAILED;
     }
-    int owned;
     wasix_vma_lock_acquire();
     // A live fixed mapping is occupied by definition.
     if (noreplace && wasix_fixed_overlaps(target, span_end)) {
@@ -1975,9 +2062,8 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     }
     // firebox#FWX: a plain MAP_FIXED REPLACES the fixed mappings under it — it
     // unmaps them first, as Linux does, so registry entries never overlap and
-    // the replaced range can never be unmapped twice. An owned piece goes back on
-    // the hole list here, so a MAP_FIXED over mman's own earlier fixed mapping is
-    // proved unowned by the take below and stays owned.
+    // the replaced range can never be unmapped twice. What was nobody's under them
+    // goes back on the hole list here, and is taken off it again below.
     if (!noreplace && wasix_fixed_unmap_locked(target, span_end) != 0) {
         wasix_vma_lock_release();
         if (wb_fd >= 0) (void)close(wb_fd);
@@ -2005,35 +2091,30 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
         wasix_res_free_insert(got, grow_pages * (size_t)65536);
     }
     // PROOF OF UNOWNERSHIP: the span lies wholly inside ONE hole mman tracks —
-    // fresh growth, a munmap'd owned fixed range, or a reservation it got back.
-    owned = wasix_res_take_range(target, span_end);
-    if (!owned) {
-        if (noreplace) {
-            // Owned or unknown is OCCUPIED: a spurious EEXIST is honest and
-            // recoverable (the caller picks another address or falls back); a
-            // false success silently overwrites live memory (invariant 0).
-            wasix_res_lock_release();
-            wasix_vma_lock_release();
-            if (wb_fd >= 0) (void)close(wb_fd);
-            if (src_fd >= 0) (void)close(src_fd);
-            errno = EEXIST;
-            return MAP_FAILED;
-        }
+    // fresh growth, a munmap'd range, or a reservation it got back.
+    int err = 0;
+    if (!wasix_res_is_hole(target, span_end)) {
+        // Owned or unknown is OCCUPIED: a spurious EEXIST is honest and
+        // recoverable (the caller picks another address or falls back); a
+        // false success silently overwrites live memory (invariant 0).
         // Plain MAP_FIXED overwrites (Linux semantics), but not what mman needs to
         // go on. No mapping was ever there, so only a guessed address gets this.
-        if (wasix_own_overlaps_locked(target, span_end)) {
-            wasix_res_lock_release();
-            wasix_vma_lock_release();
-            if (wb_fd >= 0) (void)close(wb_fd);
-            if (src_fd >= 0) (void)close(src_fd);
-            errno = ENOMEM;
-            return MAP_FAILED;
-        }
-        // Whatever part of the span was a hole is taken off the list so it is never
-        // handed out twice.
-        wasix_res_take_overlap(target, span_end);
+        if (noreplace) err = EEXIST;
+        else if (wasix_own_overlaps_locked(target, span_end)) err = ENOMEM;
     }
-    const int tail = view && end < hp_end && wasix_res_take_range(end, hp_end);
+    // Whatever part of the span was a hole is taken off the list so it is never
+    // handed out twice, and so is what the last host page of a shared mapping shows.
+    if (err == 0 && wasix_res_take_overlap(target, view ? hp_end : span_end,
+                                           g_fixed_count < WASIX_MMAN_FIXED_MAX) != 0)
+        err = ENOMEM;
+    if (err != 0) {
+        wasix_res_lock_release();
+        wasix_vma_lock_release();
+        if (wb_fd >= 0) (void)close(wb_fd);
+        if (src_fd >= 0) (void)close(src_fd);
+        errno = err;
+        return MAP_FAILED;
+    }
     wasix_res_lock_release();
     // Register the page-rounded range while still under g_vma_lock, so no other
     // thread can NOREPLACE into it between the take above and the fill below.
@@ -2043,13 +2124,11 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
     if (g_fixed_count < WASIX_MMAN_FIXED_MAX) {
         g_fixed_maps[g_fixed_count].addr = target;
         g_fixed_maps[g_fixed_count].len = (size_t)(span_end - target);
-        g_fixed_maps[g_fixed_count].owned = owned;
         g_fixed_maps[g_fixed_count].wb_fd = wb_fd;
         g_fixed_maps[g_fixed_count].host_copy = 0;
         g_fixed_maps[g_fixed_count].wb_off = offset;
         g_fixed_maps[g_fixed_count].anon_shared = anon_shared && !view;
         g_fixed_maps[g_fixed_count].view = view;
-        g_fixed_maps[g_fixed_count].tail = tail;
         g_fixed_maps[g_fixed_count].prot = prot;
         g_fixed_count++;
         registered = 1;
@@ -2134,7 +2213,7 @@ static void *wasix_mmap_fixed(void *addr, size_t length, int prot, int flags,
             const ssize_t n = pread(fd, body, rem, off);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                // firebox#FWX: undo the registration (an owned range goes back
+                // firebox#FWX: undo the registration (memory nobody owns goes back
                 // on the hole list) and keep pread's errno.
                 const int e = errno;
                 wasix_fixed_disarm_writeback(target);
@@ -2434,32 +2513,17 @@ static int wasix_map_writeback(const struct map *m, uintptr_t start, uintptr_t e
 }
 
 // Give [s, e), which no mapping of its own covers any more, back to the hole list,
-// except where a fixed mapping lies on it: that memory is the fixed mapping's now,
-// and a shared mapping's host page shows its file to the page's end (firebox#WAR).
-// Any host protection is lifted first: the free-list node is written into the piece,
-// and the next owner expects RW. Caller holds g_vma_lock; takes g_res_lock.
+// except where a fixed mapping lies on it or shows it: that waits in g_held.
+// Caller holds g_vma_lock; takes g_res_lock.
 static void wasix_res_give_back_locked(uintptr_t s, uintptr_t e) {
-    const uintptr_t hp = wasix_host_page();
     while (s < e) {
-        uintptr_t next = e, after = e;   // the first fixed mapping in [s, e)
-        for (int i = 0; i < g_fixed_count; i++) {
-            uintptr_t fa = g_fixed_maps[i].addr;
-            uintptr_t fb = fa + g_fixed_maps[i].len;
-            if (g_fixed_maps[i].view) {
-                fa &= ~(hp - 1);
-                fb = (fb + hp - 1) & ~(hp - 1);
-            }
-            if (fa < next && s < fb) {
-                next = fa;
-                after = fb;
-            }
-        }
-        if (s < next) {
-            wasix_host_widen_rw(s, (size_t)(next - s));
-            wasix_res_lock_acquire();
-            wasix_res_free_insert(s, (size_t)(next - s));
-            wasix_res_lock_release();
-        }
+        uintptr_t after;
+        const uintptr_t next = wasix_fixed_next_locked(s, e, 1, &after);
+        if (s < next) wasix_host_widen_rw(s, (size_t)(next - s));
+        wasix_res_lock_acquire();
+        wasix_res_free_insert(s, (size_t)(next - s));
+        wasix_held_add_locked(next, after);
+        wasix_res_lock_release();
         s = after;
     }
 }
@@ -3448,8 +3512,8 @@ int munmap(void *addr, size_t length) {
     // Everything mapped in [a, b) is taken out of both registries under ONE lock
     // hold, so the unmap is atomic: no other thread can map into a piece this
     // call has freed and then have this call unmap it as well. The fixed registry
-    // is trimmed in place (bookkeeping, plus the owned pieces' return to the hole
-    // list). The private pieces are collected — into a stack buffer, or one of
+    // is trimmed in place (bookkeeping, plus the return of what nobody owns to the
+    // hole list). The private pieces are collected — into a stack buffer, or one of
     // mman's own when many fragments overlap — and released after
     // the lock is dropped: write-back, the host-protection lift, the hole-list
     // return and the backing's final release run syscalls. Every
@@ -3612,9 +3676,13 @@ static int wasix_pages_unmapped(const void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, end;
     if (wasix_range_unmapped(addr, len)) return 1;
     end = a + len;                                // no overflow: checked above
-    return wasix_res_overlaps_hole(a & ~(uintptr_t)(WASIX_MMAN_PAGE_SIZE - 1),
-                                   (end + (WASIX_MMAN_PAGE_SIZE - 1)) &
-                                       ~(uintptr_t)(WASIX_MMAN_PAGE_SIZE - 1));
+    a &= ~(uintptr_t)(WASIX_MMAN_PAGE_SIZE - 1);
+    end = (end + (WASIX_MMAN_PAGE_SIZE - 1)) & ~(uintptr_t)(WASIX_MMAN_PAGE_SIZE - 1);
+    if (wasix_res_overlaps_hole(a, end)) return 1;
+    wasix_vma_lock_acquire();
+    const int held = wasix_held_unmapped_locked(a, end);
+    wasix_vma_lock_release();
+    return held;
 }
 
 // firebox#25D: mincore reports, per page, whether it is resident. WASM linear
@@ -3837,6 +3905,14 @@ static void wasix_seg_at_locked(uintptr_t x, uintptr_t lim, struct wasix_seg *g)
             end = wasix_min_above(end, nb, x);
         }
         wasix_res_lock_release();
+        for (size_t i = 0; i < g_held_count; i++) {
+            if (g_held[i].a <= x && x < g_held[i].b) {
+                hole = 1;
+                if (g_held[i].b < end) end = g_held[i].b;
+            } else {
+                end = wasix_min_above(end, g_held[i].a, x);
+            }
+        }
         g->kind = hole ? WASIX_VMA_HOLE : WASIX_VMA_ANON;
     }
 bits:;
@@ -4344,7 +4420,6 @@ static int wasix_fixed_split_at_locked(uintptr_t x) {
         g_fixed_maps[g_fixed_count].src_fd = src;
         g_fixed_count++;
         g_fixed_maps[i].len = (size_t)(x - fa);
-        g_fixed_maps[i].tail = 0;
         return 0;
     }
     return 0;
@@ -4558,12 +4633,9 @@ static int wasix_mprotect_impl(void *addr, size_t len, int prot) {
             const uintptr_t pend = a0 + wasix_map_extent(m);
             if (g_frags[i].end == pend && a0 + m->body_len > pend && nslack < 16) {
                 slack[nslack].a = pend;
-                slack[nslack].b = a0 + m->body_len;
                 // A page where the program has mapped something since is not slack.
-                for (int k = 0; k < g_fixed_count; k++)
-                    if (g_fixed_maps[k].addr < slack[nslack].b &&
-                        pend < g_fixed_maps[k].addr + g_fixed_maps[k].len)
-                        slack[nslack].b = g_fixed_maps[k].addr > pend ? g_fixed_maps[k].addr : pend;
+                uintptr_t after;
+                slack[nslack].b = wasix_fixed_next_locked(pend, a0 + m->body_len, 1, &after);
                 nslack += slack[nslack].b > pend;
             }
         }
