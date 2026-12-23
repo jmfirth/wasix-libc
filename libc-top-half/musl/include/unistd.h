@@ -348,18 +348,11 @@ pid_t gettid(void);
  * rather than un-gating the block, because the OTHER two are still honest
  * absences and un-gating all four is the exact fail-open invariant 0 forbids.
  *
- * _POSIX_JOB_CONTROL STAYS AMPUTATED, and that is a measurement, not caution.
- * The pieces exist and the WHOLE does not: setpgid/getpgrp are host-backed
- * (firebox#HS6/#Y42), but there is NO session model host-side at all --
- * `WasiProcess` carries a `pgid` and no `sid` (see setsid.c's #Y42 header,
- * which says so in its own words), so setsid() reports a session it did not
- * create, and `__wasilibc_pgrp` -- the entire backing store for
- * tcsetpgrp/tcgetpgrp -- is PER-PROCESS USERSPACE STATE, so one process's
- * tcsetpgrp() is invisible to every other (tcsetpgrp.c, #Y42: "It is still a
- * fiction, and an honest gap rather than a fixed one"). A shell that read
- * `_POSIX_JOB_CONTROL` as 1 would take the job-control path and get a
- * success from an operation nobody can observe. Retiring this amputation
- * requires the host session model, not a header edit.
+ * _POSIX_JOB_CONTROL STAYS AMPUTATED, for one missing piece. Groups, sessions
+ * and the terminal's foreground group are the runtime's now (firebox#Y42,
+ * firebox#7RS, firebox#M2Q), and a change to the terminal from the background
+ * stops the caller with SIGTTOU. A background read does not yet stop it with
+ * SIGTTIN: it takes the input of the job in front. Define it when it does.
  *   ⚠ `sysconf(_SC_JOB_CONTROL)` returns 1 today (src/conf/sysconf.c) and is
  *   therefore ALREADY making the claim this macro declines to make. That is a
  *   real invariant-4 divergence between two standard discovery mechanisms; it

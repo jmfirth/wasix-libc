@@ -13,10 +13,8 @@
  * getpgrp() is simply `getpgid(0)` -- the definition upstream musl uses, and
  * the relationship POSIX specifies.
  *
- * `__wasilibc_pgrp` survives, but ONLY as the terminal foreground-process-group
- * stand-in for tcgetpgrp/tcsetpgrp -- a different concept, with no host model
- * of its own yet. It is now defined by its writer, tcsetpgrp.c; see that file
- * for what it does and does not mean.
+ * The terminal's foreground group is another thing and the host's as well:
+ * see tcgetpgrp.c (firebox#M2Q).
  *
  * POSIX gives getpgrp() no error return, and the host's `proc_get_pgid` cannot
  * fail for the `pid == 0` (caller) form -- the caller trivially exists -- so
