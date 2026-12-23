@@ -230,6 +230,9 @@ static int child(void *args_vp)
 #endif
 				if (ret<0) goto fail;
 				break;
+			case FDOP_CLOSEFROM:
+				ret = -ENOSYS;
+				goto fail;
 			}
 		}
 	}
@@ -430,6 +433,9 @@ int __posix_spawn(pid_t *restrict res, const char *restrict path,
 				break;
 			case FDOP_FCHDIR:
 				op_name = __WASI_PROC_SPAWN_FD_OP_NAME_FCHDIR;
+				break;
+			case FDOP_CLOSEFROM:
+				op_name = __WASIX_PROC_SPAWN_FD_OP_NAME_CLOSE_FROM;
 				break;
 			default:
 				free(fdops);

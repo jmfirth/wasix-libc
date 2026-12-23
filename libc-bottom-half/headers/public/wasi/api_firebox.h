@@ -153,6 +153,8 @@ __wasi_errno_t __wasix_path_create_directory_mode(__wasi_fd_t fd, const char *pa
  * A separate command, because a runtime reading an older guest's plain OPEN must
  * not trust padding bytes. */
 #define __WASIX_PROC_SPAWN_FD_OP_NAME_OPEN_MODE (UINT8_C(5))
+/* A posix_spawn `addclosefrom_np` action: closes every descriptor from `fd` up. */
+#define __WASIX_PROC_SPAWN_FD_OP_NAME_CLOSE_FROM (UINT8_C(6))
 
 /* fd_ioctl ASYMMETRY: on wasm32 __wasi_fd_ioctl is part of the committed generation
  * (api_wasix.h); only the wasm64 regen drops it, so it is declared here for wasm64
