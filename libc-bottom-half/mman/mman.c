@@ -1074,6 +1074,9 @@ static struct {
                        // firebox#6RT: an unnamed object standing in for PRIVATE
                        // memory (a MAP_FIXED|MAP_PRIVATE over a shared mapping). A
                        // fork copies it.
+    unsigned of_file : 1;
+                       // with `unshared`: private memory of a file. `fd` and `offset` are
+                       // the file's, which MADV_DONTNEED reads again, not the object's.
     unsigned origin;   // the mmap() it is from or part of: mprotect() splits a mapping,
                        // and joins only parts of one
 } g_window_maps[WASIX_MMAN_WINDOW_MAX];
@@ -1452,6 +1455,7 @@ static void *wasix_window_map(uintptr_t at, int fixed, size_t len, int prot, int
     g_window_maps[g_window_count].fd = held;
     g_window_maps[g_window_count].prot = prot;
     g_window_maps[g_window_count].unshared = unshared;
+    g_window_maps[g_window_count].of_file = 0;
     g_window_maps[g_window_count].origin = ++g_window_origins;
     g_window_count++;
     wasix_window_lock_release();
@@ -2706,6 +2710,39 @@ static void *wasix_mmap_shared(void *at, int fixed, size_t length, int prot, int
     return r;
 }
 
+// The mapping of wasix_mmap_private_in_window: `len` bytes of `obj` from `skew` on, and
+// `src`, if it is a file's, a reference to the file, which is the mapping's from here on.
+static void *wasix_window_map_held(void *at, size_t len, int prot, int obj, off_t skew, int src,
+                                   off_t offset) {
+    const int held = wasix_hold_file(obj);
+    if (held < 0) {
+        const int e = errno;
+        wasix_window_close(src);
+        errno = e;
+        return MAP_FAILED;
+    }
+    int drop = src;
+    wasix_window_op_acquire();
+    void *r = wasix_window_map((uintptr_t)at, 1, len, prot, held, skew, 1);
+    const int e = errno;
+    if (r != MAP_FAILED && src >= 0) {
+        // The host has the object; from now on only the file is asked for.
+        wasix_window_lock_acquire();
+        for (int i = 0; i < g_window_count; i++) {
+            if (g_window_maps[i].addr != (uintptr_t)r) continue;
+            drop = g_window_maps[i].fd;
+            g_window_maps[i].fd = src;
+            g_window_maps[i].offset = offset;
+            g_window_maps[i].of_file = 1;
+        }
+        wasix_window_lock_release();
+    }
+    wasix_window_close(drop);
+    wasix_window_op_release();
+    errno = e;
+    return r;
+}
+
 // firebox#6RT: MAP_FIXED|MAP_PRIVATE over a shared mapping above the heap, where
 // there is no private memory. An unnamed object takes the place: nothing else maps
 // it, so it is private in this process, and the runtime is told to copy it for a
@@ -2738,7 +2775,14 @@ static void *wasix_mmap_private_in_window(void *at, size_t length, int prot, int
         }
         done += (size_t)n;
     }
-    void *r = wasix_mmap_view(at, 1, length, prot, obj, (off_t)skew, 1);
+    const int src = flags & MAP_ANON ? -1 : wasix_hold_file(fd);
+    if (src < 0 && !(flags & MAP_ANON)) {
+        const int e = errno;
+        close(obj);
+        errno = e;
+        return MAP_FAILED;
+    }
+    void *r = wasix_window_map_held(at, len, prot, obj, (off_t)skew, src, offset);
     const int e = errno;
     close(obj);
     errno = e;
@@ -3730,11 +3774,14 @@ static void wasix_seg_at_locked(uintptr_t x, uintptr_t lim, struct wasix_seg *g)
         const uintptr_t wa = g_window_maps[i].addr;
         const uintptr_t we = wa + g_window_maps[i].length;
         if (wa <= x && x < we) {
-            // An `unshared` entry is private anonymous memory that an unnamed
+            // An `unshared` entry is private memory that an unnamed
             // object stands in for; every other one is a shared object's.
-            g->kind = g_window_maps[i].unshared ? WASIX_VMA_ANON : WASIX_VMA_SHARED_FILE;
+            const int own = !g_window_maps[i].unshared ? WASIX_VMA_SHARED_FILE
+                            : g_window_maps[i].of_file ? WASIX_VMA_PRIVATE_FILE
+                                                       : WASIX_VMA_ANON;
+            g->kind = own;
             g->prot = g_window_maps[i].prot;
-            g->fd = g_window_maps[i].unshared ? -1 : g_window_maps[i].fd;
+            g->fd = own == WASIX_VMA_ANON ? -1 : g_window_maps[i].fd;
             g->off = g_window_maps[i].offset + (off_t)(x - wa);
             if (we < end) end = we;
             break;
@@ -3915,6 +3962,16 @@ static int wasix_advise_locked(uintptr_t a, uintptr_t b, const struct wasix_seg 
         if (g->kind == WASIX_VMA_PRIVATE_FILE) return EACCES;
         if (g->kind == WASIX_VMA_SHARED_FILE && g->fd >= 0 && !wasix_fd_writable_raw(g->fd))
             return EACCES;
+        // Past the end of its file a mapping has no bytes to drop, and its pages fault.
+        if (g->kind == WASIX_VMA_SHARED_FILE && g->fd >= 0) {
+            __wasi_filestat_t st;
+            if (__wasi_fd_filestat_get((__wasi_fd_t)g->fd, &st) == 0) {
+                const uint64_t from = (uint64_t)g->off;
+                const uint64_t left = st.size > from ? st.size - from : 0;
+                if (left < b - a) b = a + ((uintptr_t)left + WASIX_MMAN_SYS_PAGE_SIZE - 1) /
+                                              WASIX_MMAN_SYS_PAGE_SIZE * WASIX_MMAN_SYS_PAGE_SIZE;
+            }
+        }
         wasix_drop_pages(a, b, wasix_seg_host_prot(g), -1, 0);
         *sync = 1;
         return 0;
