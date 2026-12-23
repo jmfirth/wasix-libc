@@ -112,8 +112,10 @@ extern int __wasix_is_shm_inode(ino_t ino);
 //                              file offset and flags; the address is written back.
 //                              With WASIX_VIEW_FIXED it is the given one, and what is
 //                              mapped there goes; with WASIX_VIEW_SPARE_END the rest
-//                              of the last host page may show the file too. The
-//                              mapping can be written if `fd` can.
+//                              of the last host page may show the file too;
+//                              WASIX_VIEW_PRIVATE says that the file stands in for
+//                              private memory, so a fork copies it. The mapping can be
+//                              written if `fd` can.
 //   WASIX_SHM_FILE_VIEW_UNMAP  unmap the shared mappings in `len` bytes from *inout.
 //   WASIX_SHM_FILE_VIEW_SYNC   msync() of the same: nothing is left to write, but the
 //                              next store changes the modification time again.
@@ -135,6 +137,7 @@ extern int32_t __wasilibc_shm_file(uint32_t op, int fd, uint64_t len, uint64_t *
 #define WASIX_SHM_FILE_VIEW_WRITE 13
 #define WASIX_VIEW_FIXED 1
 #define WASIX_VIEW_SPARE_END 2
+#define WASIX_VIEW_PRIVATE 4
 
 // firebox#FE3: a mapping's own reference to the file open at `fd`, or of
 // another such reference. A Linux mapping holds its file without a descriptor:
@@ -1070,7 +1073,7 @@ static struct {
     unsigned unshared : 1;
                        // firebox#6RT: an unnamed object standing in for PRIVATE
                        // memory (a MAP_FIXED|MAP_PRIVATE over a shared mapping). A
-                       // fork would share it, so fork() refuses.
+                       // fork copies it.
     unsigned origin;   // the mmap() it is from or part of: mprotect() splits a mapping,
                        // and joins only parts of one
 } g_window_maps[WASIX_MMAN_WINDOW_MAX];
@@ -1425,7 +1428,8 @@ static int wasix_window_unmap(uintptr_t a, uintptr_t b) {
 static void *wasix_window_map(uintptr_t at, int fixed, size_t len, int prot, int held,
                               off_t offset, int unshared) {
     int tail_fd = -1, e = 0;
-    uint64_t view[3] = { at, (uint64_t)offset, fixed ? WASIX_VIEW_FIXED : 0 };
+    uint64_t view[3] = { at, (uint64_t)offset,
+                         (fixed ? WASIX_VIEW_FIXED : 0) | (unshared ? WASIX_VIEW_PRIVATE : 0) };
     if (fixed == 2 && wasix_window_overlaps(at, at + len))
         e = EEXIST;
     else if (wasix_window_reserve(at, fixed ? at + len : at, 1, &tail_fd) != 0)
@@ -2704,8 +2708,9 @@ static void *wasix_mmap_shared(void *at, int fixed, size_t length, int prot, int
 
 // firebox#6RT: MAP_FIXED|MAP_PRIVATE over a shared mapping above the heap, where
 // there is no private memory. An unnamed object takes the place: nothing else maps
-// it, so it is private in this process, but a fork would share it instead of
-// copying it. So it is marked `unshared`, and fork() refuses while it lives.
+// it, so it is private in this process, and the runtime is told to copy it for a
+// fork's child (WASIX_VIEW_PRIVATE), at the same address. The child's entry still
+// refers to the parent's object: nothing maps an `unshared` entry again.
 static void *wasix_mmap_private_in_window(void *at, size_t length, int prot, int flags, int fd,
                                           off_t offset) {
     const size_t skew = (uintptr_t)at & (wasix_host_page() - 1);
@@ -2743,8 +2748,7 @@ static void *wasix_mmap_private_in_window(void *at, size_t length, int prot, int
 // firebox#6RT: anonymous shared memory that is NOT an object of its own is
 // process-local.
 // A fork child would get a private copy of it, and a store on either side would
-// silently not reach the other — a false success. So would an `unshared`
-// mapping (private memory a fork would share). fork() asks this first and fails
+// silently not reach the other — a false success. fork() asks this first and fails
 // ENOMEM instead, the browser's answer for a writable file copy it cannot share.
 // vfork and posix_spawn share or replace the memory and are not refused. Counted
 // whatever the protection: plain wasm has no guest mprotect, but Blink installs
@@ -2790,8 +2794,6 @@ int __wasix_mman_fork_lock(void) {
     for (int i = 0; i < g_fixed_count && !refused; i++)
         refused = g_fixed_maps[i].anon_shared || (!g_fixed_maps[i].view && g_fixed_maps[i].wb_fd >= 0 &&
                                                   g_fixed_maps[i].wb_armed);
-    for (int i = 0; i < g_window_count && !refused; i++)
-        refused = g_window_maps[i].unshared;
     if (!refused) {
         for (size_t i = 0; i < g_frag_count; i++)
             if (wasix_map_is_shared_file_copy(g_frags[i].hdr)) g_frags[i].hdr->forked = 1;
