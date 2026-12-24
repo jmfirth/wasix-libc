@@ -192,6 +192,9 @@ char *__wasilibc_exec_combine_strings_len(char *const strings[], size_t *out_len
  * calls' at a time. The sizes double, so what is lost when a larger one is
  * needed, or when all slots are full, stays small.
  *
+ * Memory that is at its limit cannot grow, and what the program has freed is
+ * malloc's then, so the buffer is too (size 0), and is freed.
+ *
  * A vfork child's exec returns here in the parent's memory, so the buffer is
  * given back on that way too.
  */
@@ -211,15 +214,23 @@ static struct exec_buf *exec_buf_take(size_t len)
 	size_t size = WASM_PAGE;
 	while (size < want) size *= 2;
 	const size_t page = __builtin_wasm_memory_grow(0, size / WASM_PAGE);
-	if (page == (size_t)-1) return 0;
-	struct exec_buf *b = (void *)(page * WASM_PAGE);
-	b->size = size;
+	struct exec_buf *b;
+	if (page != (size_t)-1) {
+		b = (void *)(page * WASM_PAGE);
+		b->size = size;
+	} else if ((b = malloc(want))) {
+		b->size = 0;
+	}
 	return b;
 }
 
 static void exec_buf_give(struct exec_buf *b)
 {
-	for (int i = 0; i < 8 && b; i++) {
+	if (!b->size) {
+		free(b);
+		return;
+	}
+	for (int i = 0; i < 8; i++) {
 		struct exec_buf *none = 0;
 		if (__atomic_compare_exchange_n(&exec_bufs[i], &none, b, 0,
 				__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;

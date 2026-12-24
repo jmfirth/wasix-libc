@@ -3,10 +3,14 @@
 #ifdef __wasilibc_unmodified_upstream
 extern char **__environ;
 #else
-/* firebox#6ZB: this name, not __wasilibc_environ, is the environment that is
- * set up before main (environ.c). execv is async-signal-safe, and setting it up
- * here would allocate. */
-extern char **environ;
+/* The libc's name, as musl's __environ: a static program may have a variable
+ * `environ` of its own, and that one is not the environment. */
+extern char **__wasilibc_environ;
+/* firebox#6ZB: brings environ.c into the link, which sets the environment up
+ * before main. execv is async-signal-safe, and doing it here would allocate. */
+extern volatile int __wasilibc_environ_init;
+__attribute__((used)) static volatile int *const environ_before_main =
+	&__wasilibc_environ_init;
 #endif
 
 int execv(const char *path, char *const argv[])
@@ -31,6 +35,6 @@ int execv(const char *path, char *const argv[])
 	 * also deletes the duplicated arg-combine loop (invariant 1: one home
 	 * for the packing protocol, in __wasilibc_exec_combine_strings).
 	 */
-	return execve(path, argv, environ);
+	return execve(path, argv, __wasilibc_environ);
 #endif
 }
