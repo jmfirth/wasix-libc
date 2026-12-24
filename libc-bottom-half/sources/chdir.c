@@ -76,9 +76,9 @@ int __wasilibc_find_relpath_alloc(
     return path[0] == '/' ? FBX_WIRE_ROOT_FD : FBX_WIRE_CWD_FD;
 }
 
-// The host takes these two numbers as the cwd and the root only from a program
-// that imports getcwd2 (__wasixlibc_real.c), so every program that has this
-// function has the import, whether or not it calls getcwd.
+// A program without the import getcwd2 (__wasixlibc_real.c) is one with a copy
+// of the cwd's path, and the host refuses it the names below a former one. So
+// every program that has this function has the import, also without getcwd.
 __attribute__((used)) static __wasi_errno_t (*const imports_getcwd2)(
     uint8_t *, __wasi_pointersize_t *) = __wasi_getcwd;
 
