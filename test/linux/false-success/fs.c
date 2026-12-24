@@ -1215,6 +1215,70 @@ static int row_vfork_child_death(void)
 
 static void on_alarm(int sig) { (void)sig; }
 
+/* The rows below write /etc/services and /etc/resolv.conf and put them back:
+ * run the suite as root, in a container of its own. */
+struct saved { const char *path; int there, len; char text[1 << 16]; };
+
+static int etc_write(const char *path, const char *text, int len)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int ok = fd >= 0 && write(fd, text, len) == len;
+	if (fd >= 0) close(fd);
+	return ok;
+}
+
+static struct saved *etc_replace(const char *path, const char *text)
+{
+	struct saved *old = calloc(1, sizeof *old);
+	int fd = open(path, O_RDONLY);
+	old->path = path;
+	if (fd >= 0) {
+		old->there = 1;
+		old->len = read(fd, old->text, sizeof old->text);
+		close(fd);
+	}
+	if (text) etc_write(path, text, strlen(text));
+	else unlink(path);
+	return old;
+}
+
+static void etc_restore(struct saved *old)
+{
+	if (old->there) etc_write(old->path, old->text, old->len);
+	else unlink(old->path);
+	free(old);
+}
+
+static const char own_services[] = "# own list\nown-first 4710/udp\nown-service\t4711/tcp own-alias # a comment\nhttp 80/tcp\n";
+
+/* A service is what /etc/services says, no more and no less. */
+static int row_services_by_name(void)
+{
+	struct saved *old = etc_replace("/etc/services", own_services);
+	struct servent *e = getservbyname("own-service", "tcp");
+	int own = e ? ntohs(e->s_port) : -1;
+	e = getservbyname("own-alias", 0);
+	int alias = e ? ntohs(e->s_port) : -1;
+	int gone = !getservbyname("https", "tcp");
+	struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = 0;
+	int r = getaddrinfo("127.0.0.1", "own-service", &hints, &ai);
+	int port = r ? -1 : ntohs(((struct sockaddr_in *)ai->ai_addr)->sin_port);
+	etc_restore(old);
+	snprintf(detail, sizeof detail, "own-service %d, own-alias %d, https %s, getaddrinfo %d port %d", own, alias, gone ? "none" : "found", r, port);
+	return own == 4711 && alias == 4711 && gone && !r && port == 4711;
+}
+
+static int row_services_no_file(void)
+{
+	struct saved *old = etc_replace("/etc/services", 0);
+	int none = !getservbyname("http", "tcp") && !getservbyport(htons(80), "tcp");
+	struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = 0;
+	int r = getaddrinfo("127.0.0.1", "http", &hints, &ai);
+	etc_restore(old);
+	snprintf(detail, sizeof detail, "http %s, getaddrinfo %d", none ? "none" : "found", r);
+	return none && r == EAI_SERVICE;
+}
+
 /* An error number is not negative: -2 is no other name for ENOENT. */
 static int row_strerror_negative(void)
 {
@@ -1268,6 +1332,8 @@ int main(int argc, char **argv)
 #ifdef __wasm__
 	ROW("lookup_family_other", row_lookup_family_other());
 #endif
+	ROW("services_by_name", row_services_by_name());
+	ROW("services_no_file", row_services_no_file());
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
 	ROW("strerror_negative", row_strerror_negative());

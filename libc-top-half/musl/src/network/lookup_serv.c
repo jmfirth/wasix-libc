@@ -9,12 +9,6 @@
 #include "lookup.h"
 #include "stdio_impl.h"
 
-#ifndef __wasilibc_unmodified_upstream
-#include "services.h"
-
-int __lookup_serv_wasi(struct service buf[static MAXSERVS], const char *name, int proto, int socktype, int flags);
-#endif
-
 int __lookup_serv(struct service buf[static MAXSERVS], const char *name, int proto, int socktype, int flags)
 {
 	char line[128];
@@ -73,9 +67,6 @@ int __lookup_serv(struct service buf[static MAXSERVS], const char *name, int pro
 
 	if (flags & AI_NUMERICSERV) return EAI_NONAME;
 
-#ifndef __wasilibc_unmodified_upstream
-  return __lookup_serv_wasi(buf, name, proto, socktype, flags);
-#else
 	size_t l = strlen(name);
 
 	unsigned char _buf[1032];
@@ -120,27 +111,4 @@ int __lookup_serv(struct service buf[static MAXSERVS], const char *name, int pro
 	}
 	__fclose_ca(f);
 	return cnt > 0 ? cnt : EAI_SERVICE;
-#endif
 }
-
-#ifndef __wasilibc_unmodified_upstream
-int __lookup_serv_wasi(struct service buf[static MAXSERVS], const char *name, int proto, int socktype, int flags) {
-  init_services();
-  services_entry_t *svc_entry;
-
-  svc_entry = get_entry(name);
-  if (svc_entry == NULL) {
-    return EAI_SERVICE;
-  }
-
-  int cnt = 0;
-  for (int i = 0; i < svc_entry->len_svcs && cnt < MAXSERVS; i++) {
-    const struct service *svc = &svc_entry->svcs[i];
-    if (proto && proto != svc->proto) continue;
-    if (socktype && socktype != svc->socktype) continue;
-    buf[cnt++] = *svc;
-  }
-
-  return cnt > 0 ? cnt : EAI_SERVICE;
-}
-#endif
