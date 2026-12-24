@@ -1280,6 +1280,19 @@ static int row_services_no_file(void)
 	return none && r == EAI_SERVICE;
 }
 
+static int row_getservbyport(void)
+{
+	struct saved *old = etc_replace("/etc/services", own_services);
+	struct servent *e = getservbyport(htons(4711), "tcp");
+	int own = e && !strcmp(e->s_name, "own-service") && e->s_port == htons(4711);
+	e = getservbyport(htons(4710), 0);
+	int udp = e && !strcmp(e->s_name, "own-first") && !strcmp(e->s_proto, "udp");
+	int none = !getservbyport(htons(4712), "tcp") && !getservbyport(htons(4711), "udp");
+	etc_restore(old);
+	snprintf(detail, sizeof detail, "4711/tcp %d, 4710 %d, not listed %d", own, udp, none);
+	return own && udp && none;
+}
+
 static int row_getnameinfo_service(void)
 {
 	struct saved *old = etc_replace("/etc/services", own_services);
@@ -1409,6 +1422,7 @@ int main(int argc, char **argv)
 #endif
 	ROW("services_by_name", row_services_by_name());
 	ROW("services_no_file", row_services_no_file());
+	ROW("getservbyport", row_getservbyport());
 	ROW("getnameinfo_service", row_getnameinfo_service());
 	ROW("getnameinfo_reverse", row_getnameinfo_reverse());
 	ROW("getnameinfo_scope_name", row_scope_name());
