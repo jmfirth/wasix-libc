@@ -280,7 +280,7 @@ struct fbx_timer {
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int             g_mgr_started;
+static pthread_t       g_mgr;       /* the manager thread, 0 before it runs */
 static pid_t           g_owner_pid;
 static struct fbx_timer g_timers[FBX_TIMER_MAX];
 /* firebox#SGV — the manager parks on this word, not on a condvar: a
@@ -492,7 +492,7 @@ static void fbx_reset_state(void)
 {
 	memset(g_timers, 0, sizeof g_timers);
 	memset((void *)g_sent_sigs, 0, sizeof g_sent_sigs);
-	g_mgr_started = 0;
+	g_mgr = 0;
 	g_owner_pid = getpid();
 }
 
@@ -780,7 +780,7 @@ static void *fbx_timer_manager(void *arg)
 /* Ensure the manager thread exists. Called with g_lock held. */
 static int fbx_ensure_manager_locked(void)
 {
-	if (!g_mgr_started) {
+	if (!g_mgr) {
 		pthread_attr_t a;
 		pthread_t mt;
 		pthread_attr_init(&a);
@@ -788,9 +788,22 @@ static int fbx_ensure_manager_locked(void)
 		int r = __pthread_create(&mt, &a, fbx_timer_manager, 0);
 		pthread_attr_destroy(&a);
 		if (r != 0) return -1;
-		g_mgr_started = 1;
+		g_mgr = mt;
 	}
 	return 0;
+}
+
+/* Is `t` the manager, and has it no thread of the program's to start? The last
+ * other thread that leaves then ends the process, as on Linux, where the kernel
+ * keeps the timers. A SIGEV_THREAD timer has a thread of its own in musl, which
+ * keeps the process alive. Called by __pthread_exit with the thread list locked;
+ * only the program's threads, all gone but the caller, create timers. */
+hidden int __fbx_only_keeps_timers(struct pthread *t)
+{
+	if (t != g_mgr) return 0;
+	for (int i = 0; i < FBX_TIMER_MAX; i++)
+		if (g_timers[i].in_use && g_timers[i].notify == SIGEV_THREAD) return 0;
+	return 1;
 }
 
 /* ---- gettime helper (g_lock held) ---- */
@@ -939,17 +952,12 @@ int timer_settime(timer_t tt, int flags, const struct itimerspec *restrict val,
 	}
 
 	int arm = (val->it_value.tv_sec != 0 || val->it_value.tv_nsec != 0);
-	/* firebox#CPU — read the clock and start the manager before changing
-	 * anything, so a failed timer_settime leaves the timer as it was. */
+	/* firebox#CPU — read the clock before changing anything, so a failed
+	 * timer_settime leaves the timer as it was. */
 	struct timespec arm_now;
 	if (arm) {
 		if (ts_now(t->clock, &arm_now)) {
 			fbx_api_unlock();
-			return -1;
-		}
-		if (fbx_ensure_manager_locked() != 0) {
-			fbx_api_unlock();
-			errno = EAGAIN;
 			return -1;
 		}
 	}
