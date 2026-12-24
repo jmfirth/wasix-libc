@@ -29,6 +29,11 @@ static void libc_exit_fini(void)
 weak_alias(libc_exit_fini, __libc_exit_fini);
 #endif
 
+#ifdef __linux__
+hidden volatile int __exit_lock[1];
+#define exit_lock __exit_lock
+#endif
+
 #ifdef __wasilibc_unmodified_upstream // WASI libc uses a custom exit
 _Noreturn void exit(int code)
 {
@@ -61,9 +66,9 @@ void __wasm_call_dtors(void)
 	 * handlers and closed the streams at once.
 	 * Not as upstream: the thread that holds it may come back. exit() in an
 	 * atexit handler then runs the handlers that are left, as on glibc and
-	 * as here so far, where upstream crashes. And a fork child, alone and
-	 * with a tid of its own, takes over a lock it copied held. */
-	static volatile int exit_lock[1];
+	 * as here so far, where upstream crashes. A fork child starts with it
+	 * free (_Fork.c): in its copy the holder is gone. A vfork child shares
+	 * the parent's, so whoever is alone takes it over. */
 	int tid = __pthread_self()->tid;
 	int prev = a_cas(exit_lock, 0, tid);
 	if (prev && prev != tid) {

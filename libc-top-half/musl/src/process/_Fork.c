@@ -32,6 +32,9 @@
 
 static void dummy(int x) { }
 weak_alias(dummy, __aio_atfork);
+#ifdef __linux__
+extern hidden volatile int __exit_lock[1];
+#endif
 
 #ifndef __wasilibc_unmodified_upstream
 /* firebox#VYD — clear the child's queued/pending signal state (defined in
@@ -247,6 +250,11 @@ pid_t _Fork(int copy_mem)
 		/* Another thread's pthread_setschedparam() of this one may have
 		 * held it; the child's own pthread_exit takes it. */
 		self->killlock[0] = 0;
+#endif
+#ifdef __linux__
+		/* fork() in an atexit handler: exit() (exit.c) holds this in the
+		 * parent. A child that then had a thread waited for it forever. */
+		if (copy_mem) __exit_lock[0] = 0;
 #endif
 		self->next = self->prev = self;
 		__thread_list_lock = 0;

@@ -26,6 +26,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1462,6 +1463,36 @@ static int row_tz_version_1(const char *dir)
 	return globals && !strcmp(got[0], "+0033 LMT") && !strcmp(got[1], "+0200 OWS summer") && !strcmp(got[2], "+0100 OWN");
 }
 
+/* fork() in an atexit handler: the child can start a thread and exit.
+ * Linux passes; musl itself (Alpine, 7813e911) does not. */
+static void *idle(void *arg) { pause(); return arg; }
+static void fork_and_exit(void)
+{
+	pid_t child = fork();
+	if (!child) {
+		pthread_t t;
+		pthread_create(&t, 0, idle, 0);
+		exit(3);
+	}
+	int status = 0;
+	for (int i = 0; i < 30 && !waitpid(child, &status, WNOHANG); i++) usleep(100000);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 3) kill(child, SIGKILL);
+	_exit(WIFEXITED(status) && WEXITSTATUS(status) == 3 ? 7 : 1);
+}
+
+static int row_fork_in_atexit(void)
+{
+	pid_t child = fork();
+	if (!child) {
+		atexit(fork_and_exit);
+		exit(0);
+	}
+	int status = 0;
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR);
+	snprintf(detail, sizeof detail, "the child of the handler did not end with 3 (%#x)", status);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 7;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
@@ -1499,6 +1530,7 @@ int main(int argc, char **argv)
 	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());
 	ROW("tz_version_1", row_tz_version_1(dir));
+	ROW("fork_in_atexit", row_fork_in_atexit());
 	ROW("dlopen_now_global", row_dlopen_global(libdir));
 	/* #7BW: the host ignores RTLD_NOLOAD/NODELETE; libc sends the wire bit. */
 	XROW("dlopen_noload", "#7BW", row_dlopen_noload(libdir));
