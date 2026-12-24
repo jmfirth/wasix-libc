@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <resolv.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1528,9 +1529,87 @@ static int row_malloc_after_odd_sbrk(void)
 	return status == 0;
 }
 
+/* A live mapping counts towards RLIMIT_DATA. Under 256 MB, with 200 MB mapped,
+ * Alpine gives 55 blocks of 1 MB. */
+static int row_data_limit_with_mmap(void)
+{
+	int status = -1;
+	pid_t pid = fork();
+	if (!pid) {
+		if (mmap(0, 200 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) _exit(100);
+		if (setrlimit(RLIMIT_DATA, &(struct rlimit){256 << 20, 256 << 20})) _exit(101);
+		int n = 0;
+		for (void *volatile p; n < 99 && (p = malloc(1 << 20)); ) n++;
+		_exit(n);
+	}
+	waitpid(pid, &status, 0);
+	int n = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	snprintf(detail, sizeof detail, "%d blocks of 1 MB beside a mapping of 200 MB, under a limit of 256 MB", n);
+	return n >= 53 && n <= 57;
+}
+
+/* A malloc that is refused leaves the break where it was, an odd one too. */
+static int row_refused_malloc_keeps_break(void)
+{
+	int status = -1;
+	pid_t pid = fork();
+	if (!pid) {
+		if (sbrk(1) == (void *)-1) _exit(0);
+		for (int i = 0; i < 9; i++) {
+			char *before = sbrk(0);
+			void *volatile p = malloc(PTRDIFF_MAX / 4 * 3);
+			if (!p) _exit((char *)sbrk(0) == before ? 0 : 1);
+			sbrk(1);
+		}
+		_exit(2);
+	}
+	waitpid(pid, &status, 0);
+	snprintf(detail, sizeof detail, "status %#x: 1 the break moved, 2 never refused", status);
+	return status == 0;
+}
+
+/* One thread calls sbrk while others are in malloc: every byte has one owner. */
+static atomic_int sbrk_stop, sbrk_bad;
+static void *malloc_beside_sbrk(void *seed)
+{
+	unsigned s = (uintptr_t)seed;
+	unsigned char *b[64] = {0};
+	int n[64];
+	for (int i; !sbrk_stop; ) {
+		i = rand_r(&s) % 64;
+		for (int j = 0; b[i] && j < n[i]; j++) if (b[i][j] != i + 1) sbrk_bad = 1;
+		free(b[i]);
+		n[i] = 1 + rand_r(&s) % 60000;
+		if ((b[i] = malloc(n[i]))) memset(b[i], i + 1, n[i]);
+	}
+	return 0;
+}
+static int row_sbrk_beside_malloc(void)
+{
+	int status = -1;
+	pid_t pid = fork();
+	if (!pid) {
+		static unsigned char *own[4000];
+		pthread_t t[4];
+		alarm(60);
+		for (int i = 0; i < 4; i++) if (pthread_create(t + i, 0, malloc_beside_sbrk, (void *)(uintptr_t)(i + 1))) _exit(4);
+		int k = 0;
+		for (; k < 4000 && (own[k] = sbrk(1 + k % 200)) != (void *)-1; k++) {
+			memset(own[k], 0xee, 1 + k % 200);
+			if (k % 4 == 0) nanosleep(&(struct timespec){0, 200000}, 0);
+		}
+		sbrk_stop = 1;
+		for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+		for (int i = 0; i < k; i++) for (int j = 0; j < 1 + i % 200; j++) if (own[i][j] != 0xee) _exit(2);
+		_exit(sbrk_bad ? 3 : 0);
+	}
+	waitpid(pid, &status, 0);
+	snprintf(detail, sizeof detail, "status %#x: 2 sbrk's block overwritten, 3 malloc's", status);
+	return status == 0;
+}
+
 /* RLIMIT_DATA is an amount: memory that was mapped and given back before
- * doesn't count. (Some 20 MB do that Linux wouldn't count, firebox#AV8: what
- * the loader takes from the heap for libraries and the stack.) */
+ * doesn't count. */
 static int row_data_limit_after_mmap(void)
 {
 	int status = -1;
@@ -1548,7 +1627,7 @@ static int row_data_limit_after_mmap(void)
 	waitpid(pid, &status, 0);
 	int n = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 	snprintf(detail, sizeof detail, "%d blocks of 1 MB under a limit of 64 MB", n);
-	return n >= 32 && n <= 64;
+	return n >= 60 && n <= 64;
 }
 
 /* A zone file of version 1 has no rule for the time after its last change:
@@ -1650,6 +1729,9 @@ int main(int argc, char **argv)
 	ROW("utime_now", row_utime_now(dir));
 	ROW("scandir_unsorted", row_scandir_unsorted(dir));
 	ROW("malloc_after_odd_sbrk", row_malloc_after_odd_sbrk());
+	ROW("data_limit_with_mmap", row_data_limit_with_mmap());
+	ROW("refused_malloc_keeps_break", row_refused_malloc_keeps_break());
+	ROW("sbrk_beside_malloc", row_sbrk_beside_malloc());
 	ROW("data_limit_after_mmap", row_data_limit_after_mmap());
 	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());

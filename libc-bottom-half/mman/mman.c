@@ -549,11 +549,23 @@ static size_t wasix_res_mem_end(void) {
 //      wasm32 (grow -1). (An allocator must never trust a grow it did not verify;
 //      the underlying wasm64 memory.grow u32-truncation is a separate substrate
 //      bug to fix in the runtime — this guard is correct defensive code either way.)
+//
+// firebox#AZD: memory that a mapping holds counts towards RLIMIT_DATA and
+// RLIMIT_AS when malloc asks for more: all that was grown here, minus the holes.
+// mmap itself isn't refused yet (firebox#AV8). Not in the PICTHIN archive: it lies
+// in the program, and the counter in libc.so.
+#ifndef __FIREBOX_MMAN_PIC_THIN__
+extern __attribute__((__visibility__("hidden"))) uintptr_t __wasilibc_mapped;
+#define wasix_mapped_add(n) ((void)__atomic_fetch_add(&__wasilibc_mapped, (uintptr_t)(n), __ATOMIC_RELAXED))
+#else
+#define wasix_mapped_add(n) ((void)(n))
+#endif
 static uintptr_t wasix_res_grow(size_t pages) {
     if (pages == 0) return (uintptr_t)-1;
     size_t old = __builtin_wasm_memory_grow(0, pages);
     if (old == (size_t)-1) return (uintptr_t)-1;
     if (__builtin_wasm_memory_size(0) < old + pages) return (uintptr_t)-1;  // truncated/partial grow
+    wasix_mapped_add(pages * (size_t)65536);
     return (uintptr_t)old * (uintptr_t)65536;
 }
 
@@ -561,18 +573,20 @@ static uintptr_t wasix_res_grow(size_t pages) {
 // adjacent extents in BOTH directions. If the range OVERLAPS an existing free
 // extent this is a repeated free (double-munmap of a reservation) — silently
 // ignore it: Linux munmap of an already-unmapped range succeeds, and a trap here
-// is forbidden (munmap/2-1, the #W7T ghost row). Caller holds g_res_lock.
-static void wasix_list_insert(struct wasix_res_node **head, uintptr_t base, size_t len) {
-    if (len == 0) return;
+// is forbidden (munmap/2-1, the #W7T ghost row). Returns the bytes added. Caller
+// holds g_res_lock.
+static size_t wasix_list_insert(struct wasix_res_node **head, uintptr_t base, size_t len) {
+    if (len == 0) return 0;
+    const size_t added = len;
     struct wasix_res_node **pp = head;
     struct wasix_res_node *prev = NULL, *n;
     // Walk to the first extent at or past base.
     while ((n = *pp) != NULL && (uintptr_t)n < base) {
-        if ((uintptr_t)n + n->len > base) return;   // overlap with predecessor
+        if ((uintptr_t)n + n->len > base) return 0;   // overlap with predecessor
         prev = n;
         pp = &n->next;
     }
-    if (n != NULL && base + len > (uintptr_t)n) return;   // overlap with successor
+    if (n != NULL && base + len > (uintptr_t)n) return 0;   // overlap with successor
     // Coalesce forward: [base,base+len) abuts the successor?
     if (n != NULL && base + len == (uintptr_t)n) {
         len += n->len;
@@ -582,17 +596,18 @@ static void wasix_list_insert(struct wasix_res_node **head, uintptr_t base, size
     if (prev != NULL && (uintptr_t)prev + prev->len == base) {
         prev->len += len;
         prev->next = n;              // predecessor absorbs [base, …) (+ merged succ)
-        return;
+        return added;
     }
     // Otherwise write a fresh node at base, linking predecessor → base → n.
     struct wasix_res_node *nn = (struct wasix_res_node *)base;
     nn->next = n;
     nn->len = len;
     *pp = nn;
+    return added;
 }
 
 static void wasix_res_free_insert(uintptr_t base, size_t len) {
-    wasix_list_insert(&g_res_free_head, base, len);
+    wasix_mapped_add(-wasix_list_insert(&g_res_free_head, base, len));
 }
 
 // First-fit carve of an `align`-aligned block of exactly `want` bytes (want a
@@ -651,6 +666,7 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
     // (1) First-fit carve from the free list (reused memory — always stale).
     void *r = wasix_list_carve(&g_res_free_head, align, want);
     if (r) {
+        wasix_mapped_add(want);
         wasix_res_lock_release();
         *needs_zero = 1;
         return r;
@@ -681,11 +697,13 @@ static void *wasix_res_alloc(size_t align, size_t size, int *needs_zero) {
                 size_t grown = pages * (size_t)65536;
                 if (got == (uintptr_t)mem_end) {
                     hi->len += grown;             // contiguous: extend the top extent
+                    wasix_mapped_add(-grown);
                 } else {
                     wasix_res_free_insert(got, grown);   // foreign grow: fresh extent
                 }
                 r = wasix_list_carve(&g_res_free_head, align, want);
                 if (r) {
+                    wasix_mapped_add(want);
                     wasix_res_lock_release();
                     *needs_zero = 1;              // carve spans reused memory → stale
                     return r;
@@ -1656,6 +1674,7 @@ static int wasix_res_take_overlap(uintptr_t a, uintptr_t b, int hold) {
         }
         *pp = chain;
         pp = next_pp;
+        wasix_mapped_add((nend < b ? nend : b) - (nbase > a ? nbase : a));
         if (hold) wasix_held_add_locked(nbase > a ? nbase : a, nend < b ? nend : b);
     }
     return 0;

@@ -19,7 +19,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <unistd.h>
 
 // __WASILIBC_BUILDING_LIBC hides POSIX function declarations from the libc's
 // own headers. Forward-declare what we need; the linker finds these in the
@@ -45,7 +44,7 @@ extern int open(const char *path, int flags, ...);
 // believes it owns memory between the two ranges, which here was a pymalloc
 // arena from mmap, and hands it out (linux-family CPython heap corruption,
 // firebox#WAV). MORECORE_CONTIGUOUS 0 is dlmalloc's documented setting for a
-// non-contiguous MORECORE: every segment is [sbrk(n), sbrk(0)), and adjacent
+// non-contiguous MORECORE: every segment is its own sbrk(n), and adjacent
 // segments still merge in sys_alloc.
 #define MORECORE_CONTIGUOUS 0
 
@@ -114,13 +113,15 @@ static size_t dlmalloc_usable_size(void*);
 // low bits are flags: the top then counted as in use, freed blocks no longer
 // merged with it (growing blocks, each freed at once, took 300 times their
 // size), and add_segment wrote past the end, into what sbrk gave the program.
+// MORECORE(0) is the end of the block malloc got last, not the break, which
+// another thread's sbrk may have moved on. Called under the global lock.
+extern __attribute__((__visibility__("hidden"))) void *__wasilibc_sbrk_aligned(uintptr_t size, uintptr_t align);
 static void *aligned_sbrk(ptrdiff_t n) {
-    if (n > 0) {
-        uintptr_t pad = -(uintptr_t)sbrk(0) % MALLOC_ALIGNMENT;
-        // Within the page the break is in, so nothing grows for it.
-        if (pad && sbrk(pad) == (void *)-1) return (void *)-1;
-    }
-    return sbrk(n);
+    static char *end;
+    if (n == 0) return end;
+    char *p = __wasilibc_sbrk_aligned(n, MALLOC_ALIGNMENT);
+    if (p != (char *)-1) end = p + n;
+    return p;
 }
 #define MORECORE aligned_sbrk
 

@@ -115,8 +115,8 @@ extern unsigned char __heap_base;
 // Set what sbrk may hand out: the tighter of RLIMIT_DATA and RLIMIT_AS. DATA
 // counts the heap (static data below __heap_base is not counted — a small,
 // more-permissive divergence from Linux). AS counts all of the address space, so
-// what lies below the heap comes off. mmap's memory counts for neither yet
-// (firebox#AV8). Called after a store to either of the two.
+// what lies below the heap comes off. What mmap's mappings hold counts for both, but
+// mmap itself is never refused (firebox#AV8). Called after a store to either.
 static void apply_memory_rlimits(void) {
 	uintptr_t base = (uintptr_t)&__heap_base, limit = UINTPTR_MAX;
 	if (rlimit_set_mask & (1u << RLIMIT_DATA)) {

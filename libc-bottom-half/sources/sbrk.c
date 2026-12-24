@@ -24,18 +24,22 @@
 // is the addressable region available for malloc to manage.
 extern unsigned char __heap_base;
 
-// Static break pointer. Initialized lazily on first sbrk call to &__heap_base.
+// The break. Set to &__heap_base by the first call.
 //
-// Thread safety: dlmalloc serializes its own sbrk() calls inside its allocator
-// lock, so this static is safe in the threaded build for the
-// allocator-internal call path. Direct C-level callers that hand out sbrk(0)
-// concurrently with dlmalloc-driven sbrk(N) would race; that's the same
-// contract upstream wasi-libc had (no thread safety on bare sbrk).
-static unsigned char *brk_ptr = NULL;
+// Any thread may call sbrk at any time: malloc's, the program's own, and the
+// host, which moves the break past what it reserves (dlopen, a new thread). No
+// lock: the host could wait for ever for one whose holder it has stopped, and a
+// fork child for one whose holder is not in the child. Instead both
+// values below only ever rise, and one thing always holds: when the break is
+// below the end of the owned region, all between them is sbrk's. So a new region
+// moves the break first and the end second, and a block is taken by reading the
+// break first and the end second, and then moving the break only if it is still
+// the one that was read (firebox#AZD).
+static uintptr_t brk_addr = 0;
 
 // firebox#853: end of the region sbrk OWNS, in pages — the addressable memory
 // captured at first call, plus pages sbrk itself obtained via memory.grow. sbrk must
-// never walk brk_ptr into pages it did not obtain: the HOST also calls
+// never walk the break into pages it did not obtain: the HOST also calls
 // memory.grow at runtime (e.g. the wasmer dynamic linker reserving
 // per-side-module TLS arenas at dlopen, or side-module memory regions), and
 // those pages are NOT heap. The previous "fits in addressable memory" check
@@ -65,80 +69,72 @@ static uintptr_t owned_pages = 0;
 // programs are unaffected.
 uintptr_t __wasilibc_sbrk_max = (uintptr_t)-1;
 
-// firebox#AZD: how many bytes sbrk may hand out in all, and how many it has.
+// firebox#AZD: how many bytes the heap and mappings may have in all, and how many
+// sbrk has handed out.
 // setrlimit(RLIMIT_DATA / RLIMIT_AS) sets the first. Not an address: after a
-// large mmap the heap goes on above it, and a limit is on the amount.
+// large mmap and munmap the heap goes on above it, and a limit is on the amount.
 __attribute__((__visibility__("hidden")))
 uintptr_t __wasilibc_sbrk_limit = (uintptr_t)-1;
 static uintptr_t handed_out = 0;
+// What mmap's mappings hold; mman.c counts it. It is part of the same amount.
+__attribute__((__visibility__("hidden")))
+uintptr_t __wasilibc_mapped = 0;
 
-// Bare-bones implementation of sbrk.
+static uintptr_t current_break(void) {
+    uintptr_t brk = __atomic_load_n(&brk_addr, __ATOMIC_SEQ_CST);
+    if (brk == 0) {
+        // The first call captures all addressable memory as sbrk-owned. It comes
+        // from libc startup (preopen-init constructor's first malloc), before any
+        // dlopen or other runtime host-side grow can have happened, so everything
+        // addressable at this point is link/load-time layout: data, stacks, and
+        // the initial heap arena.
+        uintptr_t none = 0;
+        __atomic_compare_exchange_n(&owned_pages, &none, __builtin_wasm_memory_size(0),
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (__atomic_compare_exchange_n(&brk_addr, &brk, (uintptr_t)&__heap_base,
+                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            brk = (uintptr_t)&__heap_base;
+    }
+    return brk;
+}
+
+// sbrk(size), size > 0, for a block that starts at a multiple of `align`, a power
+// of 2. In one step, so that a refusal doesn't keep the padding and nobody gets in
+// between: malloc uses it (dlmalloc.c).
 //
-// Firebox patch (wasix-libc 0021, ownership model since firebox#853): walks a
-// static brk_ptr through the region sbrk OWNS (initial memory captured at
-// first call + pages obtained by sbrk's own memory.grow calls) instead of
-// through all addressable memory. memory.grow is invoked when brk_ptr would
-// exceed the owned region. The original 0021 motivation is preserved: for
-// binaries declaring fixed-size shared memory (`(memory N N shared)`),
-// memory.grow always fails, and the initial owned region [&__heap_base,
-// memory.size * WASM_PAGE_SIZE) — captured before anything else can grow — is what
-// makes malloc work there at all.
-void *sbrk(intptr_t increment) {
-    // Lazy init: first call sets brk to __heap_base and captures the initial
-    // addressable region as sbrk-owned. This runs from libc startup
-    // (preopen-init constructor's first malloc), before any dlopen or other
-    // runtime host-side grow can have happened, so everything addressable at
-    // this point is link/load-time layout: data, stacks, and the initial
-    // heap arena.
-    if (brk_ptr == NULL) {
-        brk_ptr = &__heap_base;
-        owned_pages = __builtin_wasm_memory_size(0);
-    }
-
-    // sbrk(0) returns the current break pointer.
-    if (increment == 0) {
-        return brk_ptr;
-    }
-
-    // We don't support shrinking. dlmalloc's failure-recovery paths
-    // (malloc.c:4146 etc.) call MORECORE(-N) to release a partial allocation;
-    // returning -1 with errno=ENOMEM is the correct response — dlmalloc treats
-    // it as "couldn't release" and continues without releasing.
-    if (increment < 0) {
-        errno = ENOMEM;
-        return (void *)-1;
-    }
-
-    // Note vs upstream: dlmalloc's sys_alloc (malloc.c:4109-4119) calls sbrk(0)
-    // then page-aligns and may call sbrk with a non-page-aligned increment.
-    // The upstream sbrk aborted on non-page-aligned increments because its
-    // brk-from-memory.grow model required them. Our static-brk model only
-    // needs page alignment when actually invoking memory.grow (computed via
-    // `pages_needed`), not for the brk_ptr advance itself, so non-page-aligned
-    // increments are now permitted.
-
-    uintptr_t size = (uintptr_t)increment;
+// Firebox patch (wasix-libc 0021, ownership model since firebox#853): walks the
+// break through the region sbrk OWNS (initial memory captured at first call +
+// pages obtained by sbrk's own memory.grow calls) instead of through all
+// addressable memory. memory.grow is invoked when the break would exceed the
+// owned region. The original 0021 motivation is preserved: for binaries declaring
+// fixed-size shared memory (`(memory N N shared)`), memory.grow always fails, and
+// the initial owned region [&__heap_base, memory.size * WASM_PAGE_SIZE) — captured
+// before anything else can grow — is what makes malloc work there at all.
+__attribute__((__visibility__("hidden")))
+void *__wasilibc_sbrk_aligned(uintptr_t size, uintptr_t align) {
+    // Counted before it is taken, so that two threads don't pass the limit together.
     uintptr_t limit = __atomic_load_n(&__wasilibc_sbrk_limit, __ATOMIC_RELAXED);
-    if (handed_out > limit || size > limit - handed_out) {
-        errno = ENOMEM;
-        return (void *)-1;
-    }
+    uintptr_t used = __atomic_fetch_add(&handed_out, size, __ATOMIC_RELAXED);
+    used += __atomic_load_n(&__wasilibc_mapped, __ATOMIC_RELAXED);
+    if (used > limit || size > limit - used) goto refuse;
 
     for (;;) {
-        // Integers on purpose. As `brk_ptr + increment` the sum may not wrap by
-        // the rules of C, and clang 22 dropped the test for it: one refused
-        // malloc that would have ended past 4 GiB left the break in the middle
-        // of the live heap, and the next small blocks overwrote it.
-        uintptr_t base = (uintptr_t)brk_ptr, end = base + size;
-        uintptr_t have = owned_pages;
-        if (end <= base || PAGES(end) > owned_pages) {
+        uintptr_t brk = current_break();
+        uintptr_t owned = __atomic_load_n(&owned_pages, __ATOMIC_SEQ_CST);
+        // Integers on purpose. With pointers the sum may not wrap by the rules of
+        // C, and clang 22 dropped the test for it: one refused malloc that would
+        // have ended past 4 GiB left the break in the middle of the live heap,
+        // and the next small blocks overwrote it.
+        uintptr_t base = (brk + align - 1) & -align, end = base + size;
+        uintptr_t have = owned;
+        if (end <= base || PAGES(end) > owned) {
             // firebox#853: when a foreign grow (dynamic linker / embedder)
             // happened since our last one, the pages after ours belong to
             // someone else. The block then starts a fresh region behind them
             // (dlmalloc treats the jump as a new segment), and the tail of the
             // old region is abandoned.
             have = __builtin_wasm_memory_size(0);
-            if (have != owned_pages) {
+            if (have != owned) {
                 base = have * WASM_PAGE_SIZE;
                 end = base + size;
             }
@@ -147,34 +143,57 @@ void *sbrk(intptr_t increment) {
         // Refused before anything has grown, so a refusal changes nothing.
         // firebox#842: `end <= base` is a block that would pass the end of the
         // address space (dlmalloc would write outside memory), or end there:
-        // the break would be NULL. The base is 0 when a 32-bit memory has all
-        // its 65,536 pages. firebox#796: and nothing passes the embedder's
-        // ceiling, wherever the block starts.
+        // the break would be 0. The base is 0 when a 32-bit memory has all its
+        // 65,536 pages. firebox#796: and nothing passes the embedder's ceiling,
+        // wherever the block starts.
         if (base == 0 || end <= base ||
-            end > __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED)) {
-            errno = ENOMEM;
-            return (void *)-1;
+            end > __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED)) goto refuse;
+
+        if (PAGES(end) <= have) {
+            if (__atomic_compare_exchange_n(&brk_addr, &brk, end, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                return (void *)base;
+            continue;
         }
 
-        if (PAGES(end) > have) {
-            uintptr_t more = PAGES(end) - have;
-            uintptr_t got = __builtin_wasm_memory_grow(0, more);
-            if (got == SIZE_MAX) {
-                // Fixed-size memory or genuinely out of memory.
-                errno = ENOMEM;
-                return (void *)-1;
-            }
-            owned_pages = got + more;
-            if (got != have) {
-                // A foreign grow came between the two calls above. The new
-                // pages are ours, but not where the block was to go: try again
-                // from their start.
-                brk_ptr = (unsigned char *)(got * WASM_PAGE_SIZE);
-                continue;
-            }
-        }
-        brk_ptr = (unsigned char *)end;
-        handed_out += size;
-        return (void *)base;
+        uintptr_t more = PAGES(end) - have;
+        uintptr_t got = __builtin_wasm_memory_grow(0, more);
+        // Fixed-size memory or genuinely out of memory.
+        if (got == SIZE_MAX) goto refuse;
+        // The new pages are ours alone. They continue the owned region, or they
+        // start one of their own. Then again from the top: the block fits now,
+        // unless someone else grew or took memory in between. (When two threads each
+        // start a region, the break can pass the first one before it is used. Its
+        // pages are then lost.)
+        uintptr_t top = got + more, last = got;
+        if (__atomic_compare_exchange_n(&owned_pages, &last, top, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            continue;
+        while (brk < got * WASM_PAGE_SIZE &&
+               !__atomic_compare_exchange_n(&brk_addr, &brk, got * WASM_PAGE_SIZE, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+        while (last < top &&
+               !__atomic_compare_exchange_n(&owned_pages, &last, top, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
     }
+
+refuse:
+    __atomic_fetch_sub(&handed_out, size, __ATOMIC_RELAXED);
+    errno = ENOMEM;
+    return (void *)-1;
+}
+
+// Any increment is fine, a multiple of the page or not. sbrk(0) returns the
+// current break. Shrinking isn't supported. Weak, because a static program may
+// have a function of this name: malloc doesn't call this one.
+__attribute__((__weak__))
+void *sbrk(intptr_t increment) {
+    if (increment == 0) {
+        return (void *)current_break();
+    }
+    if (increment < 0) {
+        errno = ENOMEM;
+        return (void *)-1;
+    }
+    return __wasilibc_sbrk_aligned((uintptr_t)increment, 1);
 }

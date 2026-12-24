@@ -9,7 +9,7 @@
 // implementation shares across translation units so no source has to spell out
 // a bare `extern` of its own (which would silently drift from the definition).
 
-// How many bytes sbrk() may hand out in all, defined in
+// How many bytes the heap and mmap's mappings may have in all, defined in
 // libc-bottom-half/sources/sbrk.c. Past it sbrk() returns -1/ENOMEM, so dlmalloc
 // (MORECORE-only, HAVE_MMAP == 0) fails an allocation cleanly. Default is
 // UINTPTR_MAX (= no limit); setrlimit(RLIMIT_DATA/RLIMIT_AS) lowers it. The
