@@ -27,6 +27,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <resolv.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1352,6 +1353,10 @@ static int row_getnameinfo_reverse(void)
 	return !r && !strcmp(name, "own.test") && !r2 && !strcmp(number, "10.77.0.5");
 }
 
+/* Name servers of which none, or not every one, can be reached. Run the suite
+ * without a network (docker --network none; Firebox has none by default): with
+ * one, 192.0.2.1 takes the packet and dns_unreachable is skipped. musl itself
+ * waits 5 seconds there; glibc and this libc do not. */
 static double seconds(void)
 {
 	struct timespec t;
@@ -1359,10 +1364,35 @@ static double seconds(void)
 	return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+static int no_network(void)
+{
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr.s_addr = htonl(0xc0000201)};
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	int r = sendto(fd, "x", 1, 0, (void *)&a, sizeof a) < 0 && errno == ENETUNREACH;
+	close(fd);
+	return r;
+}
+
 static int reverse(char *name, int len)
 {
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x0a4d0005)};
 	return getnameinfo((void *)&a, sizeof a, name, len, 0, 0, NI_NAMEREQD);
+}
+
+static int row_dns_unreachable(void)
+{
+	struct saved *old = etc_replace("/etc/resolv.conf", "nameserver 192.0.2.1\nnameserver 192.0.2.2\n");
+	char name[256];
+	unsigned char answer[512];
+	struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *ai = 0;
+	double t = seconds();
+	int back = reverse(name, sizeof name);
+	int forward = getaddrinfo("own.test", "80", &hints, &ai);
+	int query = res_query("own.test", 1, 1, answer, sizeof answer), why = h_errno;
+	t = seconds() - t;
+	etc_restore(old);
+	snprintf(detail, sizeof detail, "getnameinfo %d, getaddrinfo %d, res_query %d h_errno %d, %.1f s", back, forward, query, why, t);
+	return back == EAI_AGAIN && forward == EAI_AGAIN && query == -1 && why == TRY_AGAIN && t < 1.5;
 }
 
 /* A server that is there and says nothing: every try is sent, all the time is
@@ -1560,6 +1590,8 @@ int main(int argc, char **argv)
 	ROW("getservbyport", row_getservbyport());
 	ROW("getnameinfo_service", row_getnameinfo_service());
 	ROW("getnameinfo_reverse", row_getnameinfo_reverse());
+	if (no_network()) ROW("dns_unreachable", row_dns_unreachable());
+	else printf("skipped dns_unreachable: there is a network\n");
 	ROW("dns_silent", row_dns_silent());
 	ROW("getnameinfo_scope_name", row_scope_name());
 	ROW("getaddrinfo_scope_name", row_scope_name_lookup());

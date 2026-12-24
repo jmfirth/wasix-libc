@@ -97,6 +97,7 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 	unsigned char alen_buf[nqueries][2];
 	int r;
 	unsigned long t0, t1, t2;
+	int sent = 0;
 
 	timeout = 1000*conf->timeout;
 	attempts = conf->attempts;
@@ -187,9 +188,19 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 			for (i=0; i<nqueries; i++)
 				if (!alens[i])
 					for (j=0; j<nns; j++)
-						sendto(fd, queries[i],
+						if (sendto(fd, queries[i],
 							qlens[i], MSG_NOSIGNAL,
-							(void *)&ns[j], sl);
+							(void *)&ns[j], sl) >= 0
+						    || (errno != ENETUNREACH
+						    && errno != EHOSTUNREACH))
+							sent = 1;
+			/* firebox#1C2: deliberately different from musl, which
+			 * waits its 5 seconds although no server can be
+			 * reached. A box has no network unless it is given one,
+			 * so every lookup would pay them. glibc gives up at
+			 * once too. One packet taken, or any other error, and
+			 * the waiting and retrying stay as they are. */
+			if (!sent) break;
 			t1 = t2;
 			servfail_retry = 2 * nqueries;
 		}
