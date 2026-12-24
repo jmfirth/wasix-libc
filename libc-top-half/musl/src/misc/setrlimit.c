@@ -27,12 +27,14 @@ struct ctx {
 	int err;
 };
 
+#ifdef SYS_setrlimit
 static void do_setrlimit(void *p)
 {
 	struct ctx *c = p;
 	if (c->err>0) return;
 	c->err = -__syscall(SYS_setrlimit, c->res, c->lim);
 }
+#endif
 #endif
 
 #ifndef __wasilibc_unmodified_upstream
@@ -315,6 +317,7 @@ int setrlimit(int resource, const struct rlimit *rlim)
 		rlim = &tmp;
 	}
 	int ret = __syscall(SYS_prlimit64, 0, resource, rlim, 0);
+#ifdef SYS_setrlimit
 	if (ret != -ENOSYS) return __syscall_ret(ret);
 
 	struct ctx c = {
@@ -329,6 +332,9 @@ int setrlimit(int resource, const struct rlimit *rlim)
 	}
 	return 0;
 #else
+	return __syscall_ret(ret);
+#endif
+#else
 	sigset_t old;
 	int saved;
 	rlimit_acquire(&old, &saved);
@@ -338,4 +344,7 @@ int setrlimit(int resource, const struct rlimit *rlim)
 #endif
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * setrlimit for a program that asks for setrlimit64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(setrlimit, setrlimit64);

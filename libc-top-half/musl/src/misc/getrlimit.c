@@ -24,6 +24,8 @@ int getrlimit(int resource, struct rlimit *rlim)
 		FIX(rlim->rlim_cur);
 		FIX(rlim->rlim_max);
 	}
+#ifdef SYS_getrlimit
+	unsigned long k_rlim[2];
 	if (!ret || errno != ENOSYS)
 		return ret;
 	if (syscall(SYS_getrlimit, resource, k_rlim) < 0)
@@ -32,6 +34,10 @@ int getrlimit(int resource, struct rlimit *rlim)
 	rlim->rlim_max = k_rlim[1] == -1UL ? RLIM_INFINITY : k_rlim[1];
 	FIX(rlim->rlim_cur);
 	FIX(rlim->rlim_max);
+	return 0;
+#else
+	return ret;
+#endif
 #else
 	// firebox#KZ1: WASI has no host getrlimit syscall; return the limits
 	// setrlimit() stored for this resource (RLIM_INFINITY if never set).
@@ -75,8 +81,11 @@ int getrlimit(int resource, struct rlimit *rlim)
 	}
 #endif
 	__wasilibc_get_stored_rlimit(resource, rlim);
-#endif
 	return 0;
+#endif
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * getrlimit for a program that asks for getrlimit64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(getrlimit, getrlimit64);

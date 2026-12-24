@@ -4,7 +4,7 @@
 #include <stdint.h>
 // firebox#48H: <sys/resource.h> for _SC_OPEN_MAX's getrlimit(RLIMIT_NOFILE).
 #include <sys/resource.h>
-#ifdef __wasilibc_unmodified_upstream // WASI has no realtime signals
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 #include <signal.h>
 #endif
 #include <sys/sysinfo.h>
@@ -26,7 +26,7 @@
 #define JT_MQ_PRIO_MAX JT(3)
 #endif
 #define JT_PAGE_SIZE JT(4)
-#ifdef __wasilibc_unmodified_upstream // WASI has no semaphores
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 #define JT_SEM_VALUE_MAX JT(5)
 #endif
 #define JT_NPROCESSORS_CONF JT(6)
@@ -43,7 +43,9 @@
  * change ONLY: the PTHREAD_STACK_MIN macro (limits.h) stays 2048, so the
  * pthread_attr_setstacksize/setstack EINVAL floor and the real thread-stack
  * allocation minimum are unchanged (no 32x floor raise, no wasted memory). */
-#define JT_THREAD_STACK_MIN JT(12)
+#define JT_MINSIGSTKSZ JT(12)
+#define JT_SIGSTKSZ JT(13)
+#define JT_THREAD_STACK_MIN JT(14)
 
 #define RLIM(x) (-32768|(RLIMIT_ ## x))
 
@@ -51,7 +53,7 @@ long sysconf(int name)
 {
 	static const short values[] = {
 		[_SC_ARG_MAX] = JT_ARG_MAX,
-#ifdef __wasilibc_unmodified_upstream // WASI has no processes
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 		[_SC_CHILD_MAX] = RLIM(NPROC),
 #else
 		// Not supported on wasi.
@@ -92,13 +94,13 @@ long sysconf(int name)
 #endif
 		[_SC_VERSION] = VER,
 		[_SC_PAGE_SIZE] = JT_PAGE_SIZE,
-#ifdef __wasilibc_unmodified_upstream // WASI has no realtime signals
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 		[_SC_RTSIG_MAX] = _NSIG - 1 - 31 - 3,
 #else
 		// Not supported on wasi.
 		[_SC_RTSIG_MAX] = -1,
 #endif
-#ifdef __wasilibc_unmodified_upstream // WASI has no semaphores
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 		[_SC_SEM_NSEMS_MAX] = SEM_NSEMS_MAX,
 		[_SC_SEM_VALUE_MAX] = JT_SEM_VALUE_MAX,
 #else
@@ -107,7 +109,7 @@ long sysconf(int name)
 #endif
 		[_SC_SIGQUEUE_MAX] = -1,
 		[_SC_TIMER_MAX] = -1,
-#ifdef __wasilibc_unmodified_upstream // WASI has no shell commands
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 		[_SC_BC_BASE_MAX] = _POSIX2_BC_BASE_MAX,
 		[_SC_BC_DIM_MAX] = _POSIX2_BC_DIM_MAX,
 		[_SC_BC_SCALE_MAX] = _POSIX2_BC_SCALE_MAX,
@@ -233,6 +235,11 @@ long sysconf(int name)
 		[_SC_XOPEN_STREAMS] = JT_ZERO,
 		[_SC_THREAD_ROBUST_PRIO_INHERIT] = -1,
 		[_SC_THREAD_ROBUST_PRIO_PROTECT] = -1,
+
+#ifdef _SC_MINSIGSTKSZ // not in the older family's headers
+		[_SC_MINSIGSTKSZ] = JT_MINSIGSTKSZ,
+		[_SC_SIGSTKSZ] = JT_SIGSTKSZ,
+#endif
 	};
 
 	// firebox#SAH: _SC_MEMORY_PROTECTION is a NATIVE-only capability (host
@@ -287,8 +294,7 @@ long sysconf(int name)
 	} else if (values[name] >= -1) {
 		return values[name];
 	} else if (values[name] < -256) {
-		// firebox#48H: reached on wasi only by _SC_OPEN_MAX (every other RLIM()
-		// row is -1 there); getrlimit(RLIMIT_NOFILE) reads the host fd table.
+		// firebox#48H: getrlimit(RLIMIT_NOFILE) reads the host fd table.
 		struct rlimit lim;
 		if (getrlimit(values[name]&16383, &lim))
 			return -1;
@@ -311,7 +317,7 @@ long sysconf(int name)
 	case JT_THREAD_STACK_MIN & 255:
 		/* Round the compile-time minimum up to the runtime page size. */
 		return (PTHREAD_STACK_MIN + PAGE_SIZE - 1) & -PAGE_SIZE;
-#ifdef __wasilibc_unmodified_upstream // WASI has no semaphores
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__) // the older family has none
 	case JT_SEM_VALUE_MAX & 255:
 		return SEM_VALUE_MAX;
 #endif
@@ -359,6 +365,25 @@ long sysconf(int name)
 		mem *= si.mem_unit;
 		mem /= PAGE_SIZE;
 		return (mem > LONG_MAX) ? LONG_MAX : mem;
+#ifdef _SC_MINSIGSTKSZ
+	case JT_MINSIGSTKSZ & 255:
+	case JT_SIGSTKSZ & 255: ;
+		/* Value from auxv/kernel is only sigfame size. Clamp it
+		 * to at least 1k below arch's traditional MINSIGSTKSZ,
+		 * then add 1k of working space for signal handler. */
+#ifdef __wasilibc_unmodified_upstream
+		unsigned long sigframe_sz = __getauxval(AT_MINSIGSTKSZ);
+#else
+		/* Firebox's auxv has no AT_MINSIGSTKSZ (getauxval.c). */
+		unsigned long sigframe_sz = 0;
+#endif
+		if (sigframe_sz < MINSIGSTKSZ - 1024)
+			sigframe_sz = MINSIGSTKSZ - 1024;
+		unsigned val = sigframe_sz + 1024;
+		if (values[name] == JT_SIGSTKSZ)
+			val += SIGSTKSZ - MINSIGSTKSZ;
+		return val;
+#endif
 	case JT_ZERO & 255:
 		return 0;
 	}

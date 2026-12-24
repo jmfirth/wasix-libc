@@ -9,6 +9,11 @@
 
 int epoll_create(int size)
 {
+    if (size<=0)
+    {
+        errno = EINVAL;
+        return -1;
+    }
     int ret_val = 0;
     int error = __wasi_epoll_create(&ret_val);
     if (error == 0)
@@ -54,7 +59,7 @@ int epoll_create1(int flags)
         return -1;
     }
 
-    int fd = epoll_create(0);
+    int fd = epoll_create(1);
     if (fd < 0)
     {
         return -1;

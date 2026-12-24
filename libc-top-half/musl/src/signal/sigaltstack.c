@@ -22,7 +22,8 @@ int sigaltstack(const stack_t *restrict ss, stack_t *restrict old)
 {
 #ifdef __wasilibc_unmodified_upstream
 	if (ss) {
-		if (!(ss->ss_flags & SS_DISABLE) && ss->ss_size < MINSIGSTKSZ) {
+		size_t min = sysconf(_SC_MINSIGSTKSZ);
+		if (!(ss->ss_flags & SS_DISABLE) && ss->ss_size < min) {
 			errno = ENOMEM;
 			return -1;
 		}
@@ -79,6 +80,8 @@ int sigaltstack(const stack_t *restrict ss, stack_t *restrict old)
 			__fbx_altstack_size = 0;
 			__fbx_altstack_flags = 0;
 		} else {
+			/* Upstream asks sysconf, for the kernel's frame size; there
+			 * is none here, and the answer is this constant. */
 			if (ss->ss_size < MINSIGSTKSZ) {
 				errno = ENOMEM;
 				return -1;
