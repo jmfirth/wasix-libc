@@ -253,13 +253,16 @@ static void do_tzset()
 			__tzname[0] = __tzname[1] = 0;
 			__daylight = __timezone = dst_off = 0;
 			for (p=types; p<abbrevs; p+=6) {
+				/* firebox#1C2: signed, as everywhere else in this
+				 * file. musl 7813e911 negates the unsigned value,
+				 * and with a 64-bit long +1h became -4294963696. */
 				if (!p[4] && !__tzname[0]) {
 					__tzname[0] = (char *)abbrevs + p[5];
-					__timezone = -zi_read32(p);
+					__timezone = -(int32_t)zi_read32(p);
 				}
 				if (p[4] && !__tzname[1]) {
 					__tzname[1] = (char *)abbrevs + p[5];
-					dst_off = -zi_read32(p);
+					dst_off = -(int32_t)zi_read32(p);
 					__daylight = 1;
 				}
 			}
