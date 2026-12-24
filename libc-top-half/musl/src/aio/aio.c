@@ -173,6 +173,8 @@ static size_t io_thread_stack_size;
 
 static struct aio_queue *__aio_get_queue(int fd, int need)
 {
+	sigset_t allmask, origmask;
+	int masked = 0;
 	if (fd < 0) {
 		errno = EBADF;
 		return 0;
@@ -184,6 +186,9 @@ static struct aio_queue *__aio_get_queue(int fd, int need)
 	if ((!map || !map[a] || !map[a][b] || !map[a][b][c] || !(q=map[a][b][c][d])) && need) {
 		pthread_rwlock_unlock(&maplock);
 		if (fcntl(fd, F_GETFD) < 0) return 0;
+		sigfillset(&allmask);
+		masked = 1;
+		pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
 		pthread_rwlock_wrlock(&maplock);
 		if (!io_thread_stack_size) {
 #ifdef __wasilibc_unmodified_upstream
@@ -215,6 +220,7 @@ static struct aio_queue *__aio_get_queue(int fd, int need)
 	if (q) pthread_mutex_lock(&q->lock);
 out:
 	pthread_rwlock_unlock(&maplock);
+	if (masked) pthread_sigmask(SIG_SETMASK, &origmask, 0);
 	return q;
 }
 
@@ -787,17 +793,16 @@ void __aio_atfork(int who)
 	if (who<0) {
 		pthread_rwlock_rdlock(&maplock);
 		return;
-	}
-	if (!who) {
+	} else if (!who) {
 		pthread_rwlock_unlock(&maplock);
 		return;
 	}
-	/* As upstream musl (1.2.3): the child has no requests. The lock is taken
-	 * by fork(), not _Fork(), so a child of _Fork() can find it held by a
-	 * thread it does not have; no further aio is possible there, and the map
-	 * can simply be dropped. */
 	aio_fd_cnt = 0;
 	if (pthread_rwlock_tryrdlock(&maplock)) {
+		/* Obtaining lock may fail if _Fork was called nor via
+		 * fork. In this case, no further aio is possible from
+		 * child and we can just null out map so __aio_close
+		 * does not attempt to do anything. */
 		map = 0;
 		return;
 	}
@@ -806,11 +811,15 @@ void __aio_atfork(int who)
 			if (map[a][b]) for (int c=0; c<256; c++)
 				if (map[a][b][c]) for (int d=0; d<256; d++)
 					map[a][b][c][d] = 0;
-	/* Re-initialized, not unlocked: more than one thread of the parent may
-	 * have been reading it. */
+	/* Re-initialize the rwlock rather than unlocking since there
+	 * may have been more than one reference on it in the parent.
+	 * We are not a lock holder anyway; the thread in the parent was. */
 	pthread_rwlock_init(&maplock, 0);
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * aio_cancel for a program that asks for aio_cancel64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(aio_cancel, aio_cancel64);
 weak_alias(aio_error, aio_error64);
 weak_alias(aio_fsync, aio_fsync64);

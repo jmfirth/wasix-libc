@@ -222,7 +222,11 @@ _Noreturn void __pthread_exit(void *result)
 
 	/* After the kernel thread exits, its tid may be reused. Clear it
 	 * to prevent inadvertent use and inform functions that would use
-	 * it that it's no longer available. */
+	 * it that it's no longer available. At this point the killlock
+	 * may be released, since functions that use it will consistently
+	 * see the thread as having exited. Release it now so that no
+	 * remaining locks (except thread list) are held if we end up
+	 * resetting need_locks below. */
 	self->tid = 0;
 	UNLOCK(self->killlock);
 
@@ -250,7 +254,7 @@ _Noreturn void __pthread_exit(void *result)
 #endif
 
 	__do_orphaned_stdio_locks();
-#ifdef __wasilibc_unmodified_upstream
+#if defined(__wasilibc_unmodified_upstream) || defined(__linux__)
 	__dl_thread_cleanup();
 #endif
 

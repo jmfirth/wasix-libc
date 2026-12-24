@@ -1,4 +1,5 @@
 #include "pthread_impl.h"
+#include "fork_impl.h"
 #ifndef __wasilibc_unmodified_upstream
 #include "fbx_fncall.h"  /* firebox#DFZ */
 #endif
@@ -13,19 +14,10 @@ static pthread_rwlock_t key_lock = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_key_t next_key;
 
 #ifndef __wasilibc_unmodified_upstream
-/* fork() holds the key lock across the copy (as upstream musl since 1.2.3), so a
- * child does not inherit it held by a thread it lacks: every exiting thread
- * scans the keys under it. Every holder blocks application signals: a handler
- * that forked would wait for the writer it interrupted, and in the child it
- * would reset the lock under a reader, whose unlock then left it held for
- * ever. */
-hidden void __pthread_key_atfork(int who)
-{
-	if (who<0) __pthread_rwlock_rdlock(&key_lock);
-	else if (!who) __pthread_rwlock_unlock(&key_lock);
-	else key_lock = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
-}
-
+/* fork() holds the key lock across the copy (__pthread_key_atfork). Unlike
+ * upstream, every holder blocks application signals: a handler that forked
+ * would wait for the writer it interrupted, and in the child it would reset
+ * the lock under a reader, whose unlock then left it held for ever. */
 static void key_wrlock(sigset_t *old, int *saved)
 {
 	sigset_t app;
@@ -65,6 +57,13 @@ static void dummy_0(void)
 weak_alias(dummy_0, __tl_lock);
 weak_alias(dummy_0, __tl_unlock);
 #endif
+
+void __pthread_key_atfork(int who)
+{
+	if (who<0) __pthread_rwlock_rdlock(&key_lock);
+	else if (!who) __pthread_rwlock_unlock(&key_lock);
+	else key_lock = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
+}
 
 int __pthread_key_create(pthread_key_t *k, void (*dtor)(void *))
 {

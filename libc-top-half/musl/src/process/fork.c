@@ -25,14 +25,12 @@ weak_alias(dummy_lockptr, __vmlock_lockptr);
 extern volatile int *const __gettext_lockptr;
 extern hidden volatile int *const __services_lockptr;
 weak_alias(dummy_lockptr, __services_lockptr);
-weak_alias(dummy_lockptr, __dlerror_lockptr);
 weak_alias(dummy_lockptr, __bump_lockptr);
 #endif
 
 static volatile int *const *const atfork_locks[] = {
 	&__at_quick_exit_lockptr,
 	&__atexit_lockptr,
-	&__dlerror_lockptr,
 	&__gettext_lockptr,
 	&__locale_lockptr,
 	&__random_lockptr,
@@ -51,17 +49,14 @@ static void dummy(int x) { }
 weak_alias(dummy, __fork_handler);
 #endif
 weak_alias(dummy, __malloc_atfork);
+weak_alias(dummy, __aio_atfork);
+weak_alias(dummy, __pthread_key_atfork);
 weak_alias(dummy, __ldso_atfork);
 #ifndef __wasilibc_unmodified_upstream
 /* The locks below whose holders allocate, so fork takes them before malloc's.
- * aio's was taken inside _Fork, after malloc's, against a thread submitting its
- * first request on a descriptor (upstream musl moved it here for the same
- * reason); the thread-key lock was not taken at all, nor was the guest message
- * queues'. */
-extern hidden void __pthread_key_atfork(int);
+ * The keys' and aio's are upstream's since 1.2.3; the guest message queues' is
+ * ours. */
 extern hidden void __fbx_mq_guest_atfork(int);
-weak_alias(dummy, __aio_atfork);
-weak_alias(dummy, __pthread_key_atfork);
 weak_alias(dummy, __fbx_mq_guest_atfork);
 #endif
 

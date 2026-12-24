@@ -15,6 +15,12 @@
 #include "aio_impl.h"
 #include "fbx_fork.h"
 
+/* Upstream 1.2.6 split the part after the system call off as __post_Fork,
+ * for its clone(). Ours (musl-linux/src/linux/clone.c) calls fork() instead,
+ * so it stays in one piece here. What 1.2.3 to 1.2.6 changed in it holds
+ * here too: aio's lock is fork()'s, and a child frees the thread list lock
+ * itself (it has no kernel to do it at a thread's exit). */
+
 /* firebox#CBP — _Fork() is DEFINED in EH builds too; see the rationale header
  * in fork.c. Upstream 0008d18 hid this TU behind
  * `!defined(__wasm_exception_handling__)`, which erased `_Fork` and
@@ -225,7 +231,7 @@ pid_t _Fork(int copy_mem)
 		__fbx_clear_pending_on_fork();
 #endif
 #ifdef __wasilibc_unmodified_upstream
-		self->tid = __syscall(SYS_gettid);
+		self->tid = __syscall(SYS_set_tid_address, &__thread_list_lock);
 #else
 		int r = __wasi_thread_id(&self->tid);
 		if (r != 0) {
