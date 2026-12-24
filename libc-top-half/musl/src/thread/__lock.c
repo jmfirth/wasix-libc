@@ -110,6 +110,17 @@ hidden void __firebox_deregister_held_lock(volatile int *l)
 #ifdef FIREBOX_HOST_HELD_LIST
 	__firebox_host_deregister_held(l);
 #endif
+	/* The lock taken last is given back without a loop. A loop's head is a
+	 * place where a signal is taken (the runtime's signal poll), and here the
+	 * lock is still held: a handler that needs it waits for its own thread.
+	 * The signal queues' locks (sigaction.c) are taken by every dispatch, and
+	 * their sections hold no other loop and no host call, so with this no
+	 * handler can start inside one. */
+	if (n && self->firebox_held_locks[n - 1] == l) {
+		self->firebox_held_locks[n - 1] = 0;
+		self->firebox_held_locks_count = n - 1;
+		return;
+	}
 	for (unsigned i = n; i-- > 0; ) {
 		if (self->firebox_held_locks[i] == l) {
 			self->firebox_held_locks[i] = self->firebox_held_locks[n - 1];

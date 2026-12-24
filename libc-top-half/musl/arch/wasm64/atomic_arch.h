@@ -3,6 +3,22 @@
 
 #define a_barrier() (__sync_synchronize())
 #define a_cas(p, t, s) (__sync_val_compare_and_swap((p), (t), (s)))
+
+/* One instruction each, not atomic.h's compare-and-swap loops. These two give
+ * locks back, and a loop's head is a place where a signal is taken (the
+ * runtime's signal poll): with the lock still held, a handler that needs it
+ * would wait for its own thread. */
+#define a_swap a_swap
+static inline int a_swap(volatile int *p, int v)
+{
+	return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
+}
+
+#define a_fetch_add a_fetch_add
+static inline int a_fetch_add(volatile int *p, int v)
+{
+	return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+}
 #define a_cas_p(p, t, s) (__sync_val_compare_and_swap((p), (t), (s)))
 /* firebox#MG7 — a_crash() is musl's "kill this process by a fault" primitive
  * (abort()'s last resort, __stack_chk_fail, __init_tls, pthread_join on a
