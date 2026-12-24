@@ -107,7 +107,7 @@ void *sbrk(intptr_t increment) {
     // `pages_needed`), not for the brk_ptr advance itself, so non-page-aligned
     // increments are now permitted.
 
-    unsigned char *new_brk = brk_ptr + increment;
+    uintptr_t new_brk = (uintptr_t)brk_ptr + (uintptr_t)increment;
 
     // firebox#842: detect 32-bit pointer overflow at the wasm32 4 GiB ceiling.
     // `increment > 0` here (the <= 0 cases returned above), so a `new_brk` that
@@ -124,7 +124,12 @@ void *sbrk(intptr_t increment) {
     // clean OOM). Returning -1 lets dlmalloc report allocation failure normally.
     // On memory64 `brk_ptr` is 64-bit and never reaches 2^64, so this is a
     // harmless no-op there.
-    if ((uintptr_t)new_brk < (uintptr_t)brk_ptr) {
+    //
+    // The sum is an integer one on purpose. As `brk_ptr + increment` it may not
+    // wrap by the rules of C, and clang 22 dropped this test: one refused
+    // malloc that would have ended past 4 GiB left the break in the middle of
+    // the live heap, and the next small blocks overwrote it.
+    if (new_brk < (uintptr_t)brk_ptr) {
         errno = ENOMEM;
         return (void *)-1;
     }
@@ -134,7 +139,7 @@ void *sbrk(intptr_t increment) {
     // embedder owns (blink's kSkew-relocated guest). dlmalloc treats the -1 as
     // OOM and returns NULL for that allocation, rather than corrupting the
     // guest region. No-op when unset (UINTPTR_MAX).
-    if ((uintptr_t)new_brk > __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED)) {
+    if (new_brk > __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED)) {
         errno = ENOMEM;
         return (void *)-1;
     }
@@ -142,15 +147,15 @@ void *sbrk(intptr_t increment) {
     // firebox#853: only walk within the sbrk-owned region — NOT all
     // addressable memory (foreign host-side grows are not heap; see
     // `owned_end` above).
-    if ((uintptr_t)new_brk <= owned_end) {
+    if (new_brk <= owned_end) {
         unsigned char *old_brk = brk_ptr;
-        brk_ptr = new_brk;
+        brk_ptr = (unsigned char *)new_brk;
         return old_brk;
     }
 
     // Need more pages. Grow enough to cover the shortfall past the owned
     // region.
-    uintptr_t shortfall = (uintptr_t)new_brk - owned_end;
+    uintptr_t shortfall = new_brk - owned_end;
     uintptr_t pages_needed = (shortfall + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE;
     uintptr_t old_pages = __builtin_wasm_memory_grow(0, pages_needed);
     if (old_pages == SIZE_MAX) {
@@ -165,7 +170,7 @@ void *sbrk(intptr_t increment) {
         // since our last grow). Extend ownership and advance.
         owned_end = grow_base + pages_needed * WASM_PAGE_SIZE;
         unsigned char *old_brk = brk_ptr;
-        brk_ptr = new_brk;
+        brk_ptr = (unsigned char *)new_brk;
         return old_brk;
     }
 
