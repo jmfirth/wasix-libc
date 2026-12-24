@@ -383,13 +383,16 @@ static int fbx_overrun_at(const struct fbx_timer *t, const struct timespec *now,
  * arithmetic (no host call, so no signal can be dispatched inside it), which
  * is what lets a g_lock holder wait it out (fbx_quiesce). */
 #define FBX_CLAIMING (FBX_SENT + 16)
-static int fbx_consume_as(struct fbx_timer *t, const struct timespec *now, int dequeued)
+static int fbx_dequeued(const struct fbx_timer *t, int handled);
+static int fbx_consume_as(struct fbx_timer *t, const struct timespec *now, int handled)
 {
 	if (a_cas(&t->state, FBX_SENT, FBX_CLAIMING) != FBX_SENT) return -1;
 	struct timespec rearm;
 	int ov = fbx_overrun_at(t, now, &rearm);
 	t->rearm = rearm;
-	if (dequeued) a_store(&t->overrun_last, ov);
+	/* Asked only now that the expiry is claimed: before, the manager could
+	 * still have settled it and sent the next one. */
+	if (fbx_dequeued(t, handled)) a_store(&t->overrun_last, ov);
 	a_store(&t->state, FBX_CONSUMED);
 	return ov;
 }
@@ -407,10 +410,18 @@ static int fbx_consume(struct fbx_timer *t, const struct timespec *now)
  * and read the overrun of THAT dequeue. With a 1-2 us interval the timer
  * re-arms and fires again before timer_getoverrun runs; that expiry, sent
  * while unblocked, reaches a default-ignore action and must not overwrite the
- * count. A consumer with a handler (si != NULL) is always a dequeue. */
-static int fbx_dequeued(const struct fbx_timer *t, const siginfo_t *si)
+ * count. One that a handler or sigwait gets (`handled`) is always a dequeue. */
+static int fbx_dequeued(const struct fbx_timer *t, int handled)
 {
-	return si != NULL || t->sent_blocked;
+	return handled || t->sent_blocked;
+}
+
+/* Has the program a handler for `sig`? (sigaction.c's set) */
+extern unsigned long __fbx_handler_set[];
+static int fbx_has_handler(int sig)
+{
+	unsigned long w = __fbx_handler_set[(sig - 1) / (8 * sizeof(long))];
+	return (w >> ((sig - 1) % (8 * sizeof(long)))) & 1;
 }
 
 /* g_lock held: wait out a consumer inside fbx_consume's claim. */
@@ -462,7 +473,7 @@ void __fbx_timer_signal_consumed(int sig, siginfo_t *si)
 			continue;
 		struct timespec now;
 		ts_now(t->clock, &now);
-		int ov = fbx_consume_as(t, &now, fbx_dequeued(t, si));
+		int ov = fbx_consume_as(t, &now, si != NULL);
 		if (ov < 0) continue;
 		if (si) {
 			si->si_code = SI_TIMER;
@@ -699,7 +710,7 @@ static void *fbx_timer_manager(void *arg)
 			/* Lost while unblocked: the host discarded it (default-ignore),
 			 * which is not a dequeue (fbx_dequeued). */
 			if (t->state == FBX_SENT && fbx_lost_locked(t, &now))
-				(void)fbx_consume_as(t, &now, t->sent_blocked);
+				(void)fbx_consume_as(t, &now, 0);
 			fbx_quiesce(t);
 			/* Settle a consumed expiry: re-arm past the consumption. */
 			if (t->state == FBX_CONSUMED) {
@@ -820,8 +831,10 @@ static void fbx_api_lock(void)
 
 static void fbx_api_unlock(void)
 {
+	int e = errno;   /* a handler that runs here may change it */
 	pthread_mutex_unlock(&g_lock);
 	__wasm_inline_delivery_end();
+	errno = e;
 }
 
 int timer_create(clockid_t clk, struct sigevent *restrict evp,
@@ -865,6 +878,9 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp,
 
 	fbx_api_lock();
 	fbx_check_fork();
+	/* Here and not at the first timer_settime(): creating a thread allocates,
+	 * and a handler may call timer_settime() but not timer_create(). */
+	if (fbx_ensure_manager_locked()) { fbx_api_unlock(); errno = EAGAIN; return -1; }
 
 	int idx = -1;
 	for (int i = 0; i < FBX_TIMER_MAX; i++)
@@ -1032,7 +1048,9 @@ int timer_getoverrun(timer_t tt)
 		    !fbx_owner_blocks(t)) {
 			struct timespec now;
 			ts_now(t->clock, &now);
-			if (fbx_consume(t, &now) >= 0) fbx_kick();
+			/* Without a handler the host may have discarded it, as in
+			 * the manager: that leaves the count of the last delivery. */
+			if (fbx_consume_as(t, &now, fbx_has_handler(t->signo)) >= 0) fbx_kick();
 		}
 	}
 	fbx_quiesce(t);
