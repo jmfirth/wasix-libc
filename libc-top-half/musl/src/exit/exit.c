@@ -54,6 +54,24 @@ _Noreturn void exit(int code)
 // returns 0.
 void __wasm_call_dtors(void)
 {
+#ifdef __linux__
+	/* Upstream's exit() takes this lock. Here it sits where exit() and a
+	 * return from main meet, since main's return doesn't go through exit().
+	 * A second thread waits until the process is gone; before, both ran the
+	 * handlers and closed the streams at once.
+	 * Not as upstream: the thread that holds it may come back. exit() in an
+	 * atexit handler then runs the handlers that are left, as on glibc and
+	 * as here so far, where upstream crashes. And a fork child, alone and
+	 * with a tid of its own, takes over a lock it copied held. */
+	static volatile int exit_lock[1];
+	int tid = __pthread_self()->tid;
+	int prev = a_cas(exit_lock, 0, tid);
+	if (prev && prev != tid) {
+		if (libc.threads_minus_1)
+			for (;;) __wait(exit_lock, 0, prev, 1);
+		a_store(exit_lock, tid);
+	}
+#endif
 	__funcs_on_exit();
 	__stdio_exit();
 }
