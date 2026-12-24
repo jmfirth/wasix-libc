@@ -40,6 +40,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <threads.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1214,6 +1215,26 @@ static int row_vfork_child_death(void)
 
 static void on_alarm(int sig) { (void)sig; }
 
+/* thrd_sleep: -1 for a signal, another negative value for an error. */
+static void on_usr1(int sig) { (void)sig; }
+static int row_thrd_sleep(void)
+{
+	struct sigaction sa = {.sa_handler = on_usr1}, old;
+	sigaction(SIGUSR1, &sa, &old);
+	pid_t self = getpid(), child = fork();
+	if (!child) {
+		usleep(300000);
+		kill(self, SIGUSR1);
+		_exit(0);
+	}
+	struct timespec two = {2, 0}, left = {0}, bad = {0, 2000000000};
+	int hit = thrd_sleep(&two, &left), wrong = thrd_sleep(&bad, 0);
+	waitpid(child, 0, 0);
+	sigaction(SIGUSR1, &old, 0);
+	snprintf(detail, sizeof detail, "a signal: %d, %d s left; invalid: %d", hit, (int)left.tv_sec, wrong);
+	return hit == -1 && left.tv_sec == 1 && wrong < -1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
@@ -1240,6 +1261,7 @@ int main(int argc, char **argv)
 #endif
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
+	ROW("thrd_sleep", row_thrd_sleep());
 	ROW("dlopen_now_global", row_dlopen_global(libdir));
 	/* #7BW: the host ignores RTLD_NOLOAD/NODELETE; libc sends the wire bit. */
 	XROW("dlopen_noload", "#7BW", row_dlopen_noload(libdir));
