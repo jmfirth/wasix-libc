@@ -151,6 +151,13 @@ static void fbx_reap_exited_detached(void)
 #endif
 #endif
 
+/* timer_create.c, if the program has timers. */
+static int dummy_keeps_timers(struct pthread *t)
+{
+	return 0;
+}
+weak_alias(dummy_keeps_timers, __fbx_only_keeps_timers);
+
 _Noreturn void __pthread_exit(void *result)
 {
 	pthread_t self = __pthread_self();
@@ -204,8 +211,10 @@ _Noreturn void __pthread_exit(void *result)
 
 	/* If this is the only thread in the list, don't proceed with
 	 * termination of the thread, but restore the previous lock and
-	 * signal state to prepare for exit to call atexit handlers. */
-	if (self->next == self) {
+	 * signal state to prepare for exit to call atexit handlers.
+	 * The thread that keeps the POSIX timers is none of the program's. */
+	if (self->next == self ||
+	    (self->next->next == self && __fbx_only_keeps_timers(self->next))) {
 		__tl_unlock();
 		UNLOCK(self->killlock);
 		self->detach_state = state;
