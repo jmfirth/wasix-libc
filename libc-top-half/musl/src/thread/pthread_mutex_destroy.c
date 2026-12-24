@@ -28,14 +28,8 @@ int pthread_mutex_destroy(pthread_mutex_t *mutex)
 	 *      destroy exactly these (the "Pshared Recursive/Errorcheck"
 	 *      scenarios) and the spurious EINVAL failed them.
 	 *
-	 * On WASI there is a single process, so process-shared mutexes are
-	 * semantically identical to private ones (one address space, shared
-	 * across threads); there is no kernel robust_list, so there is never a
-	 * pending slot to wait for and the quiescence wait is a no-op. A
-	 * non-robust mutex therefore always destroys cleanly — exactly upstream's
-	 * behavior with nothing to wait on. (Robust mutexes are unsupported here
-	 * and cannot be created: pthread_mutexattr_setrobust never sets bit 2, so
-	 * `_m_type & 4` is never true on a live mutex.) */
+	 * The wait itself is left out: it is for a munmap right after, and our
+	 * munmap (mman.c) never looks at that lock (pthread_barrier_destroy.c). */
 #endif
 	return 0;
 }

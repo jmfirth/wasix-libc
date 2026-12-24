@@ -17,6 +17,9 @@ int fexecve(int fd, char *const argv[], char *const envp[])
 	if (errno == ENOENT) errno = EBADF;
 	return -1;
 #else
+	/* firebox#SFT: there is no execveat, and exec of /proc/self/fd/N does not
+	 * find a file that was deleted. Until then no call may look as if it had
+	 * worked. */
 	errno = EINVAL;
 	return -1;
 #endif

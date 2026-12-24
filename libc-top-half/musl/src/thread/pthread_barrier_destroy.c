@@ -39,7 +39,11 @@ int pthread_barrier_destroy(pthread_barrier_t *b)
 			while ((v = b->_b_lock) & INT_MAX)
 				__wait(&b->_b_lock, 0, v, 0);
 		}
-#ifdef __wasilibc_unmodified_upstream /* WASI does not understand processes or locking between them. */
+#ifdef __wasilibc_unmodified_upstream /* Upstream's munmap and this wait until no
+		 * thread is still inside a shared barrier. Our munmap (mman.c) never
+		 * looks at that lock, so neither side takes it. A thread that leaves
+		 * late could touch a barrier unmapped at once; 3000 rounds of exactly
+		 * that at both widths showed no such access (firebox#1C2). */
 		__vm_wait();
 #endif
 	}

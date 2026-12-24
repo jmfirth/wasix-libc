@@ -23,7 +23,7 @@ static int pshared_barrier_wait(pthread_barrier_t *b)
 			__wait(&b->_b_count, &b->_b_waiters2, v, 0);
 	}
 
-#ifdef __wasilibc_unmodified_upstream /* WASI does not understand processes or locking between them. */
+#ifdef __wasilibc_unmodified_upstream /* our munmap (mman.c) does not wait for this lock, see pthread_barrier_destroy.c */
 	__vm_lock();
 #endif
 
@@ -46,7 +46,7 @@ static int pshared_barrier_wait(pthread_barrier_t *b)
 	if (v==INT_MIN+1 || (v==1 && w))
 		__wake(&b->_b_lock, 1, 0);
 
-#ifdef __wasilibc_unmodified_upstream /* WASI does not understand processes or locking between them. */
+#ifdef __wasilibc_unmodified_upstream /* our munmap (mman.c) does not wait for this lock, see pthread_barrier_destroy.c */
 	__vm_unlock();
 #endif
 
