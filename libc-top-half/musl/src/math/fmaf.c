@@ -110,32 +110,16 @@ float fmaf(float x, float y, float z)
 	 * If result is inexact, and exactly halfway between two float values,
 	 * we need to adjust the low-order bit in the direction of the error.
 	 */
-	/* firebox #9EB: FE_TOWARDZERO is undefined on wasm (arch/generic/bits/fenv.h
-	   defines only FE_TONEAREST=0) and the #7CD software fenv's fesetround is inert
-	   for arithmetic, so the upstream halfway correction here was preprocessed out
-	   and the `result == adjusted_result` test was always true — every halfway case
-	   rounded UP, so vectors whose true sum is below the float midpoint came out ~2
-	   ULP high. Recover the exact rounding residual with a Knuth 2Sum instead: xy is
-	   exact (a 48-bit product inside a 53-bit double) and z is exact (a widened
-	   float), so result = fl(xy + z) has a single rounding whose residual `err`
-	   satisfies result + err == xy + z EXACTLY (Knuth 2Sum, not Fast2Sum — z may
-	   exceed xy in magnitude). The residual's sign is exactly what FE_TOWARDZERO was
-	   meant to discover, so no rounding mode is needed. Only normal-float halfways
-	   reach here (the 0x10000000 low-29-bit mask above matches a normal-float
-	   midpoint); subnormal-float halfways miss that mask and narrow in the common
-	   case, so u.i +/- 1 always steps within the halfway mantissa pattern and never
-	   crosses an exponent boundary or zero. */
-	double bs  = result - xy;
-	double as  = result - bs;
-	double err = (xy - as) + (z - bs);   /* result + err == xy + z, exact */
-	if (err != 0) {
-		u.f = result;
-		if (signbit(err) == signbit(result))
-			u.i++;   /* |xy+z| > |result|: step one ULP away from zero */
-		else
-			u.i--;   /* |xy+z| < |result|: step one ULP toward zero */
-		result = u.f;
-	}
-	z = result;   /* narrows double->float; the perturbed value is no longer a tie */
+	double err;
+	int neg = u.i >> 63;
+	if (neg == (z > xy))
+		err = xy - result + z;
+	else
+		err = z - result + xy;
+	if (neg == (err < 0))
+		u.i++;
+	else
+		u.i--;
+	z = u.f;
 	return z;
 }

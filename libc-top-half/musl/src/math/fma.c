@@ -80,7 +80,7 @@ double fma(double x, double y, double z)
 				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
 				return (signbit(x) ^ signbit(y)) ? -0.0 : 0.0;
 			}
-			return r + z;
+			return r;
 		}
 		return z;
 	}
