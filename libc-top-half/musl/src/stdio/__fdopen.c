@@ -63,10 +63,16 @@ FILE *__fdopen(int fd, const char *mode)
 	f->lbf = EOF;
 #ifdef __wasilibc_unmodified_upstream // WASI has no syscall
 	if (!(f->flags & F_NOWR) && !__syscall(SYS_ioctl, fd, TIOCGWINSZ, &wsz))
-#else
-	if (!(f->flags & F_NOWR) && __isatty(fd))
-#endif
 		f->lbf = '\n';
+#else
+	if (!(f->flags & F_NOWR)) {
+		/* Like musl's raw ioctl, this buffering probe preserves errno. */
+		int saved_errno = errno;
+		if (__isatty(fd))
+			f->lbf = '\n';
+		errno = saved_errno;
+	}
+#endif
 
 	/* Initialize op ptrs. No problem if some are unneeded. */
 	f->read = __stdio_read;
