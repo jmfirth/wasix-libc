@@ -90,6 +90,7 @@ LIBC_TOP_HALF_MUSL_SOURCES = \
         network/dn_expand.c \
         network/dn_comp.c \
         network/dn_skipname.c \
+        network/dns_parse.c \
         network/ns_parse.c \
         network/res_mkquery.c \
         network/res_send.c \

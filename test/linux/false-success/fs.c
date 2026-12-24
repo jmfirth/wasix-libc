@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -1279,6 +1280,80 @@ static int row_services_no_file(void)
 	return none && r == EAI_SERVICE;
 }
 
+static int row_getnameinfo_service(void)
+{
+	struct saved *old = etc_replace("/etc/services", own_services);
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(4711), .sin_addr.s_addr = htonl(0x7f000001)};
+	char name[64] = "", udp[64] = "", number[64] = "";
+	int r = getnameinfo((void *)&a, sizeof a, 0, 0, name, sizeof name, 0);
+	r |= getnameinfo((void *)&a, sizeof a, 0, 0, udp, sizeof udp, NI_DGRAM);
+	r |= getnameinfo((void *)&a, sizeof a, 0, 0, number, sizeof number, NI_NUMERICSERV);
+	etc_restore(old);
+	snprintf(detail, sizeof detail, "%d: tcp %s, udp %s, numeric %s", r, name, udp, number);
+	return !r && !strcmp(name, "own-service") && !strcmp(udp, "4711") && !strcmp(number, "4711");
+}
+
+/* A name server that answers one question: 5.0.77.10.in-addr.arpa is own.test. */
+static int row_getnameinfo_reverse(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in here = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr.s_addr = htonl(0x7f000001)};
+	if (bind(fd, (void *)&here, sizeof here)) {
+		snprintf(detail, sizeof detail, "bind 53: %s", strerror(errno));
+		close(fd);
+		return 0;
+	}
+	pid_t server = fork();
+	if (!server) {
+		static const unsigned char answer[] = {0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 60, 0, 10, 3, 'o', 'w', 'n', 4, 't', 'e', 's', 't', 0};
+		alarm(20);
+		for (;;) {
+			unsigned char q[600];
+			struct sockaddr_in from;
+			socklen_t len = sizeof from;
+			int n = recvfrom(fd, q, 512, 0, (void *)&from, &len), at = 12;
+			if (n < 17) continue;
+			while (at < n && q[at]) at += q[at] + 1;
+			at += 5;
+			q[2] = 0x81;
+			q[3] = 0x80;
+			q[7] = 1;
+			q[8] = q[9] = q[10] = q[11] = 0;
+			memcpy(q + at, answer, sizeof answer);
+			sendto(fd, q, at + sizeof answer, 0, (void *)&from, len);
+		}
+	}
+	close(fd);
+	struct saved *old = etc_replace("/etc/resolv.conf", "nameserver 127.0.0.1\n");
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x0a4d0005)};
+	char name[256] = "", number[256] = "";
+	int r = getnameinfo((void *)&a, sizeof a, name, sizeof name, 0, 0, NI_NAMEREQD);
+	int r2 = getnameinfo((void *)&a, sizeof a, number, sizeof number, 0, 0, NI_NUMERICHOST);
+	etc_restore(old);
+	kill(server, SIGKILL);
+	waitpid(server, 0, 0);
+	snprintf(detail, sizeof detail, "%d %s, numeric %d %s", r, name, r2, number);
+	return !r && !strcmp(name, "own.test") && !r2 && !strcmp(number, "10.77.0.5");
+}
+
+/* The scope of a link-local address is an interface's name, in both directions. */
+static int row_scope_name(void)
+{
+	char ifname[IF_NAMESIZE], want[80], got[80] = "", number[80] = "";
+	if (!if_indextoname(1, ifname)) {
+		snprintf(detail, sizeof detail, "interface 1: %s", strerror(errno));
+		return 0;
+	}
+	snprintf(want, sizeof want, "fe80::1%%%s", ifname);
+	struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_scope_id = 1};
+	inet_pton(AF_INET6, "fe80::1", &a.sin6_addr);
+	int r = getnameinfo((void *)&a, sizeof a, got, sizeof got, 0, 0, NI_NUMERICHOST);
+	a.sin6_scope_id = 77;
+	r |= getnameinfo((void *)&a, sizeof a, number, sizeof number, 0, 0, NI_NUMERICHOST);
+	snprintf(detail, sizeof detail, "%d: %s for %s, %s for scope 77", r, got, want, number);
+	return !r && !strcmp(got, want) && !strcmp(number, "fe80::1%77");
+}
+
 /* An error number is not negative: -2 is no other name for ENOENT. */
 static int row_strerror_negative(void)
 {
@@ -1334,6 +1409,9 @@ int main(int argc, char **argv)
 #endif
 	ROW("services_by_name", row_services_by_name());
 	ROW("services_no_file", row_services_no_file());
+	ROW("getnameinfo_service", row_getnameinfo_service());
+	ROW("getnameinfo_reverse", row_getnameinfo_reverse());
+	ROW("getnameinfo_scope_name", row_scope_name());
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
 	ROW("strerror_negative", row_strerror_negative());
