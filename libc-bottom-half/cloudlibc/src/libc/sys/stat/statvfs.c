@@ -5,7 +5,7 @@
 #include <wasi/api.h>
 #include <wasi/api_firebox.h>
 #include <wasi/libc.h>
-#include <common/fbx_wire.h>
+#include <common/fbx_path.h>
 
 // firebox#7VA: statfs(2)/fstatfs(2) report the filesystem that serves the
 // file, as the runtime measures it: the Linux magic number of the kind of
@@ -49,7 +49,7 @@ static int statfs_result(__wasi_errno_t error, struct statfs *buf,
 }
 
 int __fbx_statfs(const char *path, struct statfs *buf) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
     uint64_t w[11];

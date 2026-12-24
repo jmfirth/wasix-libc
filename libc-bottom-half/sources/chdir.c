@@ -5,7 +5,7 @@
 #include <wasi/api.h>
 #include <wasi/libc-find-relpath.h>
 #include <wasi/libc.h>
-#include <common/fbx_wire.h>
+#include <common/fbx_path.h>
 
 // firebox#DSG: the current directory belongs to the host, which holds the
 // directory itself and not its path. This libc keeps no copy: a relative name
@@ -18,36 +18,7 @@
 // another one put in its place, every relative name silently went to the other
 // one.
 
-static int check_path(const char *path)
-{
-#ifdef __linux__
-    // firebox#R4G: NULL is EFAULT, the kernel's copy-in fault, not the byte at
-    // wasm address 0 read as "" (see at_fdcwd.c).
-    if (path == NULL) {
-        errno = EFAULT;
-        return -1;
-    }
-#endif
-    // An empty pathname names nothing: ENOENT (POSIX 4.13), unless the caller's
-    // own AT_EMPTY_PATH handling took it first (firebox#B67).
-    if (path[0] == '\0') {
-        errno = ENOENT;
-        return -1;
-    }
-    return 0;
-}
-
-// The directory argument for `path`, to be handed to a path import together
-// with `path` itself. It is not a descriptor. -1 with errno if `path` names
-// nothing.
-int __wasilibc_path_dirfd(const char *path)
-{
-    if (check_path(path) != 0)
-        return -1;
-    return path[0] == '/' ? FBX_WIRE_ROOT_FD : FBX_WIRE_CWD_FD;
-}
-
-// The same with a copy of `path` in `*relative_buf`, for the programs that
+// fbx_path_dirfd with a copy of `path` in `*relative_buf`, for the programs that
 // bring their own buffer (Rust's std). The name is from wasi-libc, where it
 // split a path at a preopened directory. `*abs_prefix` is always empty now.
 int __wasilibc_find_relpath_alloc(
@@ -57,7 +28,7 @@ int __wasilibc_find_relpath_alloc(
     size_t *relative_buf_len,
     int can_realloc
 ) {
-    const int dirfd = __wasilibc_path_dirfd(path);
+    const int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -82,15 +53,9 @@ int __wasilibc_find_relpath_alloc(
     return dirfd;
 }
 
-// A program without the import getcwd2 (__wasixlibc_real.c) is one with a copy
-// of the cwd's path, and the host refuses it the names below a former one. So
-// every program that has this function has the import, also without getcwd.
-__attribute__((used)) static __wasi_errno_t (*const imports_getcwd2)(
-    uint8_t *, __wasi_pointersize_t *) = __wasi_getcwd;
-
 int chdir(const char *path)
 {
-    if (check_path(path) != 0)
+    if (fbx_check_path(path) != 0)
         return -1;
     __wasi_errno_t error = __wasi_chdir(path);
     if (error != 0) {

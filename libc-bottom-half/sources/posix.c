@@ -14,7 +14,7 @@
 #include <wasi/api.h>
 #include <wasi/libc.h>
 #include <wasi/libc-nocwd.h>
-#include <common/fbx_wire.h>
+#include <common/fbx_path.h>
 
 // firebox#6ZB: every call here hands the caller's own pathname to the host. No
 // copy of it may be kept in between: a signal handler runs at the host call's
@@ -49,7 +49,7 @@ int open(const char *path, int oflag, ...) {
         va_end(ap);
     }
 
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -58,7 +58,7 @@ int open(const char *path, int oflag, ...) {
 
 // See the documentation in libc.h
 int __wasilibc_open_nomode(const char *path, int oflag) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -72,7 +72,7 @@ int access(const char *path, int amode) {
     if (validate_access_pathname(path, amode, 0) != 0)
         return -1;
 
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -84,7 +84,7 @@ ssize_t readlink(
     char *restrict buf,
     size_t bufsize)
 {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -92,7 +92,7 @@ ssize_t readlink(
 }
 
 int stat(const char *restrict path, struct stat *restrict buf) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -100,7 +100,7 @@ int stat(const char *restrict path, struct stat *restrict buf) {
 }
 
 int lstat(const char *restrict path, struct stat *restrict buf) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -108,7 +108,7 @@ int lstat(const char *restrict path, struct stat *restrict buf) {
 }
 
 int utime(const char *path, const struct utimbuf *times) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -123,7 +123,7 @@ int utime(const char *path, const struct utimbuf *times) {
 }
 
 int utimes(const char *path, const struct timeval times[2]) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -140,7 +140,7 @@ int utimes(const char *path, const struct timeval times[2]) {
 }
 
 int unlink(const char *path) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -151,7 +151,7 @@ int unlink(const char *path) {
 }
 
 int rmdir(const char *path) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -159,7 +159,7 @@ int rmdir(const char *path) {
 }
 
 int remove(const char *path) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -177,7 +177,7 @@ int remove(const char *path) {
 }
 
 int mkdir(const char *path, mode_t mode) {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -242,10 +242,10 @@ int fchmodat(int fd, const char *path, mode_t mode, int flag) {
         return -1;
     }
 #endif
-    // AT_FDCWD and an absolute path have their own directory argument (chdir.c);
+    // AT_FDCWD and an absolute path have their own directory argument (fbx_path.h);
     // no other negative number is one.
     if (fd == AT_FDCWD || (path != NULL && path[0] == '/')) {
-        fd = __wasilibc_path_dirfd(path);
+        fd = fbx_path_dirfd(path);
         if (fd == -1)
             return -1;
     } else if (fd < 0) {
@@ -324,10 +324,10 @@ int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flag) {
         return -1;
     }
 #endif
-    // AT_FDCWD and an absolute path have their own directory argument (chdir.c);
+    // AT_FDCWD and an absolute path have their own directory argument (fbx_path.h);
     // no other negative number is one.
     if (fd == AT_FDCWD || (path != NULL && path[0] == '/')) {
-        fd = __wasilibc_path_dirfd(path);
+        fd = fbx_path_dirfd(path);
         if (fd == -1)
             return -1;
     } else if (fd < 0) {
@@ -350,7 +350,7 @@ int lchown(const char *path, uid_t owner, gid_t group) {
 }
 
 DIR *opendir(const char *dirname) {
-    int dirfd = __wasilibc_path_dirfd(dirname);
+    int dirfd = fbx_path_dirfd(dirname);
     if (dirfd == -1)
         return NULL;
 
@@ -363,7 +363,7 @@ int scandir(
     int (*filter)(const struct dirent *),
     int (*compar)(const struct dirent **, const struct dirent **)
 ) {
-    int dirfd = __wasilibc_path_dirfd(dir);
+    int dirfd = fbx_path_dirfd(dir);
     if (dirfd == -1)
         return -1;
 
@@ -371,7 +371,7 @@ int scandir(
 }
 
 int symlink(const char *target, const char *linkpath) {
-    int dirfd = __wasilibc_path_dirfd(linkpath);
+    int dirfd = fbx_path_dirfd(linkpath);
     if (dirfd == -1)
         return -1;
 
@@ -379,10 +379,10 @@ int symlink(const char *target, const char *linkpath) {
 }
 
 int link(const char *old, const char *new) {
-    int old_dirfd = __wasilibc_path_dirfd(old);
+    int old_dirfd = fbx_path_dirfd(old);
     if (old_dirfd == -1)
         return -1;
-    int new_dirfd = __wasilibc_path_dirfd(new);
+    int new_dirfd = fbx_path_dirfd(new);
     if (new_dirfd == -1)
         return -1;
 
@@ -390,10 +390,10 @@ int link(const char *old, const char *new) {
 }
 
 int rename(const char *old, const char *new) {
-    int old_dirfd = __wasilibc_path_dirfd(old);
+    int old_dirfd = fbx_path_dirfd(old);
     if (old_dirfd == -1)
         return -1;
-    int new_dirfd = __wasilibc_path_dirfd(new);
+    int new_dirfd = fbx_path_dirfd(new);
     if (new_dirfd == -1)
         return -1;
 
@@ -408,7 +408,7 @@ __wasilibc_access(const char *path, int mode, int flags)
     if (validate_access_pathname(path, mode, flags) != 0)
         return -1;
 
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -420,7 +420,7 @@ __wasilibc_access(const char *path, int mode, int flags)
 int
 __wasilibc_utimens(const char *path, const struct timespec times[2], int flags)
 {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -432,7 +432,7 @@ __wasilibc_utimens(const char *path, const struct timespec times[2], int flags)
 int
 __wasilibc_stat(const char *__restrict path, struct stat *__restrict st, int flags)
 {
-    int dirfd = __wasilibc_path_dirfd(path);
+    int dirfd = fbx_path_dirfd(path);
     if (dirfd == -1)
         return -1;
 
@@ -443,10 +443,10 @@ __wasilibc_stat(const char *__restrict path, struct stat *__restrict st, int fla
 int
 __wasilibc_link(const char *oldpath, const char *newpath, int flags)
 {
-    int old_dirfd = __wasilibc_path_dirfd(oldpath);
+    int old_dirfd = fbx_path_dirfd(oldpath);
     if (old_dirfd == -1)
         return -1;
-    int new_dirfd = __wasilibc_path_dirfd(newpath);
+    int new_dirfd = fbx_path_dirfd(newpath);
     if (new_dirfd == -1)
         return -1;
 
@@ -457,7 +457,7 @@ __wasilibc_link(const char *oldpath, const char *newpath, int flags)
 int
 __wasilibc_link_oldat(int olddirfd, const char *oldpath, const char *newpath, int flags)
 {
-    int new_dirfd = __wasilibc_path_dirfd(newpath);
+    int new_dirfd = fbx_path_dirfd(newpath);
     if (new_dirfd == -1)
         return -1;
 
@@ -470,7 +470,7 @@ __wasilibc_link_oldat(int olddirfd, const char *oldpath, const char *newpath, in
 int
 __wasilibc_link_newat(const char *oldpath, int newdirfd, const char *newpath, int flags)
 {
-    int old_dirfd = __wasilibc_path_dirfd(oldpath);
+    int old_dirfd = fbx_path_dirfd(oldpath);
     if (old_dirfd == -1)
         return -1;
 
@@ -483,7 +483,7 @@ __wasilibc_link_newat(const char *oldpath, int newdirfd, const char *newpath, in
 int
 __wasilibc_rename_oldat(int fromdirfd, const char *from, const char *to)
 {
-    int to_dirfd = __wasilibc_path_dirfd(to);
+    int to_dirfd = fbx_path_dirfd(to);
     if (to_dirfd == -1)
         return -1;
 
@@ -494,7 +494,7 @@ __wasilibc_rename_oldat(int fromdirfd, const char *from, const char *to)
 int
 __wasilibc_rename_newat(const char *from, int todirfd, const char *to)
 {
-    int from_dirfd = __wasilibc_path_dirfd(from);
+    int from_dirfd = fbx_path_dirfd(from);
     if (from_dirfd == -1)
         return -1;
 

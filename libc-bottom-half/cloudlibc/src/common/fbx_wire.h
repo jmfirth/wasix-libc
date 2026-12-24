@@ -27,10 +27,6 @@
 #define FBX_WIRE_CWD_FD (-2)
 #define FBX_WIRE_ROOT_FD (-3)
 
-// The one of the two that `path` is looked up from, or -1 with errno (chdir.c).
-__attribute__((__visibility__("hidden")))
-int __wasilibc_path_dirfd(const char *path);
-
 #ifdef __linux__
 
 // L4a: the linux family reaches the imports only through its internal header.

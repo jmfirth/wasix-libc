@@ -777,6 +777,21 @@ static void *fbx_timer_manager(void *arg)
 	/* not reached */
 }
 
+/* The manager's own timer_id says whether it has no thread of the program's to
+ * start. The last other thread that leaves then ends the process, as on Linux,
+ * where the kernel keeps the timers. A SIGEV_THREAD timer has a thread of its
+ * own in musl, which keeps the process alive. __pthread_exit reads it there and
+ * not from a function here, which --export-all would make a name of the shared
+ * libc for good. Called with g_lock held, whenever a timer comes or goes. */
+static void fbx_mark_manager_locked(void)
+{
+	int alone = 1;
+	if (!g_mgr) return;
+	for (int i = 0; i < FBX_TIMER_MAX; i++)
+		if (g_timers[i].in_use && g_timers[i].notify == SIGEV_THREAD) alone = 0;
+	g_mgr->timer_id = alone;
+}
+
 /* Ensure the manager thread exists. Called with g_lock held. */
 static int fbx_ensure_manager_locked(void)
 {
@@ -789,21 +804,9 @@ static int fbx_ensure_manager_locked(void)
 		pthread_attr_destroy(&a);
 		if (r != 0) return -1;
 		g_mgr = mt;
+		fbx_mark_manager_locked();
 	}
 	return 0;
-}
-
-/* Is `t` the manager, and has it no thread of the program's to start? The last
- * other thread that leaves then ends the process, as on Linux, where the kernel
- * keeps the timers. A SIGEV_THREAD timer has a thread of its own in musl, which
- * keeps the process alive. Called by __pthread_exit with the thread list locked;
- * only the program's threads, all gone but the caller, create timers. */
-hidden int __fbx_only_keeps_timers(struct pthread *t)
-{
-	if (t != g_mgr) return 0;
-	for (int i = 0; i < FBX_TIMER_MAX; i++)
-		if (g_timers[i].in_use && g_timers[i].notify == SIGEV_THREAD) return 0;
-	return 1;
 }
 
 /* ---- gettime helper (g_lock held) ---- */
@@ -918,6 +921,7 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp,
 	/* evp==NULL is defined as SIGEV_SIGNAL with the default signal (SIGALRM)
 	 * and sigev_value carrying the timer id (Open POSIX timer_create/spec/5-1). */
 	if (!evp) t->value.sival_int = idx + 1;
+	fbx_mark_manager_locked();
 
 	fbx_api_unlock();
 	*res = (timer_t)(intptr_t)(idx + 1);
@@ -1078,6 +1082,7 @@ int timer_delete(timer_t tt)
 	t->armed = 0;
 	t->state = FBX_IDLE;
 	t->gen++;
+	fbx_mark_manager_locked();
 	fbx_kick();
 	fbx_api_unlock();
 	return 0;
