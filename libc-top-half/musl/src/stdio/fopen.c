@@ -48,4 +48,7 @@ FILE *fopen(const char *restrict filename, const char *restrict mode)
 	return 0;
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * fopen for a program that asks for fopen64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(fopen, fopen64);

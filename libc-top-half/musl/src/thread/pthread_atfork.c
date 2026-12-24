@@ -1,10 +1,16 @@
 #include <pthread.h>
+#include <errno.h>
 #include "libc.h"
 #include "lock.h"
 #ifndef __wasilibc_unmodified_upstream
 #include "pthread_impl.h"  /* firebox#472: __firebox_lock_sweep_wake_one */
 #include "fbx_fncall.h"  /* firebox#DFZ */
 #endif
+
+#define malloc __libc_malloc
+#define calloc undef
+#define realloc undef
+#define free undef
 
 static struct atfork_funcs {
 	void (*prepare)(void);
@@ -65,7 +71,7 @@ void __fork_handler(int who)
 int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void))
 {
 	struct atfork_funcs *new = malloc(sizeof *new);
-	if (!new) return -1;
+	if (!new) return ENOMEM;
 
 	LOCK(lock);
 	new->next = funcs;

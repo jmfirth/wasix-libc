@@ -9,7 +9,7 @@ int aio_suspend(const struct aiocb *const cbs[], int cnt, const struct timespec 
 {
 	int i, tid = 0, ret, expect = 0;
 	struct timespec at;
-	volatile int dummy_fut, *pfut;
+	volatile int dummy_fut = 0, *pfut;
 	int nzcnt = 0;
 	const struct aiocb *cb = 0;
 
@@ -88,6 +88,7 @@ int aio_suspend(const struct aiocb *const cbs[], int cnt, const struct timespec 
 	}
 }
 
-#if !_REDIR_TIME64
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * aio_suspend for a program that asks for aio_suspend64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(aio_suspend, aio_suspend64);
-#endif

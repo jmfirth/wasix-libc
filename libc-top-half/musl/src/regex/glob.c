@@ -271,7 +271,7 @@ int glob(const char *restrict pat, int flags, int (*errfunc)(const char *path, i
 			if (append(&tail, pat, strlen(pat), 0))
 				return GLOB_NOSPACE;
 			cnt++;
-		} else
+		} else if (!error)
 			return GLOB_NOMATCH;
 	}
 
@@ -313,5 +313,8 @@ void globfree(glob_t *g)
 	g->gl_pathv = NULL;
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * glob for a program that asks for glob64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(glob, glob64);
 weak_alias(globfree, globfree64);

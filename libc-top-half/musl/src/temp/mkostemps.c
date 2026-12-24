@@ -26,4 +26,8 @@ int __mkostemps(char *template, int len, int flags)
 }
 
 weak_alias(__mkostemps, mkostemps);
+
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * mkostemps for a program that asks for mkostemps64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(__mkostemps, mkostemps64);

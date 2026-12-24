@@ -200,4 +200,7 @@ int lio_listio(int mode, struct aiocb *restrict const *restrict cbs, int cnt, st
 	return 0;
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * lio_listio for a program that asks for lio_listio64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(lio_listio, lio_listio64);
