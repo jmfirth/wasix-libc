@@ -1215,6 +1215,15 @@ static int row_vfork_child_death(void)
 
 static void on_alarm(int sig) { (void)sig; }
 
+/* An error number is not negative: -2 is no other name for ENOENT. */
+static int row_strerror_negative(void)
+{
+	char two[128];
+	snprintf(two, sizeof two, "%s", strerror(ENOENT));
+	snprintf(detail, sizeof detail, "strerror(-ENOENT) is \"%s\"", strerror(-ENOENT));
+	return strcmp(two, strerror(-ENOENT)) != 0;
+}
+
 /* thrd_sleep: -1 for a signal, another negative value for an error. */
 static void on_usr1(int sig) { (void)sig; }
 static int row_thrd_sleep(void)
@@ -1261,6 +1270,7 @@ int main(int argc, char **argv)
 #endif
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
+	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());
 	ROW("dlopen_now_global", row_dlopen_global(libdir));
 	/* #7BW: the host ignores RTLD_NOLOAD/NODELETE; libc sends the wire bit. */
