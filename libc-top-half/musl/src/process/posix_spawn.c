@@ -257,11 +257,16 @@ static int child(void *args_vp)
 fail:
 	/* Since sizeof errno < PIPE_BUF, the write is atomic. */
 	ret = -ret;
+	if (ret) {
+		int r;
 #ifdef __wasilibc_unmodified_upstream
-	if (ret) while (__syscall(SYS_write, p, &ret, sizeof ret) < 0);
+		do r = __syscall(SYS_write, p, &ret, sizeof ret);
+		while (r<0 && r!=-EPIPE);
 #else
-	if (ret) while (write(p, &ret, sizeof ret) < 0);
+		do r = write(p, &ret, sizeof ret);
+		while (r<0 && errno!=EPIPE);
 #endif
+	}
 	_exit(127);
 }
 

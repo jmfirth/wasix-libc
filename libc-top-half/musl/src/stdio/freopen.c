@@ -81,9 +81,7 @@ FILE *freopen(const char *restrict filename, const char *restrict mode, FILE *re
 	}
 
 #ifdef __linux__
-	/* firebox#2XE: upstream's reset. "A successful call to freopen removes
-	 * any orientation" (C11 7.21.2p4), so fwide reports 0 again, and no
-	 * wide-conversion locale stays bound to the stream. */
+	/* Upstream's; not in the older family, whose objects are frozen. */
 	f->mode = 0;
 	f->locale = 0;
 #endif
@@ -97,4 +95,7 @@ fail:
 	return NULL;
 }
 
+/* musl 1.2.4 dropped the 64 names from libc, because its dynamic linker finds
+ * freopen for a program that asks for freopen64. Firebox's loader doesn't do that,
+ * so the name stays exported here. */
 weak_alias(freopen, freopen64);

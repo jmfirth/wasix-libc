@@ -42,7 +42,3 @@ FILE *tmpfile(void)
 	}
 	return 0;
 }
-
-#ifdef __wasilibc_unmodified_upstream
-weak_alias(tmpfile, tmpfile64);
-#endif

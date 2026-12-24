@@ -44,8 +44,10 @@ FILE *popen(const char *cmd, const char *mode)
 		return NULL;
 	}
 #ifndef __linux__
+	/* Upstream dropped the lock and this block once posix_spawn cleared the
+	 * close-on-exec flag for a dup2 onto itself. The older family keeps both
+	 * (its objects are frozen). */
 	FLOCK(f);
-#endif
 
 	/* If the child's end of the pipe happens to already be on the final
 	 * fd number to which it will be assigned (either 0 or 1), it must
@@ -65,22 +67,18 @@ FILE *popen(const char *cmd, const char *mode)
 #endif
 		p[1-op] = tmp;
 	}
+#endif
 
 	e = ENOMEM;
 	if (!posix_spawn_file_actions_init(&fa)) {
 #ifdef __linux__
 		/* firebox#2XE: POSIX popen() "shall ensure that any streams from
 		 * previous popen() calls that remain open in the parent process are
-		 * closed in the new child process". musl does it with this loop
-		 * (upstream 1.2.6 popen.c); this copy predates it, so a second
-		 * popen's sh inherited the first stream's fd, which popen leaves
-		 * without FD_CLOEXEC (mode "r"/"w"). Alpine closes it (MEASURED).
-		 * The open-file list lock is held until the new stream's pipe_pid
-		 * is set, so a concurrent popen sees it, and it replaces FLOCK(f)
-		 * as upstream does: fflush(NULL) takes the list lock, then each
-		 * stream's, so holding FLOCK(f) while waiting on the list lock
-		 * would invert that order. Linux family only: the legacy objects
-		 * stay byte-identical.
+		 * closed in the new child process". This is upstream's loop but for
+		 * the second condition (below). The open-file list lock is held
+		 * until the new stream's pipe_pid is set, so a concurrent popen
+		 * sees it. Linux family only: the legacy objects stay
+		 * byte-identical.
 		 *
 		 * A stream whose fd the program closed itself (close(fileno(fp)))
 		 * stays listed with a stale number, which this pipe may now hold.
@@ -117,7 +115,9 @@ fail_ofl:
 #endif
 		posix_spawn_file_actions_destroy(&fa);
 	}
+#ifndef __linux__
 fail:
+#endif
 	fclose(f);
 #ifdef __wasilibc_unmodified_upstream
 	__syscall(SYS_close, p[1-op]);
