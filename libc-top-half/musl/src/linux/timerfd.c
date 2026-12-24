@@ -1,6 +1,6 @@
 #include <sys/timerfd.h>
 #include <errno.h>
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // no raw system calls; the host has these three
 #include "syscall.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)

@@ -3,6 +3,7 @@
 
 int thrd_create(thrd_t *thr, thrd_start_t func, void *arg)
 {
+	/* The cast by way of void * is for the older family's -Werror. */
 	int ret = __pthread_create(thr, __ATTRP_C11_THREAD, (void *(*)(void *))(void *)func, arg);
 	switch (ret) {
 	case 0:      return thrd_success;

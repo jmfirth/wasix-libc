@@ -1,5 +1,4 @@
 #include <termios.h>
-#include <unistd.h>
 #include <sys/ioctl.h>
 
 pid_t tcgetsid(int fd)

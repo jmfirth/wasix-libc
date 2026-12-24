@@ -37,7 +37,7 @@ static unsigned long long wcstox(const wchar_t *s, wchar_t **p, int base, unsign
 	f.flags = 0;
 	f.rpos = f.rend = f.buf = buf + 4;
 	f.buf_size = sizeof buf - 4;
-#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)
+#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT) // the older family has a build without threads
 	f.lock = -1;
 #endif
 	f.read = do_read;

@@ -8,7 +8,7 @@ typedef __attribute__((__may_alias__)) size_t WT;
 
 void *memmove(void *dest, const void *src, size_t n)
 {
-#if defined(__wasm_bulk_memory__)
+#if defined(__wasm_bulk_memory__) // the engine's own copy, faster above the threshold
 	if (n > BULK_MEMORY_THRESHOLD)
 		return __builtin_memmove(dest, src, n);
 #endif

@@ -1,5 +1,5 @@
 #include <time.h>
-#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)
+#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT) // the older family has a build without threads
 #include <pthread.h>
 #endif
 #include <errno.h>

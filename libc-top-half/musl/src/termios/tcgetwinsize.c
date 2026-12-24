@@ -1,6 +1,6 @@
 #include <termios.h>
 #include <wasi/libc.h>
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // the host has a call for the terminal instead of an ioctl
 #include <sys/ioctl.h>
 #include "syscall.h"
 #else

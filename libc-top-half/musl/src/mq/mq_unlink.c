@@ -1,7 +1,7 @@
 #include <mqueue.h>
 #include <errno.h>
 #include "syscall.h"
-#ifndef __wasilibc_unmodified_upstream
+#ifndef __wasilibc_unmodified_upstream // the queues are the host's, see mq_impl.h
 #include "mq_impl.h"
 #endif
 

@@ -2,7 +2,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include "syscall.h"
-#ifndef __wasilibc_unmodified_upstream
+#ifndef __wasilibc_unmodified_upstream // the queues are the host's, see mq_impl.h; it takes the name with its slash
 #include "mq_impl.h"
 #endif
 

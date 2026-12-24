@@ -2,7 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // the host call is in execvp.c
 #include "syscall.h"
 #else
 #include <stdlib.h>

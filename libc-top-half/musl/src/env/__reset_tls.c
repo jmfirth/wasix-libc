@@ -4,7 +4,7 @@
 
 void __reset_tls()
 {
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // wasm-ld lays out the TLS, there is no dtv to walk
 	pthread_t self = __pthread_self();
 	struct tls_module *p;
 	size_t i, n = self->dtv[0];

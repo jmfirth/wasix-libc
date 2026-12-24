@@ -1,5 +1,5 @@
 #include "locale_impl.h"
-#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)
+#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT) // the older family has a build without threads
 #include "pthread_impl.h"
 #endif
 #include "libc.h"

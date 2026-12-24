@@ -87,6 +87,8 @@ static int binop(struct st *st, int op, unsigned long left)
 
 static const char *parseop(struct st *st, const char *s)
 {
+	/* Upstream's strings, as characters: clang warns where a string has no
+	 * room for its NUL, and this libc builds with -Werror. */
 	static const char opch[11] = {'|', '&', '=', '!', '>', '<', '+', '-', '*', '%', '/'};
 	static const char opch2[6] = {'|', '&', '=', '=', '=', '='};
 	int i;

@@ -12,7 +12,7 @@ int posix_spawnp(pid_t *restrict res, const char *restrict file,
 	const posix_spawnattr_t *restrict attr,
 	char *const argv[restrict], char *const envp[restrict])
 {
-#if defined(__wasilibc_unmodified_upstream) || defined(__wasilibc_fork_based_posix_spawn)
+#if defined(__wasilibc_unmodified_upstream) || defined(__wasilibc_fork_based_posix_spawn) // else the host spawns, and searches PATH
 	posix_spawnattr_t spawnp_attr = { 0 };
 	if (attr) spawnp_attr = *attr;
 	spawnp_attr.__fn = (void *)__execvpe;	

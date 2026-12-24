@@ -12,7 +12,7 @@ hidden FILE __stdout_FILE = {
 	.write = __stdout_write,
 	.seek = __stdio_seek,
 	.close = __stdio_close,
-#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)
+#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT) // the older family has a build without threads
 	.lock = -1,
 #endif
 };

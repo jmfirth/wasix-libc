@@ -12,7 +12,7 @@ void freeaddrinfo(struct addrinfo *p)
 	b -= b->slot;
 	LOCK(b->lock);
 	if (!(b->ref -= cnt)) {
-		LOCK_DIES(b->lock);
+		LOCK_DIES(b->lock); /* ours, see lock.h */
 		free(b);
 	} else UNLOCK(b->lock);
 }

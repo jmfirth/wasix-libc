@@ -1,4 +1,4 @@
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // no raw system calls
 #include "pthread_impl.h"
 #include "syscall.h"
 

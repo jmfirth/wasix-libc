@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include <sys/resource.h>
 #include <sys/wait.h>
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // no raw system calls
 #include "syscall.h"
 #else
 #include "pthread_impl.h"

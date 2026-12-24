@@ -1,5 +1,5 @@
 #include <threads.h>
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // no raw system calls
 #include "syscall.h"
 #else
 #include <wasi/api.h>

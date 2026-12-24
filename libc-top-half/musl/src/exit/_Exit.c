@@ -1,5 +1,5 @@
 #include <stdlib.h>
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // no raw system calls; and a vfork child goes back into its parent
 #include "syscall.h"
 #else
 #include <wasi/api.h>

@@ -3,7 +3,7 @@
 
 void *memset(void *dest, int c, size_t n)
 {
-#if defined(__wasm_bulk_memory__)
+#if defined(__wasm_bulk_memory__) // the engine's own copy, faster above the threshold
 	if (n > BULK_MEMORY_THRESHOLD)
 		return __builtin_memset(dest, c, n);
 #endif

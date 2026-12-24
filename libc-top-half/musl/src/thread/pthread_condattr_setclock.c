@@ -1,6 +1,6 @@
 #include "pthread_impl.h"
 
-#ifndef __wasilibc_unmodified_upstream
+#ifndef __wasilibc_unmodified_upstream // the older family's clockid_t is not a number
 #include <common/clock.h>
 #endif
 
