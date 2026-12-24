@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <wasi/api.h>
 #include <wasi/libc.h>
 
@@ -138,17 +139,21 @@ char *__wasilibc_exec_combine_strings(char *const strings[])
 	return __wasilibc_exec_combine_strings_len(strings, NULL);
 }
 
-char *__wasilibc_exec_combine_strings_len(char *const strings[], size_t *out_len)
+/* The size of the packed strings with the final NUL. A NULL list is an empty
+ * one, as Linux takes it (clearenv leaves environ NULL). */
+static size_t packed_size(char *const strings[])
 {
-	int combined_len = 0;
-	for (char **ptr = (char **)strings; *ptr != NULL; ptr++)
-	{
-		combined_len += strlen(*ptr) + 1;
-	}
+	size_t size = 1;
+	for (; strings && *strings; strings++) size += strlen(*strings) + 1;
+	return size;
+}
 
-	char *combined = malloc((combined_len + 1));
+/* Packs into `combined`, which has packed_size() bytes, and returns the length
+ * to transmit. */
+static size_t pack(char *combined, char *const strings[])
+{
 	char *combined_p = combined;
-	for (char **ptr = (char **)strings; *ptr != NULL; ptr++)
+	for (char *const *ptr = strings; ptr && *ptr; ptr++)
 	{
 		memcpy(combined_p, *ptr, strlen(*ptr));
 		combined_p += strlen(*ptr);
@@ -164,10 +169,61 @@ char *__wasilibc_exec_combine_strings_len(char *const strings[], size_t *out_len
 	/* firebox#39G: the transmitted length, INCLUDING the trailing NUL above,
 	 * so this packer is byte-for-byte the convention firebox-rust already
 	 * sends. Zero entries stays 0 — see the header comment for both. */
-	if (out_len != NULL)
-		*out_len = (combined_len == 0) ? 0 : (size_t)combined_len + 1;
+	return combined_p == combined ? 0 : combined_p - combined + 1;
+}
 
+char *__wasilibc_exec_combine_strings_len(char *const strings[], size_t *out_len)
+{
+	char *combined = malloc(packed_size(strings));
+	if (combined == NULL)
+		return NULL;
+	const size_t len = pack(combined, strings);
+	if (out_len != NULL)
+		*out_len = len;
 	return combined;
+}
+
+/*
+ * firebox#6ZB: execve is async-signal-safe (POSIX 2.4.3), so the memory for its
+ * packed strings is not malloc's: a handler that interrupted malloc would wait
+ * for ever. It is not the stack's either, which a handler may have little of
+ * and which has no guard page here. It is a buffer from memory.grow; one that
+ * is given back lies in a slot, is taken by exchange, and is thus never two
+ * calls' at a time. The sizes double, so what is lost when a larger one is
+ * needed, or when all slots are full, stays small.
+ *
+ * A vfork child's exec returns here in the parent's memory, so the buffer is
+ * given back on that way too.
+ */
+#define WASM_PAGE 65536
+struct exec_buf { size_t size; char strings[]; };
+static struct exec_buf *volatile exec_bufs[8];
+
+static struct exec_buf *exec_buf_take(size_t len)
+{
+	const size_t want = len + sizeof(struct exec_buf);
+	if (want < len || want > PTRDIFF_MAX) return 0;
+	for (int i = 0; i < 8; i++) {
+		struct exec_buf *b = __atomic_exchange_n(&exec_bufs[i], 0, __ATOMIC_SEQ_CST);
+		/* One that is too small is dropped for its successor. */
+		if (b && b->size >= want) return b;
+	}
+	size_t size = WASM_PAGE;
+	while (size < want) size *= 2;
+	const size_t page = __builtin_wasm_memory_grow(0, size / WASM_PAGE);
+	if (page == (size_t)-1) return 0;
+	struct exec_buf *b = (void *)(page * WASM_PAGE);
+	b->size = size;
+	return b;
+}
+
+static void exec_buf_give(struct exec_buf *b)
+{
+	for (int i = 0; i < 8 && b; i++) {
+		struct exec_buf *none = 0;
+		if (__atomic_compare_exchange_n(&exec_bufs[i], &none, b, 0,
+				__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+	}
 }
 
 /* firebox#39G: length-carrying wrapper, defined in __wasixlibc_real.c. */
@@ -179,25 +235,33 @@ __wasi_errno_t __wasilibc_proc_exec3_n(const char *name, const char *args,
 
 int __execvpe(const char *path, char *const argv[], char *const envp[], uint8_t use_path)
 {
-	size_t argv_len = 0, env_len = 0;
-	char *combined_argv = __wasilibc_exec_combine_strings_len(argv, &argv_len);
-	char *combined_env = __wasilibc_exec_combine_strings_len(envp, &env_len);
+	const size_t argv_size = packed_size(argv);
+	struct exec_buf *buf = exec_buf_take(argv_size + packed_size(envp));
+	if (!buf) {
+		errno = ENOMEM;
+		return -1;
+	}
+	char *combined_argv = buf->strings, *combined_env = buf->strings + argv_size;
+	const size_t argv_len = pack(combined_argv, argv);
+	const size_t env_len = pack(combined_env, envp);
 
 	/* firebox#39G: pass the packed length rather than letting the wrapper
 	 * rediscover it with a double-NUL scan, which truncates at the first
-	 * empty argument. */
+	 * empty argument.
+	 *
+	 * PATH only for a search: without one the host has no use for it, and the
+	 * first getenv may allocate the environment (firebox#6ZB). */
 	int e = __wasilibc_proc_exec3_n(
 		path, combined_argv, argv_len, combined_env, env_len,
-		use_path ? __WASI_BOOL_TRUE : __WASI_BOOL_FALSE, getenv("PATH"));
+		use_path ? __WASI_BOOL_TRUE : __WASI_BOOL_FALSE, use_path ? getenv("PATH") : NULL);
+
+	exec_buf_give(buf);
 #ifdef __wasm_exception_handling__
 	extern _Noreturn void __vfork_restore();
 	if (e == 0) {
 		__vfork_restore();
 	}
 #endif
-
-	free(combined_argv);
-	free(combined_env);
 
 	// A return from proc_exec automatically means it failed
 	/* firebox#87F/#XBX — TRANSLATE the WASI errno into the guest's own

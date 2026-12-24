@@ -3,8 +3,10 @@
 #ifdef __wasilibc_unmodified_upstream
 extern char **__environ;
 #else
-#include <wasi/libc-environ.h>	/* __wasilibc_ensure_environ */
-extern char **__wasilibc_environ;
+/* firebox#6ZB: this name, not __wasilibc_environ, is the environment that is
+ * set up before main (environ.c). execv is async-signal-safe, and setting it up
+ * here would allocate. */
+extern char **environ;
 #endif
 
 int execv(const char *path, char *const argv[])
@@ -29,7 +31,6 @@ int execv(const char *path, char *const argv[])
 	 * also deletes the duplicated arg-combine loop (invariant 1: one home
 	 * for the packing protocol, in __wasilibc_exec_combine_strings).
 	 */
-	__wasilibc_ensure_environ();
-	return execve(path, argv, __wasilibc_environ);
+	return execve(path, argv, environ);
 #endif
 }

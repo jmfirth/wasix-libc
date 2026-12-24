@@ -577,6 +577,19 @@ int __posix_spawn(pid_t *restrict res, const char *restrict path,
 		}
 	}
 
+	size_t combined_argv_len = 0, combined_env_len = 0;
+	char *combined_argv = __wasilibc_exec_combine_strings_len(argv, &combined_argv_len);
+	char *combined_env = __wasilibc_exec_combine_strings_len(envp, &combined_env_len);
+	if (!combined_argv || !combined_env) {
+		/* Before anything is staged. And not on to the host, where a NULL
+		 * environment is the caller's. */
+		free(combined_argv);
+		free(combined_env);
+		free(signals);
+		free(fdops);
+		return ENOMEM;
+	}
+
 	/* firebox#BZ5 — POSIX_SPAWN_SETPGROUP.
 	 *
 	 * This path read `attr->__flags` exactly once — for POSIX_SPAWN_SETSIGDEF
@@ -637,6 +650,8 @@ int __posix_spawn(pid_t *restrict res, const char *restrict path,
 	 * is ENOSYS, with nothing staged. */
 	if ((attr->__flags & POSIX_SPAWN_SETPGROUP) && attr->__pgrp < 0)
 	{
+		free(combined_argv);
+		free(combined_env);
 		free(signals);
 		if (fdops)
 			free(fdops);
@@ -646,6 +661,8 @@ int __posix_spawn(pid_t *restrict res, const char *restrict path,
 	{
 		if (__wasix_proc_stage_spawn_setsid() != __WASI_ERRNO_SUCCESS)
 		{
+			free(combined_argv);
+			free(combined_env);
 			free(signals);
 			if (fdops)
 				free(fdops);
@@ -659,16 +676,14 @@ int __posix_spawn(pid_t *restrict res, const char *restrict path,
 			__wasix_proc_stage_spawn_pgid((uint32_t)attr->__pgrp);
 		if (pgerr != __WASI_ERRNO_SUCCESS)
 		{
+			free(combined_argv);
+			free(combined_env);
 			free(signals);
 			if (fdops)
 				free(fdops);
 			return pgerr == __WASI_ERRNO_INVAL ? EINVAL : ENOSYS;
 		}
 	}
-
-	size_t combined_argv_len = 0, combined_env_len = 0;
-	char *combined_argv = __wasilibc_exec_combine_strings_len(argv, &combined_argv_len);
-	char *combined_env = __wasilibc_exec_combine_strings_len(envp, &combined_env_len);
 
 	/* firebox#1QR — POSIX_SPAWN_SETSIGMASK.
 	 *
