@@ -1367,6 +1367,18 @@ static int row_scope_name(void)
 	return !r && !strcmp(got, want) && !strcmp(number, "fe80::1%77");
 }
 
+static int row_scope_name_lookup(void)
+{
+	char ifname[IF_NAMESIZE] = "", text[80];
+	if_indextoname(1, ifname);
+	snprintf(text, sizeof text, "fe80::1%%%s", ifname);
+	struct addrinfo hints = {.ai_flags = AI_NUMERICHOST, .ai_socktype = SOCK_STREAM}, *ai = 0;
+	int r = getaddrinfo(text, 0, &hints, &ai);
+	int scope = r ? -1 : (int)((struct sockaddr_in6 *)ai->ai_addr)->sin6_scope_id;
+	snprintf(detail, sizeof detail, "%s: %d, scope %d", text, r, scope);
+	return !r && scope == 1;
+}
+
 /* An error number is not negative: -2 is no other name for ENOENT. */
 static int row_strerror_negative(void)
 {
@@ -1426,6 +1438,7 @@ int main(int argc, char **argv)
 	ROW("getnameinfo_service", row_getnameinfo_service());
 	ROW("getnameinfo_reverse", row_getnameinfo_reverse());
 	ROW("getnameinfo_scope_name", row_scope_name());
+	ROW("getaddrinfo_scope_name", row_scope_name_lookup());
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
 	ROW("strerror_negative", row_strerror_negative());
