@@ -1,7 +1,6 @@
-/* firebox#5X0: __FBX_THREAD_LOCAL */
-#include <features.h>
 //! POSIX-like functions supporting absolute path arguments, implemented in
-//! terms of `__wasilibc_find_relpath` and `*at`-style functions.
+//! terms of `*at`-style functions and the host's own directory arguments for
+//! the root and the current directory (common/fbx_wire.h).
 
 #include <errno.h>
 #include <dirent.h>
@@ -14,40 +13,16 @@
 #include <utime.h>
 #include <wasi/api.h>
 #include <wasi/libc.h>
-#include <wasi/libc-find-relpath.h>
 #include <wasi/libc-nocwd.h>
+#include <common/fbx_wire.h>
 
-static int find_relpath2(
-    const char *path,
-    char **relative,
-    size_t *relative_len
-) {
-    const char *abs;
-    return __wasilibc_find_relpath_alloc(path, &abs, relative, relative_len, 1);
-}
-
-// Helper to call `__wasilibc_find_relpath` and return an already-managed
-// pointer for the `relative` path. This function is not reentrant since the
-// `relative` pointer will point to static data that cannot be reused until
-// `relative` is no longer used.
-static int find_relpath(const char *path, char **relative) {
-    static __FBX_THREAD_LOCAL char *relative_buf = NULL;
-    static __FBX_THREAD_LOCAL size_t relative_buf_len = 0;
-    int fd = find_relpath2(path, &relative_buf, &relative_buf_len);
-    // find_relpath2 can update relative_buf, so assign it after the call
-    *relative = relative_buf;
-    return fd;
-}
-
-// same as `find_relpath`, but uses another set of static variables to cache
-static int find_relpath_alt(const char *path, char **relative) {
-    static __FBX_THREAD_LOCAL char *relative_buf = NULL;
-    static __FBX_THREAD_LOCAL size_t relative_buf_len = 0;
-    int fd = find_relpath2(path, &relative_buf, &relative_buf_len);
-    // find_relpath2 can update relative_buf, so assign it after the call
-    *relative = relative_buf;
-    return fd;
-}
+// firebox#6ZB: every call here hands the caller's own pathname to the host. No
+// copy of it may be kept in between: a signal handler runs at the host call's
+// entry, before the host has read the name, and may make a call with a pathname
+// itself. A copy in a per-thread buffer was then the handler's name (unlink
+// deleted the handler's file), and the malloc that grew the buffer waited for
+// ever where the handler had interrupted malloc. Most of these functions are
+// async-signal-safe (POSIX 2.4.3).
 
 static int validate_access_pathname(const char *path, int mode, int flags) {
     if ((mode & ~(F_OK | R_OK | W_OK | X_OK)) != 0 ||
@@ -74,30 +49,20 @@ int open(const char *path, int oflag, ...) {
         va_end(ap);
     }
 
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_openat_mode(dirfd, relative_path, oflag, mode);
+    return __wasilibc_nocwd_openat_mode(dirfd, path, oflag, mode);
 }
 
 // See the documentation in libc.h
 int __wasilibc_open_nomode(const char *path, int oflag) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_openat_nomode(dirfd, relative_path, oflag);
+    return __wasilibc_nocwd_openat_nomode(dirfd, path, oflag);
 }
 
 int access(const char *path, int amode) {
@@ -107,16 +72,11 @@ int access(const char *path, int amode) {
     if (validate_access_pathname(path, amode, 0) != 0)
         return -1;
 
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_faccessat(dirfd, relative_path, amode, 0);
+    return __wasilibc_nocwd_faccessat(dirfd, path, amode, 0);
 }
 
 ssize_t readlink(
@@ -124,56 +84,36 @@ ssize_t readlink(
     char *restrict buf,
     size_t bufsize)
 {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_readlinkat(dirfd, relative_path, buf, bufsize);
+    return __wasilibc_nocwd_readlinkat(dirfd, path, buf, bufsize);
 }
 
 int stat(const char *restrict path, struct stat *restrict buf) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_fstatat(dirfd, relative_path, buf, 0);
+    return __wasilibc_nocwd_fstatat(dirfd, path, buf, 0);
 }
 
 int lstat(const char *restrict path, struct stat *restrict buf) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_fstatat(dirfd, relative_path, buf, AT_SYMLINK_NOFOLLOW);
+    return __wasilibc_nocwd_fstatat(dirfd, path, buf, AT_SYMLINK_NOFOLLOW);
 }
 
 int utime(const char *path, const struct utimbuf *times) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
     return __wasilibc_nocwd_utimensat(
-             dirfd, relative_path,
+             dirfd, path,
                      times ? ((struct timespec [2]) {
                                  { .tv_sec = times->actime },
                                  { .tv_sec = times->modtime }
@@ -183,17 +123,12 @@ int utime(const char *path, const struct utimbuf *times) {
 }
 
 int utimes(const char *path, const struct timeval times[2]) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
     return __wasilibc_nocwd_utimensat(
-             dirfd, relative_path,
+             dirfd, path,
                      times ? ((struct timespec [2]) {
                                  { .tv_sec = times[0].tv_sec,
 				   .tv_nsec = times[0].tv_usec * 1000 },
@@ -205,49 +140,34 @@ int utimes(const char *path, const struct timeval times[2]) {
 }
 
 int unlink(const char *path) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
     // `unlinkat` imports `__wasi_path_remove_directory` even when
     // `AT_REMOVEDIR` isn't passed. Instead, use a specialized function which
     // just imports `__wasi_path_unlink_file`.
-    return __wasilibc_nocwd___wasilibc_unlinkat(dirfd, relative_path);
+    return __wasilibc_nocwd___wasilibc_unlinkat(dirfd, path);
 }
 
 int rmdir(const char *path) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd___wasilibc_rmdirat(dirfd, relative_path);
+    return __wasilibc_nocwd___wasilibc_rmdirat(dirfd, path);
 }
 
 int remove(const char *path) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
     // First try to remove it as a file.
-    int r = __wasilibc_nocwd___wasilibc_unlinkat(dirfd, relative_path);
+    int r = __wasilibc_nocwd___wasilibc_unlinkat(dirfd, path);
     if (r != 0 && (errno == EISDIR || errno == ENOENT)) {
         // That failed, but it might be a directory.
-        r = __wasilibc_nocwd___wasilibc_rmdirat(dirfd, relative_path);
+        r = __wasilibc_nocwd___wasilibc_rmdirat(dirfd, path);
 
         // If it isn't a directory, we lack capabilities to remove it as a file.
         if (errno == ENOTDIR)
@@ -257,16 +177,11 @@ int remove(const char *path) {
 }
 
 int mkdir(const char *path, mode_t mode) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_mkdirat_mode(dirfd, relative_path, mode);
+    return __wasilibc_nocwd_mkdirat_mode(dirfd, path, mode);
 }
 
 mode_t umask(mode_t mode) {
@@ -329,25 +244,18 @@ int fchmodat(int fd, const char *path, mode_t mode, int flag) {
 #endif
     // AT_FDCWD and an absolute path have their own directory argument (chdir.c);
     // no other negative number is one.
-    int effective_fd = fd;
-    const char *effective_path = path;
     if (fd == AT_FDCWD || (path != NULL && path[0] == '/')) {
-        char *relative_path;
-        int dirfd = find_relpath(path, &relative_path);
-        if (dirfd == -1) {
-            errno = ENOENT;
+        fd = __wasilibc_path_dirfd(path);
+        if (fd == -1)
             return -1;
-        }
-        effective_fd = dirfd;
-        effective_path = relative_path;
     } else if (fd < 0) {
         errno = path[0] == '\0' ? ENOENT : EBADF;
         return -1;
     }
-    size_t path_len = strlen(effective_path);
+    size_t path_len = strlen(path);
     __wasi_errno_t error = (flag & AT_SYMLINK_NOFOLLOW)
-        ? __wasix_path_lchmod(effective_fd, effective_path, path_len, (uint32_t)mode)
-        : __wasix_path_chmod(effective_fd, effective_path, path_len, (uint32_t)mode);
+        ? __wasix_path_lchmod(fd, path, path_len, (uint32_t)mode)
+        : __wasix_path_chmod(fd, path, path_len, (uint32_t)mode);
     if (error != 0) {
         errno = __wasilibc_errno_from_wasi(error);
         return -1;
@@ -418,25 +326,18 @@ int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flag) {
 #endif
     // AT_FDCWD and an absolute path have their own directory argument (chdir.c);
     // no other negative number is one.
-    int effective_fd = fd;
-    const char *effective_path = path;
     if (fd == AT_FDCWD || (path != NULL && path[0] == '/')) {
-        char *relative_path;
-        int dirfd = find_relpath(path, &relative_path);
-        if (dirfd == -1) {
-            errno = ENOENT;
+        fd = __wasilibc_path_dirfd(path);
+        if (fd == -1)
             return -1;
-        }
-        effective_fd = dirfd;
-        effective_path = relative_path;
     } else if (fd < 0) {
         errno = path[0] == '\0' ? ENOENT : EBADF;
         return -1;
     }
-    size_t path_len = strlen(effective_path);
+    size_t path_len = strlen(path);
     __wasi_errno_t error = (flag & AT_SYMLINK_NOFOLLOW)
-        ? __wasix_path_lchown(effective_fd, effective_path, path_len, (uint32_t)owner, (uint32_t)group)
-        : __wasix_path_chown(effective_fd, effective_path, path_len, (uint32_t)owner, (uint32_t)group);
+        ? __wasix_path_lchown(fd, path, path_len, (uint32_t)owner, (uint32_t)group)
+        : __wasix_path_chown(fd, path, path_len, (uint32_t)owner, (uint32_t)group);
     if (error != 0) {
         errno = __wasilibc_errno_from_wasi(error);
         return -1;
@@ -449,16 +350,11 @@ int lchown(const char *path, uid_t owner, gid_t group) {
 }
 
 DIR *opendir(const char *dirname) {
-    char *relative_path;
-    int dirfd = find_relpath(dirname, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(dirname);
+    if (dirfd == -1)
         return NULL;
-    }
 
-    return __wasilibc_nocwd_opendirat(dirfd, relative_path);
+    return __wasilibc_nocwd_opendirat(dirfd, dirname);
 }
 
 int scandir(
@@ -467,86 +363,56 @@ int scandir(
     int (*filter)(const struct dirent *),
     int (*compar)(const struct dirent **, const struct dirent **)
 ) {
-    char *relative_path;
-    int dirfd = find_relpath(dir, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(dir);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_scandirat(dirfd, relative_path, namelist, filter, compar);
+    return __wasilibc_nocwd_scandirat(dirfd, dir, namelist, filter, compar);
 }
 
 int symlink(const char *target, const char *linkpath) {
-    char *relative_path;
-    int dirfd = find_relpath(linkpath, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(linkpath);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_symlinkat(target, dirfd, relative_path);
+    return __wasilibc_nocwd_symlinkat(target, dirfd, linkpath);
 }
 
 int link(const char *old, const char *new) {
-    char *old_relative_path;
-    int old_dirfd = find_relpath_alt(old, &old_relative_path);
+    int old_dirfd = __wasilibc_path_dirfd(old);
+    if (old_dirfd == -1)
+        return -1;
+    int new_dirfd = __wasilibc_path_dirfd(new);
+    if (new_dirfd == -1)
+        return -1;
 
-    if (old_dirfd != -1) {
-        char *new_relative_path;
-        int new_dirfd = find_relpath(new, &new_relative_path);
-
-        if (new_dirfd != -1)
-            return __wasilibc_nocwd_linkat(old_dirfd, old_relative_path,
-                                           new_dirfd, new_relative_path, 0);
-    }
-
-    // We couldn't find a preopen for it; fail as if we can't find the path.
-    errno = ENOENT;
-    return -1;
+    return __wasilibc_nocwd_linkat(old_dirfd, old, new_dirfd, new, 0);
 }
 
 int rename(const char *old, const char *new) {
-    char *old_relative_path;
-    int old_dirfd = find_relpath_alt(old, &old_relative_path);
+    int old_dirfd = __wasilibc_path_dirfd(old);
+    if (old_dirfd == -1)
+        return -1;
+    int new_dirfd = __wasilibc_path_dirfd(new);
+    if (new_dirfd == -1)
+        return -1;
 
-    if (old_dirfd != -1) {
-        char *new_relative_path;
-        int new_dirfd = find_relpath(new, &new_relative_path);
-
-        if (new_dirfd != -1)
-            return __wasilibc_nocwd_renameat(old_dirfd, old_relative_path,
-                                             new_dirfd, new_relative_path);
-    }
-
-    // We couldn't find a preopen for it; fail as if we can't find the path.
-    errno = ENOENT;
-    return -1;
+    return __wasilibc_nocwd_renameat(old_dirfd, old, new_dirfd, new);
 }
 
 // Like `access`, but with `faccessat`'s flags argument.
 int
 __wasilibc_access(const char *path, int mode, int flags)
 {
-    // Do not let find_relpath() normalize the public empty pathname to the cwd.
     // Validate first so invalid modes/flags retain Linux's EINVAL precedence.
     if (validate_access_pathname(path, mode, flags) != 0)
         return -1;
 
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_faccessat(dirfd, relative_path,
+    return __wasilibc_nocwd_faccessat(dirfd, path,
                                       mode, flags);
 }
 
@@ -554,16 +420,11 @@ __wasilibc_access(const char *path, int mode, int flags)
 int
 __wasilibc_utimens(const char *path, const struct timespec times[2], int flags)
 {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_utimensat(dirfd, relative_path,
+    return __wasilibc_nocwd_utimensat(dirfd, path,
                                       times, flags);
 }
 
@@ -571,62 +432,37 @@ __wasilibc_utimens(const char *path, const struct timespec times[2], int flags)
 int
 __wasilibc_stat(const char *__restrict path, struct stat *__restrict st, int flags)
 {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_fstatat(dirfd, relative_path, st, flags);
+    return __wasilibc_nocwd_fstatat(dirfd, path, st, flags);
 }
 
 // Like `link`, but with `linkat`'s flags argument.
 int
 __wasilibc_link(const char *oldpath, const char *newpath, int flags)
 {
-    char *old_relative_path;
-    char *new_relative_path;
-    // firebox#K1A: the old path MUST resolve through `find_relpath_alt`.
-    // `find_relpath` hands back a pointer into a single thread-local buffer
-    // that the next `find_relpath` call overwrites, so resolving both
-    // endpoints through it left `old_relative_path` and `new_relative_path`
-    // aliasing the SAME buffer, holding the NEW path. Every guest hard link
-    // therefore reached `path_link` as link(new, new) and died ENOENT on a
-    // destination that does not exist yet. `link()` and `rename()` above
-    // already pair `_alt` with the plain one for exactly this reason; this
-    // sibling was the one that did not, and `linkat()` routes here.
-    int old_dirfd = find_relpath_alt(oldpath, &old_relative_path);
-    int new_dirfd = find_relpath(newpath, &new_relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (old_dirfd == -1 || new_dirfd == -1) {
-        errno = ENOENT;
+    int old_dirfd = __wasilibc_path_dirfd(oldpath);
+    if (old_dirfd == -1)
         return -1;
-    }
+    int new_dirfd = __wasilibc_path_dirfd(newpath);
+    if (new_dirfd == -1)
+        return -1;
 
-    return __wasilibc_nocwd_linkat(old_dirfd, old_relative_path,
-                                   new_dirfd, new_relative_path,
-                                   flags);
+    return __wasilibc_nocwd_linkat(old_dirfd, oldpath, new_dirfd, newpath, flags);
 }
 
 // Like `__wasilibc_link`, but oldpath is relative to olddirfd.
 int
 __wasilibc_link_oldat(int olddirfd, const char *oldpath, const char *newpath, int flags)
 {
-    char *new_relative_path;
-    int new_dirfd = find_relpath(newpath, &new_relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (new_dirfd == -1) {
-        errno = ENOENT;
+    int new_dirfd = __wasilibc_path_dirfd(newpath);
+    if (new_dirfd == -1)
         return -1;
-    }
 
     return __wasilibc_nocwd_linkat(olddirfd, oldpath,
-                                   new_dirfd, new_relative_path,
+                                   new_dirfd, newpath,
                                    flags);
 }
 
@@ -634,16 +470,11 @@ __wasilibc_link_oldat(int olddirfd, const char *oldpath, const char *newpath, in
 int
 __wasilibc_link_newat(const char *oldpath, int newdirfd, const char *newpath, int flags)
 {
-    char *old_relative_path;
-    int old_dirfd = find_relpath(oldpath, &old_relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (old_dirfd == -1) {
-        errno = ENOENT;
+    int old_dirfd = __wasilibc_path_dirfd(oldpath);
+    if (old_dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_linkat(old_dirfd, old_relative_path,
+    return __wasilibc_nocwd_linkat(old_dirfd, oldpath,
                                    newdirfd, newpath,
                                    flags);
 }
@@ -652,30 +483,20 @@ __wasilibc_link_newat(const char *oldpath, int newdirfd, const char *newpath, in
 int
 __wasilibc_rename_oldat(int fromdirfd, const char *from, const char *to)
 {
-    char *to_relative_path;
-    int to_dirfd = find_relpath(to, &to_relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (to_dirfd == -1) {
-        errno = ENOENT;
+    int to_dirfd = __wasilibc_path_dirfd(to);
+    if (to_dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_renameat(fromdirfd, from, to_dirfd, to_relative_path);
+    return __wasilibc_nocwd_renameat(fromdirfd, from, to_dirfd, to);
 }
 
 // Like `rename`, but to is relative to todirfd.
 int
 __wasilibc_rename_newat(const char *from, int todirfd, const char *to)
 {
-    char *from_relative_path;
-    int from_dirfd = find_relpath(from, &from_relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (from_dirfd == -1) {
-        errno = ENOENT;
+    int from_dirfd = __wasilibc_path_dirfd(from);
+    if (from_dirfd == -1)
         return -1;
-    }
 
-    return __wasilibc_nocwd_renameat(from_dirfd, from_relative_path, todirfd, to);
+    return __wasilibc_nocwd_renameat(from_dirfd, from, todirfd, to);
 }

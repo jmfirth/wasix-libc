@@ -37,11 +37,19 @@ static int check_path(const char *path)
     return 0;
 }
 
-// The directory argument for `path`, and a copy of `path` in `*relative_buf`.
-// The name is from wasi-libc, where it split a path at a preopened directory;
-// Rust's std and every caller in posix.c still ask it. `*abs_prefix` is always
-// empty now. The result is not a descriptor: it can only be handed to a path
-// import.
+// The directory argument for `path`, to be handed to a path import together
+// with `path` itself. It is not a descriptor. -1 with errno if `path` names
+// nothing.
+int __wasilibc_path_dirfd(const char *path)
+{
+    if (check_path(path) != 0)
+        return -1;
+    return path[0] == '/' ? FBX_WIRE_ROOT_FD : FBX_WIRE_CWD_FD;
+}
+
+// The same with a copy of `path` in `*relative_buf`, for the programs that
+// bring their own buffer (Rust's std). The name is from wasi-libc, where it
+// split a path at a preopened directory. `*abs_prefix` is always empty now.
 int __wasilibc_find_relpath_alloc(
     const char *path,
     const char **abs_prefix,
@@ -49,7 +57,8 @@ int __wasilibc_find_relpath_alloc(
     size_t *relative_buf_len,
     int can_realloc
 ) {
-    if (check_path(path) != 0)
+    const int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
 
     size_t len = strlen(path) + 1;
@@ -58,11 +67,8 @@ int __wasilibc_find_relpath_alloc(
             errno = ERANGE;
             return -1;
         }
-        // firebox #4SF: realloc(NULL,n) is spec-legal (== malloc(n), C99 7.20.3.4) but a strict
-        // allocator interposer (musl's flockfile-list regression test) rejects the NULL case, and
-        // this is the FIRST allocation on every path-based open (musl's raw sys_open never
-        // allocates here). Use malloc for the initial fill so the allocation profile matches what
-        // portable code, and Linux musl, expects.
+        // firebox#4SF: a strict allocator interposer (musl's flockfile-list test) rejects
+        // realloc(NULL, n), so the first fill is a malloc.
         char *tmp = *relative_buf ? realloc(*relative_buf, len) : malloc(len);
         if (tmp == NULL) {
             errno = ENOMEM;
@@ -73,7 +79,7 @@ int __wasilibc_find_relpath_alloc(
     }
     memcpy(*relative_buf, path, len);
     *abs_prefix = "";
-    return path[0] == '/' ? FBX_WIRE_ROOT_FD : FBX_WIRE_CWD_FD;
+    return dirfd;
 }
 
 // A program without the import getcwd2 (__wasixlibc_real.c) is one with a copy

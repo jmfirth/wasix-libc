@@ -1,12 +1,11 @@
 #include <errno.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <wasi/api.h>
 #include <wasi/api_firebox.h>
 #include <wasi/libc.h>
-#include <wasi/libc-find-relpath.h>
+#include <common/fbx_wire.h>
 
 // firebox#7VA: statfs(2)/fstatfs(2) report the filesystem that serves the
 // file, as the runtime measures it: the Linux magic number of the kind of
@@ -50,25 +49,11 @@ static int statfs_result(__wasi_errno_t error, struct statfs *buf,
 }
 
 int __fbx_statfs(const char *path, struct statfs *buf) {
-    if (path[0] == '\0') {
-        errno = ENOENT;
+    int dirfd = __wasilibc_path_dirfd(path);
+    if (dirfd == -1)
         return -1;
-    }
-    char *relative = NULL;
-    size_t relative_len = 0;
-    const char *abs;
-    int dirfd = __wasilibc_find_relpath_alloc(path, &abs, &relative,
-                                              &relative_len, 1);
-    // No preopen covers the path: it names nothing, as stat() reports.
-    if (dirfd == -1) {
-        free(relative);
-        errno = ENOENT;
-        return -1;
-    }
     uint64_t w[11];
-    __wasi_errno_t error =
-        __wasix_path_statfs(dirfd, relative, strlen(relative), w);
-    free(relative);
+    __wasi_errno_t error = __wasix_path_statfs(dirfd, path, strlen(path), w);
     return statfs_result(error, buf, w);
 }
 
