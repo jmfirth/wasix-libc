@@ -18,6 +18,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1408,6 +1409,28 @@ static int row_thrd_sleep(void)
 	return hit == -1 && left.tv_sec == 1 && wrong < -1;
 }
 
+/* scandir without a comparison function doesn't sort. */
+static int row_scandir_unsorted(const char *dir)
+{
+	char path[600];
+	snprintf(path, sizeof path, "%s/scandir", dir);
+	mkdir(path, 0755);
+	for (int i = 0; i < 3; i++) {
+		snprintf(path, sizeof path, "%s/scandir/%d", dir, i);
+		close(open(path, O_WRONLY | O_CREAT, 0644));
+	}
+	snprintf(path, sizeof path, "%s/scandir", dir);
+	struct dirent **list = 0;
+	int n = scandir(path, &list, 0, 0), seen = 0;
+	for (int i = 0; i < n; i++) {
+		if (list[i]->d_name[0] >= '0' && list[i]->d_name[0] < '3') seen |= 1 << (list[i]->d_name[0] - '0');
+		free(list[i]);
+	}
+	free(list);
+	snprintf(detail, sizeof detail, "%d entries, seen %#x", n, seen);
+	return n == 5 && seen == 7;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
@@ -1441,6 +1464,7 @@ int main(int argc, char **argv)
 	ROW("getaddrinfo_scope_name", row_scope_name_lookup());
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
+	ROW("scandir_unsorted", row_scandir_unsorted(dir));
 	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());
 	ROW("dlopen_now_global", row_dlopen_global(libdir));

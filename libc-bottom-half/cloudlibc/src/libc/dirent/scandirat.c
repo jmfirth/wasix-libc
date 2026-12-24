@@ -102,7 +102,8 @@ int __wasilibc_nocwd_scandirat(int dirfd, const char *dir, struct dirent ***name
     unsigned char d_type = __wasilibc_filetype_to_dt(entry.d_type);
     if (d_ino == 0) {
       if (fstatat(fd, dirent->d_name, &statbuf, AT_SYMLINK_NOFOLLOW) != 0) {
-        return -1;
+        free(dirent);
+        goto bad;
       }
 
       // Fill in the inode.
@@ -151,8 +152,9 @@ int __wasilibc_nocwd_scandirat(int dirfd, const char *dir, struct dirent ***name
   // Sort results and return them.
   free(buffer);
   close(fd);
-  (qsort)(dirents, dirents_used, sizeof(*dirents),
-          (int (*)(const void *, const void *))compar);
+  if (compar != NULL)
+    (qsort)(dirents, dirents_used, sizeof(*dirents),
+            (int (*)(const void *, const void *))compar);
   *namelist = dirents;
   return dirents_used;
 
