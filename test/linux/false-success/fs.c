@@ -1308,7 +1308,8 @@ static int row_getnameinfo_service(void)
 	return !r && !strcmp(name, "own-service") && !strcmp(udp, "4711") && !strcmp(number, "4711");
 }
 
-/* A name server that answers one question: 5.0.77.10.in-addr.arpa is own.test. */
+/* A name server that answers one question: 5.0.77.10.in-addr.arpa is own.test.
+ * A second one in the list can't be reached when there is no network. */
 static int row_getnameinfo_reverse(void)
 {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -1339,7 +1340,7 @@ static int row_getnameinfo_reverse(void)
 		}
 	}
 	close(fd);
-	struct saved *old = etc_replace("/etc/resolv.conf", "nameserver 127.0.0.1\n");
+	struct saved *old = etc_replace("/etc/resolv.conf", "nameserver 192.0.2.1\nnameserver 127.0.0.1\n");
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x0a4d0005)};
 	char name[256] = "", number[256] = "";
 	int r = getnameinfo((void *)&a, sizeof a, name, sizeof name, 0, 0, NI_NAMEREQD);
@@ -1349,6 +1350,43 @@ static int row_getnameinfo_reverse(void)
 	waitpid(server, 0, 0);
 	snprintf(detail, sizeof detail, "%d %s, numeric %d %s", r, name, r2, number);
 	return !r && !strcmp(name, "own.test") && !r2 && !strcmp(number, "10.77.0.5");
+}
+
+static double seconds(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static int reverse(char *name, int len)
+{
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x0a4d0005)};
+	return getnameinfo((void *)&a, sizeof a, name, len, 0, 0, NI_NAMEREQD);
+}
+
+/* A server that is there and says nothing: every try is sent, all the time is
+ * waited, whether or not another server can be reached. (musl waits as well, but
+ * then says there is no such name.) */
+static int row_dns_silent(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), got = 0;
+	struct sockaddr_in here = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr.s_addr = htonl(0x7f000001)};
+	if (bind(fd, (void *)&here, sizeof here)) {
+		snprintf(detail, sizeof detail, "bind 53: %s", strerror(errno));
+		close(fd);
+		return 0;
+	}
+	struct saved *old = etc_replace("/etc/resolv.conf", "nameserver 192.0.2.1\nnameserver 127.0.0.1\noptions timeout:2 attempts:2\n");
+	char name[256], packet[600];
+	double t = seconds();
+	int r = reverse(name, sizeof name);
+	t = seconds() - t;
+	while (recv(fd, packet, sizeof packet, 0) > 0) got++;
+	close(fd);
+	etc_restore(old);
+	snprintf(detail, sizeof detail, "%d after %.1f s, %d queries arrived", r, t, got);
+	return r == EAI_AGAIN && t > 1.8 && got == 2;
 }
 
 /* The scope of a link-local address is an interface's name, in both directions. */
@@ -1522,6 +1560,7 @@ int main(int argc, char **argv)
 	ROW("getservbyport", row_getservbyport());
 	ROW("getnameinfo_service", row_getnameinfo_service());
 	ROW("getnameinfo_reverse", row_getnameinfo_reverse());
+	ROW("dns_silent", row_dns_silent());
 	ROW("getnameinfo_scope_name", row_scope_name());
 	ROW("getaddrinfo_scope_name", row_scope_name_lookup());
 	ROW("getifaddrs_sa_family", row_getifaddrs());

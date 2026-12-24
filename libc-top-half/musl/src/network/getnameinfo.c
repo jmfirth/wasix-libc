@@ -129,6 +129,7 @@ int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl,
 	int af = sa->sa_family;
 	unsigned char *a;
 	unsigned scopeid;
+	int unanswered = 0;
 
 	switch (af) {
 	case AF_INET:
@@ -162,13 +163,18 @@ int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl,
 			query[3] = 0; /* don't need AD flag */
 			int rlen = __res_send(query, qlen, reply, sizeof reply);
 			buf[0] = 0;
+			unanswered = rlen <= 0;
 			if (rlen > 0) {
 				if (rlen > sizeof reply) rlen = sizeof reply;
 				__dns_parse(reply, rlen, dns_parse_callback, buf);
 			}
 		}
 		if (!*buf) {
-			if (flags & NI_NAMEREQD) return EAI_NONAME;
+			/* firebox#1C2: deliberately different from musl, which
+			 * says there is no such name when no server answered.
+			 * That can change, and getaddrinfo and glibc say so. */
+			if (flags & NI_NAMEREQD)
+				return unanswered ? EAI_AGAIN : EAI_NONAME;
 			inet_ntop(af, a, buf, sizeof buf);
 			if (scopeid) {
 				char *p = 0, tmp[IF_NAMESIZE+1];
