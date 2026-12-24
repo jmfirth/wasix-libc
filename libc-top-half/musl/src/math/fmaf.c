@@ -1,51 +1,12 @@
-/* origin: FreeBSD /usr/src/lib/msun/src/s_fmaf.c */
-/*-
- * Copyright (c) 2005-2011 David Schultz <das@FreeBSD.ORG>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice, this list of conditions and the following disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
- * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
- * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
- * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
- * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
- * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
- * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
- * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
- * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
- * SUCH DAMAGE.
- */
-
+#include <math.h>
 #include <fenv.h>
 #include "fbx_feraise.h"
-#include <math.h>
 #include <stdint.h>
 
-/*
- * Fused multiply-add: Compute x * y + z with a single rounding error.
- *
- * A double has more than twice as much precision than a float, so
- * direct double-precision arithmetic suffices, except where double
- * rounding occurs.
- */
 float fmaf(float x, float y, float z)
 {
-	#pragma STDC FENV_ACCESS ON
-	double xy, result;
-	union {double f; uint64_t i;} u;
-	int e;
-
 	/* firebox #RNS: raise FE_INVALID for the invalid ops that wasm's silent
-	   mul/add produce as a quiet nan — 0*inf (either order) and
+	   mul/add produce as a quiet nan: 0*inf (either order) and
 	   (+-inf)+(-+inf). A quiet-NaN operand alone does NOT raise INVALID. See
 	   fma.c for the true-infinity rationale. */
 	if ((x == 0 && isinf(y)) || (isinf(x) && y == 0)) {
@@ -56,70 +17,36 @@ float fmaf(float x, float y, float z)
 		FBX_FERAISE(FE_INVALID);
 	}
 
-	xy = (double)x * y;
-	result = xy + z;
-	u.f = result;
-	e = u.i>>52 & 0x7ff;
-	/* Common case: The double precision result is fine. */
-	if ((u.i & 0x1fffffff) != 0x10000000 || /* not a halfway case */
-		e == 0x7ff ||                   /* NaN */
-		(result - xy == z && result - z == xy) || /* exact */
-		fegetround() != FE_TONEAREST)       /* not round-to-nearest */
-	{
-		/*
-		underflow may not be raised correctly, example:
-		fmaf(0x1p-120f, 0x1p-120f, 0x1p-149f)
-		*/
-#if defined(FE_INEXACT) && defined(FE_UNDERFLOW)
-		/* firebox #RNS: the upstream path relies on the double add xy+z setting
-		   FE_INEXACT, but wasm's software fenv sets no flag for f64 add (and the
-		   add is frequently exact in double anyway, as in the example above), so
-		   it never fires. Detect the underflow directly: in the float-subnormal
-		   magnitude range the narrowing result->float is inexact iff
-		   (double)(float)result != result, and a tiny inexact result is a genuine
-		   UNDERFLOW|INEXACT. An exactly-representable float subnormal stays
-		   flagless. */
-		if (e < 0x3ff-126 && e >= 0x3ff-149) {
-			float fr = (float)result;
-			/* firebox #FPH (RC3): the narrowing check `(double)fr != result`
-			   only catches inexactness from result->float, and MISSES the case
-			   the comment above names — fmaf(0x1p-120,0x1p-120,0x1p-149):
-			   result=0x1p-149 is an EXACT float subnormal (narrowing is exact),
-			   but the DOUBLE ADD xy+z rounded away the tiny 0x1p-240 term. Also
-			   fire when the add was inexact, detected by musl's own Dekker
-			   error-free test (the negation of the `exact` clause on line 65):
-			   result==xy+z exactly iff (result-xy==z && result-z==xy). */
-			if ((double)fr != result || result - xy != z || result - z != xy)
-				FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
-		} else if (e < 0x3ff-149 && result != 0) {
-			/* firebox #9EB: below the smallest float subnormal (2^-149) a nonzero
-			   result narrows to +-0 (total flush) and wasm's f32.demote raises no
-			   software-fenv flag — a genuine total underflow. No value in
-			   (0, 2^-149) is a representable float, so any nonzero result here is
-			   inexact; the sign is already correct (result carries it and the
-			   narrowing preserves it), so only the flag is owed. Same class as the
-			   fma.c z==0 total-underflow path. */
-			FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
+	double xy = (double)x * y;
+	union {double r; uint64_t i;} u = {xy + z};
+	int e = u.i>>52 & 0x7ff;
+	/* firebox #RNS/#FPH/#9EB: upstream's additions and the narrowing set
+	   FE_UNDERFLOW and FE_INEXACT as they go; wasm's set no flag. A result
+	   below the normal floats is owed both if the narrowing loses something
+	   (all of it, below 2^-149) or the addition did: r==xy+z exactly iff
+	   r-xy==z and r-z==xy. */
+	if (e < 0x3ff-126 && u.r != 0 &&
+	    ((double)(float)u.r != u.r || u.r - xy != z || u.r - z != xy))
+		FBX_FERAISE(FE_UNDERFLOW | FE_INEXACT);
+	/* covers |r| > 0x1p-126 halfway cases (may round incorrectly) */
+	int halfway = (u.i & 0x1fffffff) == 0x10000000;
+	/* covers tiny inexact (may miss uflow) and tiny halfway cases */
+	int tiny = e <= 0x3ff-126 && e >= 0x3ff-149;
+	if (!halfway && !tiny)
+		/* common case, optimization only */
+		return (float)u.r;
+	if (e != 0x7ff) {
+		/* r+t == x*y+z exactly in nearest rounding, otherwise
+		 * rounding does not affect t!=0, t<0 and inexact flag. */
+		int s = u.i >> 63;
+		double t = s == (xy < z) ? xy - u.r + z : z - u.r + xy;
+		if (t) {
+			/* adjust r toward r+t if r%2==0 (round to odd).
+			 * may be needed if r is halfway or exact float,
+			 * wrong if r becomes halfway or exact float. */
+			u.i -= s ^ (t<0);
+			u.i |= 1;
 		}
-#endif
-		z = result;
-		return z;
 	}
-
-	/*
-	 * If result is inexact, and exactly halfway between two float values,
-	 * we need to adjust the low-order bit in the direction of the error.
-	 */
-	double err;
-	int neg = u.i >> 63;
-	if (neg == (z > xy))
-		err = xy - result + z;
-	else
-		err = z - result + xy;
-	if (neg == (err < 0))
-		u.i++;
-	else
-		u.i--;
-	z = u.f;
-	return z;
+	return (float)u.r;
 }
