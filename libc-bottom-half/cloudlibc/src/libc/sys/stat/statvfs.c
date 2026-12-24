@@ -73,6 +73,10 @@ int __fbx_statfs(const char *path, struct statfs *buf) {
 }
 
 int __fbx_fstatfs(int fd, struct statfs *buf) {
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
     uint64_t w[11];
     __wasi_errno_t error = __wasix_path_statfs(fd, "", 0, w);
     return statfs_result(error, buf, w);

@@ -5,6 +5,8 @@
 #include "lock.h"
 #include <wasi/libc.h>
 
+// firebox#DSG: nothing in this libc reads or writes this any more (chdir.c).
+// The name and its lock stay for the programs that import them.
 char *__wasilibc_cwd = "/";
 
 #ifdef _REENTRANT
@@ -92,32 +94,8 @@ char *getcwd(char *buf, size_t size)
 }
 #endif
 
+// Exported by earlier builds, where it read the libc's copy of the cwd.
 char *getcwd_legacy(char *buf, size_t size)
 {
-    /* A NULL buffer is allocated outside the lock, for the length last seen. */
-    char *own = NULL;
-    if (!buf) size = 0;
-    __wasilibc_cwd_lock();
-    size_t need = strlen(__wasilibc_cwd) + 1;
-    while (!buf && size < need) {
-        __wasilibc_cwd_unlock();
-        free(own);
-        size = need;
-        own = malloc(size);
-        if (!own) {
-            errno = ENOMEM;
-            return NULL;
-        }
-        __wasilibc_cwd_lock();
-        need = strlen(__wasilibc_cwd) + 1;
-    }
-    char *dst = buf ? buf : own;
-    if (size >= need)
-        memcpy(dst, __wasilibc_cwd, need);
-    __wasilibc_cwd_unlock();
-    if (size < need) {
-        errno = ERANGE;
-        return NULL;
-    }
-    return dst;
+    return getcwd(buf, size);
 }

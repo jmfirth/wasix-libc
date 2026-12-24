@@ -167,11 +167,11 @@ int __fbx_wire_eventfdflags_to(int flags, __wasi_eventfdflags_t *out)
 }
 
 /* ---- raw numbers ---------------------------------------------------------- */
-/* The host's one AT_FDCWD literal (path_mknod.rs) is -2. */
-#define FBX_WIRE_AT_FDCWD (-2)
+/* A negative number other than AT_FDCWD is no directory, and must not reach
+ * the host as one of its own two values. */
 int __fbx_wire_dirfd_to(int fd)
 {
-	return fd == AT_FDCWD ? FBX_WIRE_AT_FDCWD : fd;
+	return fd == AT_FDCWD ? FBX_WIRE_CWD_FD : fd < 0 ? -1 : fd;
 }
 
 /* ---- errno ---------------------------------------------------------------- */

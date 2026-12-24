@@ -280,16 +280,7 @@ mode_t umask(mode_t mode) {
 }
 
 int chmod(const char *path, mode_t mode) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    return fchmodat(dirfd, relative_path, mode, 0);
+    return fchmodat(AT_FDCWD, path, mode, 0);
 }
 
 int fchmod(int fd, mode_t mode) {
@@ -336,12 +327,8 @@ int fchmodat(int fd, const char *path, mode_t mode, int flag) {
         return -1;
     }
 #endif
-    // For AT_FDCWD and absolute paths, resolve through the preopen map
-    // to obtain a real dirfd + relative path, mirroring how `chmod()` and
-    // other *at()-family wrappers in this file work. WASIX has no kernel
-    // CWD; every path must land on a preopen, so forwarding AT_FDCWD or
-    // a bare absolute path directly to the WASIX import would return
-    // EBADF (AT_FDCWD is -100, not a valid WASIX fd).
+    // AT_FDCWD and an absolute path have their own directory argument (chdir.c);
+    // no other negative number is one.
     int effective_fd = fd;
     const char *effective_path = path;
     if (fd == AT_FDCWD || (path != NULL && path[0] == '/')) {
@@ -353,6 +340,9 @@ int fchmodat(int fd, const char *path, mode_t mode, int flag) {
         }
         effective_fd = dirfd;
         effective_path = relative_path;
+    } else if (fd < 0) {
+        errno = path[0] == '\0' ? ENOENT : EBADF;
+        return -1;
     }
     size_t path_len = strlen(effective_path);
     __wasi_errno_t error = (flag & AT_SYMLINK_NOFOLLOW)
@@ -366,16 +356,7 @@ int fchmodat(int fd, const char *path, mode_t mode, int flag) {
 }
 
 int lchmod(const char *path, mode_t mode) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    return fchmodat(dirfd, relative_path, mode, AT_SYMLINK_NOFOLLOW);
+    return fchmodat(AT_FDCWD, path, mode, AT_SYMLINK_NOFOLLOW);
 }
 
 // firebox#2E2 — the chown(2) family. These REPLACE the musl upstream
@@ -387,16 +368,7 @@ int lchmod(const char *path, mode_t mode) {
 // in the runtime. A `(uid_t)-1` / `(gid_t)-1` marshals as 0xFFFFFFFF and the
 // host decodes it to the "leave this field unchanged" sentinel.
 int chown(const char *path, uid_t owner, gid_t group) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    return fchownat(dirfd, relative_path, owner, group, 0);
+    return fchownat(AT_FDCWD, path, owner, group, 0);
 }
 
 int fchown(int fd, uid_t owner, gid_t group) {
@@ -444,9 +416,8 @@ int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flag) {
         return -1;
     }
 #endif
-    // For AT_FDCWD and absolute paths, resolve through the preopen map to obtain
-    // a real dirfd + relative path (WASIX has no kernel CWD), exactly as
-    // fchmodat() does.
+    // AT_FDCWD and an absolute path have their own directory argument (chdir.c);
+    // no other negative number is one.
     int effective_fd = fd;
     const char *effective_path = path;
     if (fd == AT_FDCWD || (path != NULL && path[0] == '/')) {
@@ -458,6 +429,9 @@ int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flag) {
         }
         effective_fd = dirfd;
         effective_path = relative_path;
+    } else if (fd < 0) {
+        errno = path[0] == '\0' ? ENOENT : EBADF;
+        return -1;
     }
     size_t path_len = strlen(effective_path);
     __wasi_errno_t error = (flag & AT_SYMLINK_NOFOLLOW)
@@ -471,16 +445,7 @@ int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flag) {
 }
 
 int lchown(const char *path, uid_t owner, gid_t group) {
-    char *relative_path;
-    int dirfd = find_relpath(path, &relative_path);
-
-    // If we can't find a preopen for it, fail as if we can't find the path.
-    if (dirfd == -1) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    return fchownat(dirfd, relative_path, owner, group, AT_SYMLINK_NOFOLLOW);
+    return fchownat(AT_FDCWD, path, owner, group, AT_SYMLINK_NOFOLLOW);
 }
 
 DIR *opendir(const char *dirname) {

@@ -31,13 +31,12 @@ pid_t vfork(void) {
 // Linux's vfork child borrows the parent's memory and nothing else: its cwd,
 // signal dispositions and rlimits are its own copies (clone(CLONE_VM|
 // CLONE_VFORK), no CLONE_FS, no CLONE_SIGHAND). The host keeps a separate
-// process for the child, but three pieces of per-process state live in libc
+// process for the child, but two pieces of per-process state live in libc
 // memory here, which the child shares, so whatever the child changed in them
-// before exec or _exit used to become the parent's: the cwd mirror (chdir.c),
-// the signal dispositions (signal/sigaction.c) and the rlimit table
-// (misc/setrlimit.c). MEASURED in both families: after a child's chdir, the
-// parent's relative pathnames resolved in the child's directory; after a
-// child's signal(SIGPIPE, SIG_DFL), the parent's SIG_IGN was gone.
+// before exec or _exit used to become the parent's: the signal dispositions
+// (signal/sigaction.c) and the rlimit table (misc/setrlimit.c). MEASURED in
+// both families: after a child's signal(SIGPIPE, SIG_DFL), the parent's SIG_IGN
+// was gone. The cwd needs nothing: only the host has it (chdir.c).
 //
 // Each owner keeps its state copy-on-write for the vforking thread: the
 // bracket below opens it in the child, as the child's first instructions on
@@ -50,8 +49,8 @@ pid_t vfork(void) {
 // (__vfork_restore), which calls __vfork_internal again with a nonzero setjmp
 // result.
 //
-// The owners are weak: a static link without chdir() or setrlimit() has no
-// cwd mirror or rlimit table to protect. sigaction.o is in every link.
+// The rlimit owner is weak: a static link without setrlimit() has no rlimit
+// table to protect. sigaction.o is in every link.
 //
 // The record is one heap block, allocated and filled in the parent before the
 // host is asked. A vfork that cannot get it fails ENOMEM, which vfork(2)
@@ -96,7 +95,6 @@ hidden size_t __fbx_rlimit_vfork_size(void) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_prepare(void *) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_enter(void *) __attribute__((__weak__));
 hidden void __fbx_rlimit_vfork_close(void *) __attribute__((__weak__));
-__attribute__((__visibility__("hidden"))) void __wasilibc_cwd_vfork_end(void) __attribute__((__weak__));
 
 #define FBX_VFORK_ALIGN(n) (((n) + 15) & ~(size_t)15)
 
@@ -145,8 +143,6 @@ static void fbx_vfork_close(void *open, int resume) {
   if (__fbx_rlimit_vfork_close)
     __fbx_rlimit_vfork_close((unsigned char *)open +
                            FBX_VFORK_ALIGN(__fbx_sig_vfork_size()));
-  if (__wasilibc_cwd_vfork_end)
-    __wasilibc_cwd_vfork_end();
   __fbx_sig_vfork_close(open, resume);
   free(open);
 }
@@ -213,8 +209,8 @@ hidden int __fbx_fork_nproc_refused(void);
 //
 // So none of that runs. What is left is what Linux's vfork does: admission
 // (RLIMIT_NPROC, as copy_process checks it for vfork too) and the bracket.
-// The child's own per-process state that lives in memory (cwd mirror,
-// dispositions, mask, rlimits, pending set) is the bracket's above. The
+// The child's own per-process state that lives in memory (dispositions,
+// mask, rlimits, pending set) is the bracket's above. The
 // child's errno and its writes to ordinary memory are the parent's, as on
 // Linux.
 //

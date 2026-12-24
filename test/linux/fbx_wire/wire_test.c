@@ -62,6 +62,10 @@ void _start(void)
 
 	CHECK(__fbx_wire_dirfd_to(AT_FDCWD) == -2);
 	CHECK(__fbx_wire_dirfd_to(5) == 5);
+	/* No negative number of the program's is one of the host's (firebox#DSG). */
+	CHECK(__fbx_wire_dirfd_to(-1) == -1);
+	CHECK(__fbx_wire_dirfd_to(-2) == -1);
+	CHECK(__fbx_wire_dirfd_to(-3) == -1);
 
 	__wasi_clockid_t ck;
 	CHECK(__fbx_wire_clockid_extra(CLOCK_MONOTONIC_RAW, &ck) == 1 && ck == __WASI_CLOCKID_MONOTONIC);

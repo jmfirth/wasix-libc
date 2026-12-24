@@ -19,6 +19,14 @@
 #ifndef COMMON_FBX_WIRE_H
 #define COMMON_FBX_WIRE_H
 
+// firebox#DSG -- the two directory arguments of a path import that are no
+// descriptor, in both families: the process's current directory, and the root
+// of its file system (for an absolute name). The host keeps the current
+// directory as an object, as Linux does, so a name goes to it as the program
+// wrote it. Host: lib/wasix/src/fs/cwd.rs in the wasmer fork.
+#define FBX_WIRE_CWD_FD (-2)
+#define FBX_WIRE_ROOT_FD (-3)
+
 #ifdef __linux__
 
 // L4a: the linux family reaches the imports only through its internal header.
@@ -62,7 +70,11 @@ static inline int __fbx_wire_sdflags_to(int how, __wasi_sdflags_t *out) {
 static inline __wasi_dl_flags_t __fbx_wire_dlflags_to(int mode) {
   return (__wasi_dl_flags_t)mode;
 }
-static inline int __fbx_wire_dirfd_to(int fd) { return fd; }
+// The legacy AT_FDCWD is the wire value. No other negative number is a
+// directory, FBX_WIRE_ROOT_FD included.
+static inline int __fbx_wire_dirfd_to(int fd) {
+  return fd == FBX_WIRE_CWD_FD || fd >= 0 ? fd : -1;
+}
 
 #endif
 

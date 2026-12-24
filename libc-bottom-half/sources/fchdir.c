@@ -30,23 +30,12 @@
  * this false failure for a narrower one (EACCES under an unreadable ancestor),
  * which is the same defect class. The host knows the answer without asking any
  * directory's permission bits, so the host is where the answer comes from.
- *
- * THE CWD MIRROR. wasi-libc resolves relative paths in USERSPACE against
- * `__wasilibc_cwd` (see chdir.c), so moving the runtime's cwd is only half the
- * operation — the mirror has to follow or every subsequent relative path
- * resolves against a stale directory. `chdir()` keeps them in step by having a
- * path to hand to chdir_legacy. fchdir has no path, so it re-reads the
- * authoritative answer with __wasilibc_resync_cwd() (chdir.c) instead of
- * inventing a second cwd model.
  */
 
 #include <errno.h>
 #include <unistd.h>
 #include <wasi/api_firebox.h>
 #include <wasi/libc.h>
-
-/* Defined in chdir.c, which owns the __wasilibc_cwd mirror and its lock. */
-int __wasilibc_resync_cwd(void);
 
 int fchdir(int fd)
 {
@@ -60,15 +49,5 @@ int fchdir(int fd)
         errno = __wasilibc_errno_from_wasi(error);
         return -1;
     }
-
-    /* The cwd HAS moved: POSIX says this call succeeded, and it did. A failed
-     * mirror refresh must therefore not be reported as a failed fchdir — that
-     * would be the false-failure shape this file exists to remove. Resync
-     * leaves the mirror marked UNSYNCED on failure, so the next relative-path
-     * resolution re-reads it rather than trusting a stale value, and errno is
-     * restored so a successful call never leaves a surprise behind. */
-    int saved_errno = errno;
-    (void)__wasilibc_resync_cwd();
-    errno = saved_errno;
     return 0;
 }

@@ -79,12 +79,19 @@ static int openat_impl(int fd, const char *path, int oflag, int has_mode,
       return -1;
   }
 
-  // Ensure that we can actually obtain the minimal rights needed.
-  __wasi_fdstat_t fsb_cur;
-  __wasi_errno_t error = __wasi_fd_fdstat_get(fd, &fsb_cur);
-  if (error != 0) {
-    errno = __wasilibc_errno_from_wasi(error);
-    return -1;
+  // Ensure that we can actually obtain the minimal rights needed. The current
+  // directory and the root (common/fbx_wire.h) are no descriptors: they have
+  // every right, and there is nothing to ask.
+  __wasi_errno_t error;
+  __wasi_rights_t inheriting = ~(__wasi_rights_t)0;
+  if (fd >= 0) {
+    __wasi_fdstat_t fsb_cur;
+    error = __wasi_fd_fdstat_get(fd, &fsb_cur);
+    if (error != 0) {
+      errno = __wasilibc_errno_from_wasi(error);
+      return -1;
+    }
+    inheriting = fsb_cur.fs_rights_inheriting;
   }
 
   // Path lookup properties.
@@ -95,8 +102,8 @@ static int openat_impl(int fd, const char *path, int oflag, int has_mode,
   // Open file with appropriate rights.
   __wasi_fdflags_t fs_flags = __wasilibc_fdflags_to_wasi(oflag);
   __wasi_fdflagsext_t fd_flags = __wasilibc_fdflagsext_to_wasi(oflag);
-  __wasi_rights_t fs_rights_base = max & fsb_cur.fs_rights_inheriting;
-  __wasi_rights_t fs_rights_inheriting = fsb_cur.fs_rights_inheriting;
+  __wasi_rights_t fs_rights_base = max & inheriting;
+  __wasi_rights_t fs_rights_inheriting = inheriting;
   __wasi_fd_t newfd;
   // firebox#TWX — POSIX XSH 2.9.5 cancellation point. Observe an
   // already-pending cancel BEFORE parking in the host await.

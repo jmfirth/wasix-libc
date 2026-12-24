@@ -6,24 +6,20 @@ extern "C" {
 #endif
 
 /**
- * Look up the given `path`, relative to the cwd, in the preopened directory
- * map. If a suitable entry is found, then the file descriptor for that entry
- * is returned. Additionally the absolute path of the directory's file
- * descriptor is returned in `abs_prefix` and the relative portion that needs
- * to be opened is stored in `*relative_path`.
+ * The directory argument with which a path import looks up `path`, and the name
+ * to pass with it, which is stored in `*relative_path`.
+ *
+ * In WASIX the host has the current directory and the root, so the name is
+ * `path` unchanged, `*abs_prefix` is the empty string, and the result is not a
+ * file descriptor: only a path import takes it.
  *
  * The `relative_path` argument must be a pointer to a buffer valid  for
- * `relative_path_len` bytes, and this may be used as storage for the relative
- * portion of the path being returned through `*relative_path`.
- *
- * See documentation on `__wasilibc_find_abspath` for more info about what the
- * paths look like.
+ * `relative_path_len` bytes.
  *
  * Returns -1 on failure. Errno is set to either:
  *
- *  * ENOMEM - failed to allocate memory for internal routines.
- *  * ENOENT - the `path` could not be found relative to any preopened dir.
- *  * ERANGE - the `relative_path` buffer is too small to hold the relative path.
+ *  * ENOENT - `path` is empty.
+ *  * ERANGE - the `relative_path` buffer is too small to hold the path.
  */
 int __wasilibc_find_relpath(const char *path,
                             const char **__restrict__ abs_prefix,
@@ -55,16 +51,7 @@ int __wasilibc_find_abspath(const char *abspath,
 /**
  * Same as `__wasilibc_find_relpath`, except that this function will interpret
  * `relative` as a malloc'd buffer that will be `realloc`'d to the appropriate
- * size to contain the relative path.
- *
- * This used to be a weak function for WASI, but since WASIX has a host-side
- * CWD that can be set, we always need this. The rest of this comment block is
- * the documentation for the original weak WASI version of it.
- * 
- * Note that this is a weak symbol and if it's not defined you can use
- * `__wasilibc_find_relpath`. The weak-nature of this symbols means that if it's
- * not otherwise included in the compilation then `chdir` wasn't used an there's
- * no need for this symbol.
+ * size to contain the path (ENOMEM if that fails).
  *
  * See documentation on `__wasilibc_find_relpath` for more information.
  */

@@ -117,7 +117,9 @@ __wasi_errno_t __wasi_tty_set(
 
 int32_t __imported_wasix_64v1_getcwd(int64_t arg0, int64_t arg1) __attribute__((
     __import_module__("wasix_64v1"),
-    __import_name__("getcwd")
+    // firebox#DSG: the import tells the runtime that this libc says itself which
+    // names are relative (libc-find-relpath.h).
+    __import_name__("getcwd2")
 ));
 
 __wasi_errno_t __wasi_getcwd(
@@ -1645,7 +1647,9 @@ __wasi_errno_t __wasi_tty_set(
 
 int32_t __imported_wasix_32v1_getcwd(int32_t arg0, int32_t arg1) __attribute__((
     __import_module__("wasix_32v1"),
-    __import_name__("getcwd")
+    // firebox#DSG: the import tells the runtime that this libc says itself which
+    // names are relative (libc-find-relpath.h).
+    __import_name__("getcwd2")
 ));
 
 __wasi_errno_t __wasi_getcwd(

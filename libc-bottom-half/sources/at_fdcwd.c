@@ -1,11 +1,12 @@
 // Handle AT_FDCWD and absolute paths for the *at functions.
 //
 // In the case of an AT_FDCWD file descriptor or an absolute path, call the
-// corresponding non-`at` function. This will send it through the libpreopen
-// wrappers to convert the path into a directory file descriptor and relative
-// path before translating it into the corresponding `__wasilibc_nocwd_*at`
-// function, which then calls the appropriate WASI function.
+// corresponding non-`at` function. This will give it the host's directory
+// argument for the current directory or the root (chdir.c) before translating it
+// into the corresponding `__wasilibc_nocwd_*at` function, which then calls the
+// appropriate WASI function.
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -16,7 +17,6 @@
 #include <wasi/libc.h>
 #include <wasi/libc-nocwd.h>
 #ifdef __linux__
-#include <errno.h>
 
 // firebox#R4G — Linux's pathname rules for the *at() family, which the
 // WASI-shaped bodies below do not carry by themselves:
@@ -42,6 +42,13 @@
 #define FBX_PATH_FAULT(p) do { } while (0)
 #endif
 
+// firebox#DSG: a negative number that is not AT_FDCWD is no descriptor (EBADF;
+// Linux looks at an empty pathname first). It stops here, because the host has
+// two negative directory arguments of its own (common/fbx_wire.h).
+#define FBX_DIRFD(fd, p) do { \
+    if ((fd) < 0) { errno = (p)[0] == '\0' ? ENOENT : EBADF; return -1; } \
+} while (0)
+
 int openat(int dirfd, const char *pathname, int flags, ...) {
     // firebox#HXN: capture and thread the create mode (WASI's openat is
     // nomode). For AT_FDCWD / absolute paths, forward through open(), which
@@ -61,6 +68,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         return open(pathname, flags, mode);
     }
 
+    FBX_DIRFD(dirfd, pathname);
     return __wasilibc_nocwd_openat_mode(dirfd, pathname, flags, mode);
 }
 
@@ -71,6 +79,7 @@ int symlinkat(const char *target, int dirfd, const char *linkpath) {
         return symlink(target, linkpath);
     }
 
+    FBX_DIRFD(dirfd, linkpath);
     return __wasilibc_nocwd_symlinkat(target, dirfd, linkpath);
 }
 
@@ -80,6 +89,7 @@ ssize_t readlinkat(int dirfd, const char *__restrict pathname, char *__restrict 
         return readlink(pathname, buf, bufsiz);
     }
 
+    FBX_DIRFD(dirfd, pathname);
     return __wasilibc_nocwd_readlinkat(dirfd, pathname, buf, bufsiz);
 }
 
@@ -90,6 +100,7 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
     }
 
     // firebox#HXN: honor the create mode on the relative-dirfd path too.
+    FBX_DIRFD(dirfd, pathname);
     return __wasilibc_nocwd_mkdirat_mode(dirfd, pathname, mode);
 }
 
@@ -98,6 +109,10 @@ DIR *opendirat(int dirfd, const char *path) {
         return opendir(path);
     }
 
+    if (dirfd < 0) {
+        errno = path[0] == '\0' ? ENOENT : EBADF;
+        return NULL;
+    }
     return __wasilibc_nocwd_opendirat(dirfd, path);
 }
 
@@ -108,6 +123,7 @@ int scandirat(int dirfd, const char *dirp, struct dirent ***namelist,
         return scandir(dirp, namelist, filter, compar);
     }
 
+    FBX_DIRFD(dirfd, dirp);
     return __wasilibc_nocwd_scandirat(dirfd, dirp, namelist, filter, compar);
 }
 
@@ -147,6 +163,7 @@ int faccessat(int dirfd, const char *pathname, int mode, int flags) {
         return __wasilibc_access(pathname, mode, flags);
     }
 
+    FBX_DIRFD(dirfd, pathname);
     return __wasilibc_nocwd_faccessat(dirfd, pathname, mode, flags);
 }
 
@@ -177,6 +194,7 @@ int fstatat(int dirfd, const char *__restrict pathname, struct stat *__restrict 
         return __wasilibc_stat(pathname, statbuf, flags);
     }
 
+    FBX_DIRFD(dirfd, pathname);
     return __wasilibc_nocwd_fstatat(dirfd, pathname, statbuf, flags);
 }
 
@@ -230,6 +248,7 @@ int utimensat(int dirfd, const char *pathname, const struct timespec times[2], i
         return __wasilibc_utimens(pathname, times, flags);
     }
 
+    FBX_DIRFD(dirfd, pathname);
     return __wasilibc_nocwd_utimensat(dirfd, pathname, times, flags);
 }
 
@@ -241,12 +260,16 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
         return __wasilibc_link(oldpath, newpath, flags);
     }
     if (olddirfd == AT_FDCWD || oldpath[0] == '/') {
+        FBX_DIRFD(newdirfd, newpath);
         return __wasilibc_link_newat(oldpath, newdirfd, newpath, flags);
     }
     if (newdirfd == AT_FDCWD || newpath[0] == '/') {
+        FBX_DIRFD(olddirfd, oldpath);
         return __wasilibc_link_oldat(olddirfd, oldpath, newpath, flags);
     }
 
+    FBX_DIRFD(olddirfd, oldpath);
+    FBX_DIRFD(newdirfd, newpath);
     return __wasilibc_nocwd_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
@@ -258,12 +281,16 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
         return rename(oldpath, newpath);
     }
     if (olddirfd == AT_FDCWD || oldpath[0] == '/') {
+        FBX_DIRFD(newdirfd, newpath);
         return __wasilibc_rename_newat(oldpath, newdirfd, newpath);
     }
     if (newdirfd == AT_FDCWD || newpath[0] == '/') {
+        FBX_DIRFD(olddirfd, oldpath);
         return __wasilibc_rename_oldat(olddirfd, oldpath, newpath);
     }
 
+    FBX_DIRFD(olddirfd, oldpath);
+    FBX_DIRFD(newdirfd, newpath);
     return __wasilibc_nocwd_renameat(olddirfd, oldpath, newdirfd, newpath);
 }
 
@@ -273,6 +300,7 @@ int __wasilibc_unlinkat(int dirfd, const char *path) {
         return unlink(path);
     }
 
+    FBX_DIRFD(dirfd, path);
     return __wasilibc_nocwd___wasilibc_unlinkat(dirfd, path);
 }
 
@@ -282,5 +310,6 @@ int __wasilibc_rmdirat(int dirfd, const char *path) {
         return rmdir(path);
     }
 
+    FBX_DIRFD(dirfd, path);
     return __wasilibc_nocwd___wasilibc_rmdirat(dirfd, path);
 }
