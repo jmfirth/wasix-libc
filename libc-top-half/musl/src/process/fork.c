@@ -13,6 +13,7 @@ static volatile int *const dummy_lockptr = 0;
 #ifdef __wasilibc_unmodified_upstream
 weak_alias(dummy_lockptr, __at_quick_exit_lockptr);
 weak_alias(dummy_lockptr, __atexit_lockptr);
+weak_alias(dummy_lockptr, __gettext_lockptr);
 weak_alias(dummy_lockptr, __locale_lockptr);
 weak_alias(dummy_lockptr, __random_lockptr);
 weak_alias(dummy_lockptr, __sem_open_lockptr);
@@ -22,7 +23,6 @@ weak_alias(dummy_lockptr, __timezone_lockptr);
 
 weak_alias(dummy_lockptr, __vmlock_lockptr);
 #else
-extern volatile int *const __gettext_lockptr;
 extern hidden volatile int *const __services_lockptr;
 weak_alias(dummy_lockptr, __services_lockptr);
 weak_alias(dummy_lockptr, __bump_lockptr);

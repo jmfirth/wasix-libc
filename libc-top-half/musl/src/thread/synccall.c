@@ -1,5 +1,5 @@
 #include "pthread_impl.h"
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // ids, groups and limits belong to the process here, not to each thread
 #include <semaphore.h>
 #include <string.h>
 

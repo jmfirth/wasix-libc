@@ -1,4 +1,4 @@
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // ours is __wasilibc_start_main.c
 #include <elf.h>
 #endif
 #include <poll.h>

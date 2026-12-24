@@ -4,7 +4,7 @@
 #include <features.h>
 #include <errno.h>
 
-#ifdef __wasilibc_unmodified_upstream
+#ifdef __wasilibc_unmodified_upstream // no raw system calls
 #include <sys/syscall.h>
 #include "syscall_arch.h"
 
