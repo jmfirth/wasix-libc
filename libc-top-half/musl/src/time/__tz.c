@@ -252,10 +252,15 @@ static void do_tzset()
 			const unsigned char *p;
 			__tzname[0] = __tzname[1] = 0;
 			__daylight = __timezone = dst_off = 0;
-			for (p=types; p<abbrevs; p+=6) {
-				/* firebox#1C2: signed, as everywhere else in this
-				 * file. musl 7813e911 negates the unsigned value,
-				 * and with a 64-bit long +1h became -4294963696. */
+			/* firebox#1C2: the types in use last, by going back
+			 * from the last change; then those no change uses.
+			 * musl 7813e911 takes the first of each kind, which
+			 * is often local mean time. Signed, as everywhere
+			 * else in this file: it negates the unsigned value,
+			 * and with a 64-bit long +1h became -4294963696. */
+			size_t n = types-index, all = n + (abbrevs-types)/6;
+			for (i=0; i<all; i++) {
+				p = types + 6*(i<n ? index[n-1-i] : i-n);
 				if (!p[4] && !__tzname[0]) {
 					__tzname[0] = (char *)abbrevs + p[5];
 					__timezone = -(int32_t)zi_read32(p);
@@ -331,7 +336,9 @@ static size_t scan_trans(long long t, int local, size_t *alt)
 	/* First and last entry are special. First means to use lowest-index
 	 * non-DST type. Last means to apply POSIX-style rule if available. */
 	n = (index-trans)>>scale;
-	if (a == n-1) return -1;
+	/* firebox#1C2: without a rule the last change holds. musl 7813e911
+	 * goes on to the rules, which are empty, and answers summer time. */
+	if (a == n-1 && zi[map_size-1] == '\n') return -1;
 	if (a == 0) {
 		x = zi_read32(trans);
 		if (scale == 3) x = x<<32 | zi_read32(trans + 4);

@@ -1431,6 +1431,37 @@ static int row_scandir_unsorted(const char *dir)
 	return n == 5 && seen == 7;
 }
 
+/* A zone file of version 1 has no rule for the time after its last change:
+ * the last change holds.
+ * Linux passes; musl itself (Alpine, 7813e911) does not. */
+static int row_tz_version_1(const char *dir)
+{
+	static const unsigned char zone[] = "TZif\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+		"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\2\0\0\0\3\0\0\0\14"
+		"\5\365\341\0\6\216\167\200" "\1\2"
+		"\0\0\7\320\0\0" "\0\0\34\40\1\4" "\0\0\16\20\0\10" "LMT\0OWS\0OWN";
+	static const time_t times[] = {90000000, 105000000, 120000000};
+	char path[600], got[3][40];
+	snprintf(path, sizeof path, ":%s/zone1", dir);
+	etc_write(path + 1, (const char *)zone, sizeof zone);
+	const char *old = getenv("TZ");
+	char *keep = old ? strdup(old) : 0;
+	setenv("TZ", path, 1);
+	tzset();
+	int globals = timezone == -3600 && !strcmp(tzname[0], "OWN") && !strcmp(tzname[1], "OWS");
+	for (int i = 0; i < 3; i++) {
+		struct tm tm;
+		localtime_r(&times[i], &tm);
+		strftime(got[i], sizeof got[i], tm.tm_isdst ? "%z %Z summer" : "%z %Z", &tm);
+	}
+	snprintf(detail, sizeof detail, "%s, %s, %s; timezone %ld, tzname %s %s", got[0], got[1], got[2], timezone, tzname[0], tzname[1]);
+	if (keep) setenv("TZ", keep, 1);
+	else unsetenv("TZ");
+	tzset();
+	free(keep);
+	return globals && !strcmp(got[0], "+0033 LMT") && !strcmp(got[1], "+0200 OWS summer") && !strcmp(got[2], "+0100 OWN");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "--vfork-child")) return 9;
@@ -1467,6 +1498,7 @@ int main(int argc, char **argv)
 	ROW("scandir_unsorted", row_scandir_unsorted(dir));
 	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());
+	ROW("tz_version_1", row_tz_version_1(dir));
 	ROW("dlopen_now_global", row_dlopen_global(libdir));
 	/* #7BW: the host ignores RTLD_NOLOAD/NODELETE; libc sends the wire bit. */
 	XROW("dlopen_noload", "#7BW", row_dlopen_noload(libdir));
