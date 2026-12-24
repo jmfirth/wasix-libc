@@ -1037,12 +1037,9 @@ int __fbx_rtsigq_count(int sig) {
 		for (int i = 0; i < vp->rt_count; i++) n += vp->rt[i].sig == sig;
 		return n;
 	}
-	struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
-	int c;
-	LOCK(q->lock);
-	c = q->count;
-	UNLOCK(q->lock);
-	return c;
+	/* One aligned word, so no lock: fork(), waitpid() and every drain ask this
+	 * for all realtime signals. */
+	return __atomic_load_n(&__fbx_rtsigq[sig - __FBX_RTSIG_MIN].count, __ATOMIC_ACQUIRE);
 }
 
 
