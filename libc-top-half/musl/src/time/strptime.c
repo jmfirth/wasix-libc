@@ -226,6 +226,7 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			}
 			if (neg) tm->__tm_gmtoff = -tm->__tm_gmtoff;
 			break;
+#ifdef __linux__ // the older family has no tzname
 		case 'Z':
 			if (!strncmp(s, tzname[0], len = strlen(tzname[0]))) {
 				tm->tm_isdst = 0;
@@ -238,6 +239,7 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 				while ((*s|32)-'a' <= 'z'-'a') s++;
 			}
 			break;
+#endif
 		case '%':
 			if (*s++ != '%') return 0;
 			break;
