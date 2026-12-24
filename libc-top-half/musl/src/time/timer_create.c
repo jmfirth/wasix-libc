@@ -383,13 +383,16 @@ static int fbx_overrun_at(const struct fbx_timer *t, const struct timespec *now,
  * arithmetic (no host call, so no signal can be dispatched inside it), which
  * is what lets a g_lock holder wait it out (fbx_quiesce). */
 #define FBX_CLAIMING (FBX_SENT + 16)
-static int fbx_consume_as(struct fbx_timer *t, const struct timespec *now, int dequeued)
+static int fbx_dequeued(const struct fbx_timer *t, int handled);
+static int fbx_consume_as(struct fbx_timer *t, const struct timespec *now, int handled)
 {
 	if (a_cas(&t->state, FBX_SENT, FBX_CLAIMING) != FBX_SENT) return -1;
 	struct timespec rearm;
 	int ov = fbx_overrun_at(t, now, &rearm);
 	t->rearm = rearm;
-	if (dequeued) a_store(&t->overrun_last, ov);
+	/* Asked only now that the expiry is claimed: before, the manager could
+	 * still have settled it and sent the next one. */
+	if (fbx_dequeued(t, handled)) a_store(&t->overrun_last, ov);
 	a_store(&t->state, FBX_CONSUMED);
 	return ov;
 }
@@ -407,10 +410,18 @@ static int fbx_consume(struct fbx_timer *t, const struct timespec *now)
  * and read the overrun of THAT dequeue. With a 1-2 us interval the timer
  * re-arms and fires again before timer_getoverrun runs; that expiry, sent
  * while unblocked, reaches a default-ignore action and must not overwrite the
- * count. A consumer with a handler (si != NULL) is always a dequeue. */
-static int fbx_dequeued(const struct fbx_timer *t, const siginfo_t *si)
+ * count. One that a handler or sigwait gets (`handled`) is always a dequeue. */
+static int fbx_dequeued(const struct fbx_timer *t, int handled)
 {
-	return si != NULL || t->sent_blocked;
+	return handled || t->sent_blocked;
+}
+
+/* Has the program a handler for `sig`? (sigaction.c's set) */
+extern unsigned long __fbx_handler_set[];
+static int fbx_has_handler(int sig)
+{
+	unsigned long w = __fbx_handler_set[(sig - 1) / (8 * sizeof(long))];
+	return (w >> ((sig - 1) % (8 * sizeof(long)))) & 1;
 }
 
 /* g_lock held: wait out a consumer inside fbx_consume's claim. */
@@ -462,7 +473,7 @@ void __fbx_timer_signal_consumed(int sig, siginfo_t *si)
 			continue;
 		struct timespec now;
 		ts_now(t->clock, &now);
-		int ov = fbx_consume_as(t, &now, fbx_dequeued(t, si));
+		int ov = fbx_consume_as(t, &now, si != NULL);
 		if (ov < 0) continue;
 		if (si) {
 			si->si_code = SI_TIMER;
@@ -699,7 +710,7 @@ static void *fbx_timer_manager(void *arg)
 			/* Lost while unblocked: the host discarded it (default-ignore),
 			 * which is not a dequeue (fbx_dequeued). */
 			if (t->state == FBX_SENT && fbx_lost_locked(t, &now))
-				(void)fbx_consume_as(t, &now, t->sent_blocked);
+				(void)fbx_consume_as(t, &now, 0);
 			fbx_quiesce(t);
 			/* Settle a consumed expiry: re-arm past the consumption. */
 			if (t->state == FBX_CONSUMED) {
@@ -806,6 +817,26 @@ static int fbx_gettime_locked(struct fbx_timer *t, struct itimerspec *out)
 
 /* ---- public API ---- */
 
+/* On Linux these are system calls: a handler may call them, whatever it
+ * interrupted. So no handler runs while this thread holds g_lock (the holder
+ * calls the host and loops, both places a handler can start), or one that
+ * calls timer_settime() would wait for the thread it interrupted. The bracket
+ * leaves the signal mask alone, which fbx_owner_blocks() reads; what arrived
+ * meanwhile is delivered when the lock is free. */
+static void fbx_api_lock(void)
+{
+	__wasm_inline_delivery_begin();
+	pthread_mutex_lock(&g_lock);
+}
+
+static void fbx_api_unlock(void)
+{
+	int e = errno;   /* a handler that runs here may change it */
+	pthread_mutex_unlock(&g_lock);
+	__wasm_inline_delivery_end();
+	errno = e;
+}
+
 int timer_create(clockid_t clk, struct sigevent *restrict evp,
                  timer_t *restrict res)
 {
@@ -845,13 +876,16 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp,
 		}
 	}
 
-	pthread_mutex_lock(&g_lock);
+	fbx_api_lock();
 	fbx_check_fork();
+	/* Here and not at the first timer_settime(): creating a thread allocates,
+	 * and a handler may call timer_settime() but not timer_create(). */
+	if (fbx_ensure_manager_locked()) { fbx_api_unlock(); errno = EAGAIN; return -1; }
 
 	int idx = -1;
 	for (int i = 0; i < FBX_TIMER_MAX; i++)
 		if (!g_timers[i].in_use && !g_timers[i].helper) { idx = i; break; }
-	if (idx < 0) { pthread_mutex_unlock(&g_lock); errno = EAGAIN; return -1; }
+	if (idx < 0) { fbx_api_unlock(); errno = EAGAIN; return -1; }
 
 	struct fbx_timer *t = &g_timers[idx];
 	unsigned gen = t->gen;
@@ -872,7 +906,7 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp,
 	 * and sigev_value carrying the timer id (Open POSIX timer_create/spec/5-1). */
 	if (!evp) t->value.sival_int = idx + 1;
 
-	pthread_mutex_unlock(&g_lock);
+	fbx_api_unlock();
 	*res = (timer_t)(intptr_t)(idx + 1);
 	return 0;
 }
@@ -894,13 +928,13 @@ int timer_settime(timer_t tt, int flags, const struct itimerspec *restrict val,
 		return -1;
 	}
 
-	pthread_mutex_lock(&g_lock);
+	fbx_api_lock();
 	fbx_check_fork();
 	struct fbx_timer *t = fbx_lookup(tt);
-	if (!t) { pthread_mutex_unlock(&g_lock); errno = EINVAL; return -1; }
+	if (!t) { fbx_api_unlock(); errno = EINVAL; return -1; }
 
 	if (old && fbx_gettime_locked(t, old)) {
-		pthread_mutex_unlock(&g_lock);
+		fbx_api_unlock();
 		return -1;
 	}
 
@@ -910,11 +944,11 @@ int timer_settime(timer_t tt, int flags, const struct itimerspec *restrict val,
 	struct timespec arm_now;
 	if (arm) {
 		if (ts_now(t->clock, &arm_now)) {
-			pthread_mutex_unlock(&g_lock);
+			fbx_api_unlock();
 			return -1;
 		}
 		if (fbx_ensure_manager_locked() != 0) {
-			pthread_mutex_unlock(&g_lock);
+			fbx_api_unlock();
 			errno = EAGAIN;
 			return -1;
 		}
@@ -946,7 +980,7 @@ int timer_settime(timer_t tt, int flags, const struct itimerspec *restrict val,
 	}
 
 	fbx_kick();
-	pthread_mutex_unlock(&g_lock);
+	fbx_api_unlock();
 	return 0;
 }
 
@@ -979,12 +1013,12 @@ void __fbx_timers_clock_changed(void)
 int timer_gettime(timer_t tt, struct itimerspec *val)
 {
 	if (!val) { errno = EINVAL; return -1; }
-	pthread_mutex_lock(&g_lock);
+	fbx_api_lock();
 	fbx_check_fork();
 	struct fbx_timer *t = fbx_lookup(tt);
-	if (!t) { pthread_mutex_unlock(&g_lock); errno = EINVAL; return -1; }
+	if (!t) { fbx_api_unlock(); errno = EINVAL; return -1; }
 	int result = fbx_gettime_locked(t, val);
-	pthread_mutex_unlock(&g_lock);
+	fbx_api_unlock();
 	return result;
 }
 
@@ -999,43 +1033,45 @@ int timer_gettime(timer_t tt, struct itimerspec *val)
  * instance is deliverable and unreported: count it consumed now. */
 int timer_getoverrun(timer_t tt)
 {
-	pthread_mutex_lock(&g_lock);
+	fbx_api_lock();
 	fbx_check_fork();
 	struct fbx_timer *t = fbx_lookup(tt);
-	if (!t) { pthread_mutex_unlock(&g_lock); errno = EINVAL; return -1; }
+	if (!t) { fbx_api_unlock(); errno = EINVAL; return -1; }
 	if (t->state == FBX_SENT && t->notify == SIGEV_SIGNAL &&
 	    t->owner == __pthread_self() && !fbx_owner_blocks(t)) {
-		pthread_mutex_unlock(&g_lock);
+		fbx_api_unlock();
 		(void)__wasi_sched_yield();
-		pthread_mutex_lock(&g_lock);
+		fbx_api_lock();
 		t = fbx_lookup(tt);
-		if (!t) { pthread_mutex_unlock(&g_lock); errno = EINVAL; return -1; }
+		if (!t) { fbx_api_unlock(); errno = EINVAL; return -1; }
 		if (t->state == FBX_SENT && t->notify == SIGEV_SIGNAL &&
 		    !fbx_owner_blocks(t)) {
 			struct timespec now;
 			ts_now(t->clock, &now);
-			if (fbx_consume(t, &now) >= 0) fbx_kick();
+			/* Without a handler the host may have discarded it, as in
+			 * the manager: that leaves the count of the last delivery. */
+			if (fbx_consume_as(t, &now, fbx_has_handler(t->signo)) >= 0) fbx_kick();
 		}
 	}
 	fbx_quiesce(t);
 	int ov = t->overrun_last;
-	pthread_mutex_unlock(&g_lock);
+	fbx_api_unlock();
 	return ov;
 }
 
 int timer_delete(timer_t tt)
 {
-	pthread_mutex_lock(&g_lock);
+	fbx_api_lock();
 	fbx_check_fork();
 	struct fbx_timer *t = fbx_lookup(tt);
-	if (!t) { pthread_mutex_unlock(&g_lock); errno = EINVAL; return -1; }
+	if (!t) { fbx_api_unlock(); errno = EINVAL; return -1; }
 	fbx_quiesce(t);
 	t->in_use = 0;
 	t->armed = 0;
 	t->state = FBX_IDLE;
 	t->gen++;
 	fbx_kick();
-	pthread_mutex_unlock(&g_lock);
+	fbx_api_unlock();
 	return 0;
 }
 
