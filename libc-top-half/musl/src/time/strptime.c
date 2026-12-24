@@ -60,24 +60,20 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			if (!s) return 0;
 			break;
 		case 'F':
-			/* firebox#RNS: ISO 8601 date (%Y-%m-%d), faithful port of
-			 * upstream musl. Use a temp buffer to implement the odd
-			 * requirement that the entire field be width-limited but the
-			 * year subfield not itself be limited. */
-			{
-				char tmp[20];
-				char *p;
-				if (w < 0) w = 10;
-				i = 0;
-				if (*s == '-' || *s == '+') tmp[i++] = *s++;
-				while (*s == '0' && isdigit(s[1])) s++;
-				for (; *s && i < w && i + 1 < (int)sizeof tmp; i++)
-					tmp[i] = *s++;
-				tmp[i] = 0;
-				p = strptime(tmp, "%12Y-%m-%d", tm);
-				if (!p) return 0;
-				s -= tmp + i - p;
+			/* Use temp buffer to implement the odd requirement
+			 * that entire field be width-limited but the year
+			 * subfield not itself be limited. */
+			i = 0;
+			char tmp[20];
+			if (*s == '-' || *s == '+') tmp[i++] = *s++;
+			while (*s=='0' && isdigit(s[1])) s++;
+			for (; *s && i<(size_t)w && i+1<sizeof tmp; i++) {
+				tmp[i] = *s++;
 			}
+			tmp[i] = 0;
+			char *p = strptime(tmp, "%12Y-%m-%d", tm);
+			if (!p) return 0;
+			s -= tmp+i-p;
 			break;
 		case 'H':
 			dest = &tm->tm_hour;
@@ -135,7 +131,7 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			if (!s) return 0;
 			break;
 		case 's':
-			/* firebox#59D: seconds since the Epoch. glibc-faithful — POSIX
+			/* firebox#59D: seconds since the Epoch. glibc-faithful, not upstream's — POSIX
 			 * leaves %s to the implementation; glibc parses the (possibly very
 			 * large) count digit-by-digit into a time_t and fills *tm via
 			 * localtime_r (which honors TZ). Linux programs — and musl
@@ -163,19 +159,26 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			break;
 		case 'U':
 		case 'W':
-			/* Throw away result, for now. (FIXME?) */
+			/* Throw away result of %U, %V, %W, %g, and %G. Effect
+			 * is unspecified and there is no clear right choice. */
 			dest = &dummy;
 			min = 0;
 			range = 54;
 			goto numeric_range;
 		case 'V':
-			/* firebox#RNS: ISO 8601 week number, discarded (upstream musl). */
 			dest = &dummy;
 			min = 1;
 			range = 53;
 			goto numeric_range;
+		case 'g':
+			dest = &dummy;
+			w = 2;
+			goto numeric_digits;
+		case 'G':
+			dest = &dummy;
+			if (w<0) w=4;
+			goto numeric_digits;
 		case 'u':
-			/* firebox#RNS: ISO weekday, Monday=1 (upstream musl). */
 			dest = &tm->tm_wday;
 			min = 1;
 			range = 7;
@@ -185,6 +188,25 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			min = 0;
 			range = 7;
 			goto numeric_range;
+		case 'x':
+			s = strptime(s, nl_langinfo(D_FMT), tm);
+			if (!s) return 0;
+			break;
+		case 'X':
+			s = strptime(s, nl_langinfo(T_FMT), tm);
+			if (!s) return 0;
+			break;
+		case 'y':
+			dest = &relyear;
+			w = 2;
+			want_century |= 1;
+			goto numeric_digits;
+		case 'Y':
+			dest = &tm->tm_year;
+			if (w<0) w=4;
+			adj = 1900;
+			want_century = 0;
+			goto numeric_digits;
 		case 'z':
 			/* firebox#59D: UTC offset. glibc accepts both +HH and +HHMM (and
 			 * the '-' forms); upstream musl required exactly 4 digits, which
@@ -204,35 +226,18 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			}
 			if (neg) tm->__tm_gmtoff = -tm->__tm_gmtoff;
 			break;
-		case 'x':
-			s = strptime(s, nl_langinfo(D_FMT), tm);
-			if (!s) return 0;
+		case 'Z':
+			if (!strncmp(s, tzname[0], len = strlen(tzname[0]))) {
+				tm->tm_isdst = 0;
+				s += len;
+			} else if (!strncmp(s, tzname[1], len=strlen(tzname[1]))) {
+				tm->tm_isdst = 1;
+				s += len;
+			} else {
+				/* FIXME: is this supposed to be an error? */
+				while ((*s|32)-'a' <= 'z'-'a') s++;
+			}
 			break;
-		case 'X':
-			s = strptime(s, nl_langinfo(T_FMT), tm);
-			if (!s) return 0;
-			break;
-		case 'g':
-			/* firebox#RNS: 2-digit ISO year, discarded (upstream musl). */
-			dest = &dummy;
-			w = 2;
-			goto numeric_digits;
-		case 'G':
-			/* firebox#RNS: 4-digit ISO year, discarded (upstream musl). */
-			dest = &dummy;
-			if (w<0) w=4;
-			goto numeric_digits;
-		case 'y':
-			dest = &relyear;
-			w = 2;
-			want_century |= 1;
-			goto numeric_digits;
-		case 'Y':
-			dest = &tm->tm_year;
-			if (w<0) w=4;
-			adj = 1900;
-			want_century = 0;
-			goto numeric_digits;
 		case '%':
 			if (*s++ != '%') return 0;
 			break;
