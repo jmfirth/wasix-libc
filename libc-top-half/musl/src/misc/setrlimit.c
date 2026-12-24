@@ -39,8 +39,8 @@ static void do_setrlimit(void *p)
 
 #ifndef __wasilibc_unmodified_upstream
 // firebox#KZ1: WASI has no host setrlimit syscall, so the process rlimits live
-// in this table. Only RLIMIT_DATA and RLIMIT_AS are *enforced* — via the sbrk
-// malloc-arena ceiling (__wasilibc_sbrk_max) — because that is the one resource
+// in this table. Only RLIMIT_DATA and RLIMIT_AS are *enforced* — via the amount
+// sbrk hands out (__wasilibc_sbrk_limit) — because that is the one resource
 // wasix-libc controls end to end (dlmalloc is MORECORE-only, HAVE_MMAP == 0, so
 // every allocation flows through sbrk). Every other resource is stored so that
 // getrlimit() round-trips the value a program set, but is otherwise advisory.
@@ -108,62 +108,29 @@ struct rlimit_vfork_undo {
 };
 static __FBX_THREAD_LOCAL struct rlimit_vfork_undo *rlimit_undo;
 
-// The sbrk ceiling in effect before any rlimit was applied — normally
-// UINTPTR_MAX, but an embedder (blink's wasm64 linear-mapping mode,
-// firebox#796/#853) may have lowered __wasilibc_sbrk_max first. Captured once,
-// on the first RLIMIT_DATA/RLIMIT_AS store, so that re-raising a memory rlimit
-// to RLIM_INFINITY restores the embedder's ceiling instead of clobbering it to
-// "unlimited".
-static uintptr_t sbrk_ceiling_base;
-static int sbrk_ceiling_base_captured;
-
 // wasm-ld synthesizes &__heap_base at the start of the heap region; sbrk()
 // starts its break there and grows up (see sbrk.c).
 extern unsigned char __heap_base;
 
-// RLIMIT_AS caps the *total* virtual address space. In the single-linear-memory
-// wasm model the heap high-water (sbrk's break) is the top of used memory, so
-// the limit is an absolute ceiling on the break. A limit at or above the
-// addressable range imposes no ceiling.
-static uintptr_t as_limit_to_ceiling(rlim_t lim) {
-	if (lim >= (rlim_t)UINTPTR_MAX)
-		return UINTPTR_MAX;
-	return (uintptr_t)lim;
-}
-
-// RLIMIT_DATA caps the data segment — here the heap that sbrk manages. The heap
-// begins at &__heap_base, so the break may advance rlim_cur bytes from there:
-// ceiling = __heap_base + rlim_cur. (Static data below __heap_base is not
-// counted — a small, more-permissive divergence from Linux that does not affect
-// the ENOMEM-at-the-limit semantics this limit exists to provide.)
-static uintptr_t data_limit_to_ceiling(rlim_t lim) {
-	uintptr_t base = (uintptr_t)&__heap_base;
-	if (lim >= (rlim_t)UINTPTR_MAX)
-		return UINTPTR_MAX;
-	uintptr_t l = (uintptr_t)lim;
-	if (l > UINTPTR_MAX - base) // would overflow past the addressable range
-		return UINTPTR_MAX;
-	return base + l;
-}
-
-// Recompute __wasilibc_sbrk_max as the tightest of the embedder/default base
-// and whichever of RLIMIT_DATA / RLIMIT_AS are set. Called after a store to
-// either of those two resources.
+// Set what sbrk may hand out: the tighter of RLIMIT_DATA and RLIMIT_AS. DATA
+// counts the heap (static data below __heap_base is not counted — a small,
+// more-permissive divergence from Linux). AS counts all of the address space, so
+// what lies below the heap comes off. mmap's memory counts for neither yet
+// (firebox#AV8). Called after a store to either of the two.
 static void apply_memory_rlimits(void) {
-	if (!sbrk_ceiling_base_captured) {
-		sbrk_ceiling_base = __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED);
-		sbrk_ceiling_base_captured = 1;
-	}
-	uintptr_t ceiling = sbrk_ceiling_base;
+	uintptr_t base = (uintptr_t)&__heap_base, limit = UINTPTR_MAX;
 	if (rlimit_set_mask & (1u << RLIMIT_DATA)) {
-		uintptr_t c = data_limit_to_ceiling(rlimits[RLIMIT_DATA].rlim_cur);
-		if (c < ceiling) ceiling = c;
+		rlim_t l = rlimits[RLIMIT_DATA].rlim_cur;
+		if (l < limit) limit = l;
 	}
 	if (rlimit_set_mask & (1u << RLIMIT_AS)) {
-		uintptr_t c = as_limit_to_ceiling(rlimits[RLIMIT_AS].rlim_cur);
-		if (c < ceiling) ceiling = c;
+		rlim_t l = rlimits[RLIMIT_AS].rlim_cur;
+		if (l < UINTPTR_MAX) {
+			l = l > base ? l - base : 0;
+			if (l < limit) limit = l;
+		}
 	}
-	__atomic_store_n(&__wasilibc_sbrk_max, ceiling, __ATOMIC_RELAXED);
+	__atomic_store_n(&__wasilibc_sbrk_limit, limit, __ATOMIC_RELAXED);
 }
 
 static void get_stored_rlimit_locked(int resource, struct rlimit *rlim) {
@@ -204,7 +171,7 @@ static int setrlimit_locked(int resource, const struct rlimit *rlim) {
 	// finite default (4096) — so NOFILE goes straight there and is never
 	// recorded in this table: one source of truth, so what getrlimit reports is
 	// what open() enforces. Other resources keep their table-only behavior
-	// (RLIMIT_DATA/RLIMIT_AS drive the sbrk ceiling).
+	// (RLIMIT_DATA/RLIMIT_AS drive the sbrk limit).
 	if (resource == RLIMIT_NOFILE) {
 		__wasi_errno_t e = __wasix_resource_set_nofile(rlim->rlim_cur, rlim->rlim_max);
 		if (e != __WASI_ERRNO_SUCCESS) {

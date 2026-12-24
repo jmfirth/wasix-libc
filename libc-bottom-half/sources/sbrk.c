@@ -14,6 +14,9 @@
 // MORECORE granularity is the POSIX page (4096) and is unaffected — sbrk accepts
 // any increment and rounds only the actual memory.grow up to this wasm page.
 #define WASM_PAGE_SIZE ((uintptr_t)0x10000)
+// The number of pages up to `end`, which is not 0. Regions are counted in pages:
+// as a 32-bit address, the end of a memory of 4 GiB is 0 (firebox#AZD).
+#define PAGES(end) (((end) - 1) / WASM_PAGE_SIZE + 1)
 
 // Linker-defined: marks the start of the heap region in linear memory.
 // wasm-ld synthesizes this symbol pointing past the data section. For both
@@ -30,8 +33,8 @@ extern unsigned char __heap_base;
 // contract upstream wasi-libc had (no thread safety on bare sbrk).
 static unsigned char *brk_ptr = NULL;
 
-// firebox#853: end of the region sbrk OWNS — the addressable memory captured
-// at first call, plus pages sbrk itself obtained via memory.grow. sbrk must
+// firebox#853: end of the region sbrk OWNS, in pages — the addressable memory
+// captured at first call, plus pages sbrk itself obtained via memory.grow. sbrk must
 // never walk brk_ptr into pages it did not obtain: the HOST also calls
 // memory.grow at runtime (e.g. the wasmer dynamic linker reserving
 // per-side-module TLS arenas at dlopen, or side-module memory regions), and
@@ -42,13 +45,13 @@ static unsigned char *brk_ptr = NULL;
 // (the firebox#852/#853 in-guest rustc/icu4x corruption: garbage vtable
 // funcrefs, "len is 0" metadata decodes, OOB traps). This is the dynamic
 // generalization of the #796 static ceiling (`__wasilibc_sbrk_max` confines
-// sbrk below ONE region known at startup; `owned_end` confines it to regions
+// sbrk below ONE region known at startup; `owned_pages` confines it to regions
 // sbrk provably obtained, whenever foreign grows happen). On Linux, brk()
 // never hands out mmap'd ranges because the kernel arbitrates both
 // allocators; in wasm the host's grows are invisible to the guest, so sbrk
 // must self-limit and go DISCONTIGUOUS past foreign regions (dlmalloc
 // supports non-contiguous MORECORE via add_segment).
-static uintptr_t owned_end = 0;
+static uintptr_t owned_pages = 0;
 
 // firebox#796: optional ceiling for the malloc arena. Default = no cap.
 //
@@ -61,6 +64,13 @@ static uintptr_t owned_end = 0;
 // it. A pure ABI addition: left at UINTPTR_MAX it is a no-op, so other wasm
 // programs are unaffected.
 uintptr_t __wasilibc_sbrk_max = (uintptr_t)-1;
+
+// firebox#AZD: how many bytes sbrk may hand out in all, and how many it has.
+// setrlimit(RLIMIT_DATA / RLIMIT_AS) sets the first. Not an address: after a
+// large mmap the heap goes on above it, and a limit is on the amount.
+__attribute__((__visibility__("hidden")))
+uintptr_t __wasilibc_sbrk_limit = (uintptr_t)-1;
+static uintptr_t handed_out = 0;
 
 // Bare-bones implementation of sbrk.
 //
@@ -82,7 +92,7 @@ void *sbrk(intptr_t increment) {
     // heap arena.
     if (brk_ptr == NULL) {
         brk_ptr = &__heap_base;
-        owned_end = __builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+        owned_pages = __builtin_wasm_memory_size(0);
     }
 
     // sbrk(0) returns the current break pointer.
@@ -107,98 +117,64 @@ void *sbrk(intptr_t increment) {
     // `pages_needed`), not for the brk_ptr advance itself, so non-page-aligned
     // increments are now permitted.
 
-    uintptr_t new_brk = (uintptr_t)brk_ptr + (uintptr_t)increment;
-
-    // firebox#842: detect 32-bit pointer overflow at the wasm32 4 GiB ceiling.
-    // `increment > 0` here (the <= 0 cases returned above), so a `new_brk` that
-    // lands BELOW `brk_ptr` can only mean the add wrapped past 2^32. Without this
-    // guard the wrapped (small) `new_brk` slips under BOTH the `__wasilibc_sbrk_max`
-    // check and the owned-region fast-path below, so sbrk hands dlmalloc a chunk
-    // that straddles 2^32 — dlmalloc then writes chunk metadata / the caller
-    // writes payload past the addressable end → "out of bounds memory access" in
-    // dlmalloc + low-memory corruption, instead of a clean OOM. This is the
-    // mechanism behind firebox#674's "rustc.wasm dlmalloc OOB at the 4 GiB
-    // ceiling" (heavy compiles — e.g. cryptography/ICU4X — that genuinely reach
-    // 4 GiB crash mid-build instead of failing gracefully; the durable
-    // compile-it answer is wasm64, but on wasm32 the failure must at least be a
-    // clean OOM). Returning -1 lets dlmalloc report allocation failure normally.
-    // On memory64 `brk_ptr` is 64-bit and never reaches 2^64, so this is a
-    // harmless no-op there.
-    //
-    // The sum is an integer one on purpose. As `brk_ptr + increment` it may not
-    // wrap by the rules of C, and clang 22 dropped this test: one refused
-    // malloc that would have ended past 4 GiB left the break in the middle of
-    // the live heap, and the next small blocks overwrote it.
-    if (new_brk < (uintptr_t)brk_ptr) {
+    uintptr_t size = (uintptr_t)increment;
+    uintptr_t limit = __atomic_load_n(&__wasilibc_sbrk_limit, __ATOMIC_RELAXED);
+    if (handed_out > limit || size > limit - handed_out) {
         errno = ENOMEM;
         return (void *)-1;
     }
 
-    // firebox#796: refuse to grow the heap past the embedder-set ceiling. This
-    // keeps the malloc arena disjoint from a high linear-memory region the
-    // embedder owns (blink's kSkew-relocated guest). dlmalloc treats the -1 as
-    // OOM and returns NULL for that allocation, rather than corrupting the
-    // guest region. No-op when unset (UINTPTR_MAX).
-    if (new_brk > __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED)) {
-        errno = ENOMEM;
-        return (void *)-1;
-    }
+    for (;;) {
+        // Integers on purpose. As `brk_ptr + increment` the sum may not wrap by
+        // the rules of C, and clang 22 dropped the test for it: one refused
+        // malloc that would have ended past 4 GiB left the break in the middle
+        // of the live heap, and the next small blocks overwrote it.
+        uintptr_t base = (uintptr_t)brk_ptr, end = base + size;
+        uintptr_t have = owned_pages;
+        if (end <= base || PAGES(end) > owned_pages) {
+            // firebox#853: when a foreign grow (dynamic linker / embedder)
+            // happened since our last one, the pages after ours belong to
+            // someone else. The block then starts a fresh region behind them
+            // (dlmalloc treats the jump as a new segment), and the tail of the
+            // old region is abandoned.
+            have = __builtin_wasm_memory_size(0);
+            if (have != owned_pages) {
+                base = have * WASM_PAGE_SIZE;
+                end = base + size;
+            }
+        }
 
-    // firebox#853: only walk within the sbrk-owned region — NOT all
-    // addressable memory (foreign host-side grows are not heap; see
-    // `owned_end` above).
-    if (new_brk <= owned_end) {
-        unsigned char *old_brk = brk_ptr;
-        brk_ptr = (unsigned char *)new_brk;
-        return old_brk;
-    }
-
-    // Need more pages. Grow enough to cover the shortfall past the owned
-    // region.
-    uintptr_t shortfall = new_brk - owned_end;
-    uintptr_t pages_needed = (shortfall + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE;
-    uintptr_t old_pages = __builtin_wasm_memory_grow(0, pages_needed);
-    if (old_pages == SIZE_MAX) {
-        // Growth failed — fixed-size memory or genuinely out of memory.
-        errno = ENOMEM;
-        return (void *)-1;
-    }
-    uintptr_t grow_base = old_pages * WASM_PAGE_SIZE;
-
-    if (grow_base == owned_end) {
-        // Contiguous with the owned region (the common case: nobody else grew
-        // since our last grow). Extend ownership and advance.
-        owned_end = grow_base + pages_needed * WASM_PAGE_SIZE;
-        unsigned char *old_brk = brk_ptr;
-        brk_ptr = (unsigned char *)new_brk;
-        return old_brk;
-    }
-
-    // firebox#853: a foreign grow (dynamic linker / embedder) happened since
-    // we last extended — `[owned_end, grow_base)` belongs to someone else and
-    // must NOT be handed to dlmalloc. Start a fresh, discontiguous heap
-    // region at `grow_base` (dlmalloc treats the jump as a new segment). The
-    // tail of the old region `[brk_ptr, owned_end)` is abandoned (at most a
-    // page's worth on top of dlmalloc's own request rounding — dlmalloc never
-    // assumes it owns memory sbrk didn't return).
-    uintptr_t fresh_have = pages_needed * WASM_PAGE_SIZE;
-    if ((uintptr_t)increment > fresh_have) {
-        // The fresh region must hold the WHOLE increment by itself (the old
-        // region's tail can't be combined across the foreign hole). Grow the
-        // difference; require contiguity with our fresh region.
-        uintptr_t more = ((uintptr_t)increment - fresh_have + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE;
-        uintptr_t op2 = __builtin_wasm_memory_grow(0, more);
-        if (op2 == SIZE_MAX || op2 * WASM_PAGE_SIZE != grow_base + fresh_have) {
-            // Out of memory, or yet another foreign grow interleaved between
-            // our two grows (pathological). Fail this allocation cleanly —
-            // dlmalloc reports OOM / retries; nothing is corrupted. The
-            // already-grown pages are abandoned (zero-filled, demand-paged).
+        // Refused before anything has grown, so a refusal changes nothing.
+        // firebox#842: `end <= base` is a block that would pass the end of the
+        // address space (dlmalloc would write outside memory), or end there:
+        // the break would be NULL. The base is 0 when a 32-bit memory has all
+        // its 65,536 pages. firebox#796: and nothing passes the embedder's
+        // ceiling, wherever the block starts.
+        if (base == 0 || end <= base ||
+            end > __atomic_load_n(&__wasilibc_sbrk_max, __ATOMIC_RELAXED)) {
             errno = ENOMEM;
             return (void *)-1;
         }
-        fresh_have += more * WASM_PAGE_SIZE;
+
+        if (PAGES(end) > have) {
+            uintptr_t more = PAGES(end) - have;
+            uintptr_t got = __builtin_wasm_memory_grow(0, more);
+            if (got == SIZE_MAX) {
+                // Fixed-size memory or genuinely out of memory.
+                errno = ENOMEM;
+                return (void *)-1;
+            }
+            owned_pages = got + more;
+            if (got != have) {
+                // A foreign grow came between the two calls above. The new
+                // pages are ours, but not where the block was to go: try again
+                // from their start.
+                brk_ptr = (unsigned char *)(got * WASM_PAGE_SIZE);
+                continue;
+            }
+        }
+        brk_ptr = (unsigned char *)end;
+        handed_out += size;
+        return (void *)base;
     }
-    brk_ptr = (unsigned char *)(grow_base + (uintptr_t)increment);
-    owned_end = grow_base + fresh_have;
-    return (void *)grow_base;
 }

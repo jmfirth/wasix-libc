@@ -5,18 +5,16 @@
 #include <sys/resource.h>
 
 // firebox#KZ1: wasix-internal glue between setrlimit()/getrlimit() and the
-// sbrk() malloc-arena ceiling. This declares the two symbols the rlimit
+// sbrk() limit on the malloc arena. This declares the two symbols the rlimit
 // implementation shares across translation units so no source has to spell out
 // a bare `extern` of its own (which would silently drift from the definition).
 
-// The upper bound sbrk() will grow the malloc arena to, defined in
-// libc-bottom-half/sources/sbrk.c. sbrk() returns -1/ENOMEM once the break
-// would move past this address, so dlmalloc (MORECORE-only, HAVE_MMAP == 0)
-// fails an allocation cleanly with ENOMEM at the ceiling instead of trapping on
-// an over-grow. Default is UINTPTR_MAX (= no ceiling); embedders (blink's
-// wasm64 linear-mapping mode, firebox#796/#853) and now setrlimit(RLIMIT_DATA/
-// RLIMIT_AS) lower it. See sbrk.c for the ownership/growth model.
-extern uintptr_t __wasilibc_sbrk_max;
+// How many bytes sbrk() may hand out in all, defined in
+// libc-bottom-half/sources/sbrk.c. Past it sbrk() returns -1/ENOMEM, so dlmalloc
+// (MORECORE-only, HAVE_MMAP == 0) fails an allocation cleanly. Default is
+// UINTPTR_MAX (= no limit); setrlimit(RLIMIT_DATA/RLIMIT_AS) lowers it. The
+// embedder's ceiling, __wasilibc_sbrk_max, is an address and its own.
+extern __attribute__((__visibility__("hidden"))) uintptr_t __wasilibc_sbrk_limit;
 
 // Fill *rlim with the limits last stored by setrlimit() for `resource`, or
 // {RLIM_INFINITY, RLIM_INFINITY} if the process never set that resource.

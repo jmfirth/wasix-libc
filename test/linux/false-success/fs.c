@@ -1500,6 +1500,57 @@ static int row_scandir_unsorted(const char *dir)
 	return n == 5 && seen == 7;
 }
 
+/* After the program's own sbrk(3), malloc keeps out of what sbrk gives the
+ * program, and blocks that are freed at once don't add up. musl on Linux
+ * refuses every sbrk but sbrk(0). */
+static int row_malloc_after_odd_sbrk(void)
+{
+	int status = -1;
+	pid_t pid = fork();
+	if (!pid) {
+		free(malloc(1000));
+		if (sbrk(3) == (void *)-1) _exit(0);
+		void *before = sbrk(0);
+		for (int i = 0; i < 100000 && sbrk(0) == before; i++) if (!malloc(5000)) _exit(1);
+		unsigned char *own = sbrk(64);
+		memset(own, 0xee, 64);
+		char *start = sbrk(0);
+		for (int i = 1; i < 300; i++) {
+			char *volatile p = malloc(i * 20011);
+			if (!p) _exit(1);
+			free(p);
+		}
+		for (int i = 0; i < 64; i++) if (own[i] != 0xee) _exit(2);
+		_exit((char *)sbrk(0) - start > 5 * 300 * 20011 ? 3 : 0);
+	}
+	waitpid(pid, &status, 0);
+	snprintf(detail, sizeof detail, "status %#x: 1 no memory, 2 malloc wrote into the program's block, 3 the heap grew without end", status);
+	return status == 0;
+}
+
+/* RLIMIT_DATA is an amount: memory that was mapped and given back before
+ * doesn't count. (Some 20 MB do that Linux wouldn't count, firebox#AV8: what
+ * the loader takes from the heap for libraries and the stack.) */
+static int row_data_limit_after_mmap(void)
+{
+	int status = -1;
+	pid_t pid = fork();
+	if (!pid) {
+		size_t size = 64 << 20;
+		void *map = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (map == MAP_FAILED) _exit(100);
+		munmap(map, size);
+		if (setrlimit(RLIMIT_DATA, &(struct rlimit){64 << 20, 64 << 20})) _exit(101);
+		int n = 0;
+		for (void *volatile p; n < 99 && (p = malloc(1 << 20)); ) n++;
+		_exit(n);
+	}
+	waitpid(pid, &status, 0);
+	int n = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	snprintf(detail, sizeof detail, "%d blocks of 1 MB under a limit of 64 MB", n);
+	return n >= 32 && n <= 64;
+}
+
 /* A zone file of version 1 has no rule for the time after its last change:
  * the last change holds.
  * Linux passes; musl itself (Alpine, 7813e911) does not. */
@@ -1598,6 +1649,8 @@ int main(int argc, char **argv)
 	ROW("getifaddrs_sa_family", row_getifaddrs());
 	ROW("utime_now", row_utime_now(dir));
 	ROW("scandir_unsorted", row_scandir_unsorted(dir));
+	ROW("malloc_after_odd_sbrk", row_malloc_after_odd_sbrk());
+	ROW("data_limit_after_mmap", row_data_limit_after_mmap());
 	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());
 	ROW("tz_version_1", row_tz_version_1(dir));

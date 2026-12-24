@@ -18,6 +18,8 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
 
 // __WASILIBC_BUILDING_LIBC hides POSIX function declarations from the libc's
 // own headers. Forward-declare what we need; the linker finds these in the
@@ -106,6 +108,21 @@ extern const int __EINVAL;
 
 // This isn't declared with DLMALLOC_EXPORT so make it static explicitly.
 static size_t dlmalloc_usable_size(void*);
+
+// firebox#AZD: malloc's segments start and end aligned, also after the program's
+// own sbrk(3). dlmalloc aligns the start of an odd one but not its size, whose
+// low bits are flags: the top then counted as in use, freed blocks no longer
+// merged with it (growing blocks, each freed at once, took 300 times their
+// size), and add_segment wrote past the end, into what sbrk gave the program.
+static void *aligned_sbrk(ptrdiff_t n) {
+    if (n > 0) {
+        uintptr_t pad = -(uintptr_t)sbrk(0) % MALLOC_ALIGNMENT;
+        // Within the page the break is in, so nothing grows for it.
+        if (pad && sbrk(pad) == (void *)-1) return (void *)-1;
+    }
+    return sbrk(n);
+}
+#define MORECORE aligned_sbrk
 
 // Include the upstream dlmalloc's malloc.c.
 #include "malloc.c"
