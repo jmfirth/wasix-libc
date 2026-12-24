@@ -27,10 +27,10 @@ int gethostbyname2_r(const char *name, int af,
 	if (cnt<0) switch (cnt) {
 	case EAI_NONAME:
 		*err = HOST_NOT_FOUND;
-		return ENOENT;
+		return 0;
 	case EAI_NODATA:
 		*err = NO_DATA;
-		return ENOENT;
+		return 0;
 	case EAI_AGAIN:
 		*err = TRY_AGAIN;
 		return EAGAIN;
@@ -38,7 +38,7 @@ int gethostbyname2_r(const char *name, int af,
 	case EAI_FAIL:
 		*err = NO_RECOVERY;
 		return EBADMSG;
-	case EAI_MEMORY:
+	case EAI_MEMORY: /* our lookup allocates, upstream's can't return this */
 	case EAI_SYSTEM:
 		*err = NO_RECOVERY;
 		return errno;

@@ -18,7 +18,7 @@ static void cleanup(void *p)
 {
 	struct pollfd *pfd = p;
 	for (int i=0; pfd[i].fd >= -1; i++)
-		if (pfd[i].fd >= 0) close(pfd[i].fd);
+		if (pfd[i].fd >= 0) close(pfd[i].fd); /* no raw system calls here */
 }
 
 static unsigned long mtime()
@@ -82,8 +82,8 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 	int fd;
 	int timeout, attempts, retry_interval, servfail_retry;
 	union {
-		struct sockaddr_in sin;
 		struct sockaddr_in6 sin6;
+		struct sockaddr_in sin;
 	} sa = {0}, ns[MAXNS] = {{0}};
 	socklen_t sl = sizeof sa.sin;
 	int nns = 0;
