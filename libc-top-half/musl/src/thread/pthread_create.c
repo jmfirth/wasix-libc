@@ -792,8 +792,10 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	
 	/* Align the stack to 16 and store it */
 	new->stack = (void *)((uintptr_t) stack & -16);
-	/* Correct the stack size */
-	new->stack_size = stack - stack_limit;
+	/* From there to the limit, not from the address before the alignment: fork
+	 * saves the thread at the low end, and without a guard the bytes below that
+	 * are malloc's (firebox#WSN). */
+	new->stack_size = (unsigned char *)new->stack - stack_limit;
 
 	args->stack = new->stack; /* just for convenience of asm trampoline */
 	args->start_func = entry;
