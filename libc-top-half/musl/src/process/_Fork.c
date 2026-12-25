@@ -14,6 +14,7 @@
 #include "pthread_impl.h"
 #include "aio_impl.h"
 #include "fbx_fork.h"
+#include "fbx_host_note.h"
 
 /* Upstream 1.2.6 split the part after the system call off as __post_Fork,
  * for its clone(). Ours (musl-linux/src/linux/clone.c) calls fork() instead,
@@ -170,8 +171,14 @@ pid_t _Fork(int copy_mem)
 			if (*copy_locks[i]) LOCK(*copy_locks[i]);
 	if (copy_locked && __wasix_mman_fork_lock())
 		err = __WASI_ERRNO_NOMEM;
-	else
+	else {
+		/* firebox#WP1: every signal is blocked here, so the host couldn't tell
+		 * one the program blocks, which stays the parent's. */
+		struct __fbx_host_note note;
+		__fbx_note_mask(&note, &set);
 		err = __wasi_proc_fork(copy_mem, &pid);
+		__fbx_note_done(&note);
+	}
 	if (copy_locked) {
 		__wasix_mman_fork_unlock();
 		for (int i = N_COPY_LOCKS; i-- > 0; )

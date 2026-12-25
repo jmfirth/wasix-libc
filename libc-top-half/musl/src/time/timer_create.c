@@ -240,11 +240,13 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp, timer_t *restrict
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <signal.h>
 #include <common/clock.h>
 #include <wasi/api.h>
+#include "fbx_host_note.h"
 
 /* Cross-thread signal delivery + RT-depth machinery (shared with raise.c /
  * pthread_kill.c / sigtimedwait.c). __fbx_rtsigq_push_timer records an
@@ -524,6 +526,17 @@ void __fbx_timer_signal_consumed(int sig, siginfo_t *si)
 		fbx_kick();
 		return;
 	}
+}
+
+/* firebox#A70: a timer ends at exec, and an expiry on its way with it. */
+hidden void __fbx_note_timers(struct __fbx_host_note *n)
+{
+	n->timers = (uintptr_t)g_timers;
+	n->timer_count = FBX_TIMER_MAX;
+	n->timer_stride = sizeof *g_timers;
+	n->timer_signo = offsetof(struct fbx_timer, signo);
+	n->timer_notify = offsetof(struct fbx_timer, notify);
+	n->timer_state = offsetof(struct fbx_timer, state);
 }
 
 /* ---- fork handling ---- */

@@ -60,7 +60,7 @@
  * at both widths. */
 #define FBX_SIGNAL_WORDS (_NSIG/(8*sizeof(long)))
 #define FBX_SIGNAL_MAGIC 0x46425831UL /* "FBX1" */
-extern unsigned long __fbx_handler_set[2*FBX_SIGNAL_WORDS+2];
+extern unsigned long __fbx_handler_set[2*FBX_SIGNAL_WORDS+4];
 
 /* The main thread's struct pthread base, published by __wasi_init_tp. A
  * spawned thread passes its own base in its spawn args. */

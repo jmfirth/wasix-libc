@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <wasi/api.h>
 #include <wasi/libc.h>
+#include "fbx_host_note.h"
 
 extern char **__wasilibc_environ;
 
@@ -262,9 +263,13 @@ int __execvpe(const char *path, char *const argv[], char *const envp[], uint8_t 
 	 *
 	 * PATH only for a search: without one the host has no use for it, and the
 	 * first getenv may allocate the environment (firebox#6ZB). */
+	/* firebox#A70: what is pending goes along with it. */
+	struct __fbx_host_note note;
+	__fbx_note_pending(&note);
 	int e = __wasilibc_proc_exec3_n(
 		path, combined_argv, argv_len, combined_env, env_len,
 		use_path ? __WASI_BOOL_TRUE : __WASI_BOOL_FALSE, use_path ? getenv("PATH") : NULL);
+	__fbx_note_done(&note);
 
 	exec_buf_give(buf);
 #ifdef __wasm_exception_handling__

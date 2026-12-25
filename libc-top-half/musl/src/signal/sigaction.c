@@ -19,6 +19,7 @@
 #include "firebox_altstack.h"  /* firebox#9PX — per-thread alt-stack TLS state */
 /* firebox#47K — the vfork child's pending set; both families use it. */
 #include "fbx_vfork_pending.h"
+#include "fbx_host_note.h"
 #endif
 #ifdef __linux__
 /* The contract's shapes, so a definition here that drifts from it is a
@@ -91,12 +92,16 @@ static int unmask_done;
  * signal (Linux behavior) instead of hanging forever, while LEAVING the
  * with-handler case alone (the bit is set → the deferred resume-half). */
 /* Existing handler words retain their indices. The two version words are
- * immutable; ignore words follow them. No additional exported symbol. */
+ * immutable; ignore words follow them. No additional exported symbol.
+ * firebox#WP1, firebox#A70: two more immutable words, for fbx_host_note.h: its
+ * mark, and where in struct pthread the note hangs. */
 #define FBX_SIGNAL_WORDS (_NSIG/(8*sizeof(long)))
 #define FBX_SIGNAL_MAGIC 0x46425831UL
-unsigned long __fbx_handler_set[2*FBX_SIGNAL_WORDS+2] = {
+unsigned long __fbx_handler_set[2*FBX_SIGNAL_WORDS+4] = {
 	[FBX_SIGNAL_WORDS] = FBX_SIGNAL_MAGIC,
 	[FBX_SIGNAL_WORDS+1] = ~FBX_SIGNAL_MAGIC,
+	[2*FBX_SIGNAL_WORDS+2] = FBX_HOST_NOTE_MAGIC,
+	[2*FBX_SIGNAL_WORDS+3] = offsetof(struct pthread, result),
 };
 
 /* firebox#KKR — the host reads these two to SKIP a BLOCKED signal in its
@@ -1042,6 +1047,62 @@ int __fbx_rtsigq_count(int sig) {
 	return __atomic_load_n(&__fbx_rtsigq[sig - __FBX_RTSIG_MIN].count, __ATOMIC_ACQUIRE);
 }
 
+/* firebox#WP1, firebox#A70: fbx_host_note.h. */
+static void __fbx_note_leave(struct __fbx_host_note *n)
+{
+	struct pthread *self = __pthread_self();
+	n->magic = FBX_HOST_NOTE_MAGIC;
+	n->outer = self->result;
+	self->result = n;
+}
+
+hidden void __fbx_note_done(struct __fbx_host_note *n)
+{
+	__pthread_self()->result = n->outer;
+}
+
+/* For fork: what the program blocks. The mask in memory has every signal by then. */
+hidden void __fbx_note_mask(struct __fbx_host_note *n, const sigset_t *set)
+{
+	n->what = FBX_NOTE_MASK;
+	memcpy(n->mask, set, sizeof n->mask);
+	__fbx_note_leave(n);
+}
+
+/* For exec: where what is pending for this thread and its process is described.
+ * Nothing is taken: the exec may fail. The host passes it on, nobody else does.
+ * A POSIX timer's signal goes with the timer, as on Linux. */
+hidden void __fbx_note_timers(struct __fbx_host_note *) __attribute__((__weak__));
+hidden void __fbx_note_pending(struct __fbx_host_note *n)
+{
+	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
+	memset(n, 0, sizeof *n);
+	n->what = FBX_NOTE_PENDING;
+	n->ent_size = sizeof(struct __fbx_sigq_ent);
+	if (vp) {
+		n->own_set = (uintptr_t)vp->words;
+		n->std = (uintptr_t)vp->std;
+		n->std_stride = sizeof *vp->std;
+		n->std_full = (uintptr_t)&vp->std_full;
+		n->list = (uintptr_t)vp->rt;
+		n->list_count = (uintptr_t)&vp->rt_count;
+		n->list_stride = sizeof *vp->rt;
+		n->list_ent = (uintptr_t)&vp->rt->ent - (uintptr_t)vp->rt;
+	} else {
+		n->std = (uintptr_t)&__fbx_stdsigq->ent;
+		n->std_stride = n->std_full_stride = sizeof *__fbx_stdsigq;
+		n->std_full = (uintptr_t)&__fbx_stdsigq->full;
+		n->rt = (uintptr_t)__fbx_rtsigq->ent;
+		n->rt_head = (uintptr_t)&__fbx_rtsigq->head;
+		n->rt_count = (uintptr_t)&__fbx_rtsigq->count;
+		n->rt_first = __FBX_RTSIG_MIN;
+		n->rt_signals = __FBX_RTSIG_N;
+		n->rt_stride = sizeof *__fbx_rtsigq;
+		n->rt_depth = __FBX_SIGQ_DEPTH;
+		if (__fbx_note_timers) __fbx_note_timers(n);
+	}
+	__fbx_note_leave(n);
+}
 
 /* firebox#47K -- which thread a libc signal call names inside a vfork window.
  *
@@ -3069,6 +3130,8 @@ hidden void *__fbx_sig_vfork_leave(void *block)
 	fbx_vfork_block_all();
 	__fbx_vfork_pend = u->pend_outer;
 	__fbx_sig_undo = 0;
+	/* The child left one when its exec went well. */
+	__pthread_self()->result = 0;
 	return u;
 }
 
