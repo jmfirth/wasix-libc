@@ -58,6 +58,7 @@ LIBC_TOP_HALF_MUSL_SOURCES = \
         mman/shm_open.c \
         errno/strerror.c \
         \
+        network/services.c \
         network/getaddrinfo.c \
         network/getnameinfo.c \
         network/gethostbyname.c \

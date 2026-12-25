@@ -196,8 +196,10 @@ int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl,
 		char *p = buf;
 		int port = ntohs(((struct sockaddr_in *)sa)->sin_port);
 		buf[0] = 0;
+#ifdef __linux__ // the older family has no names for ports: its table (services.c) goes by name
 		if (!(flags & NI_NUMERICSERV))
 			reverse_services(buf, port, flags & NI_DGRAM);
+#endif
 		if (!*p)
 			p = itoa(num, port);
 		if (strlen(p) >= servlen)

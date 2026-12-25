@@ -25,6 +25,12 @@ weak_alias(dummy_lockptr, __vmlock_lockptr);
 #else
 weak_alias(dummy_lockptr, __bump_lockptr);
 #endif
+#ifndef __linux__ // only the older family has these two locks
+extern hidden volatile int *const __services_lockptr;
+extern hidden volatile int *const __dlerror_lockptr;
+weak_alias(dummy_lockptr, __services_lockptr);
+weak_alias(dummy_lockptr, __dlerror_lockptr);
+#endif
 
 static volatile int *const *const atfork_locks[] = {
 	&__at_quick_exit_lockptr,
@@ -37,6 +43,10 @@ static volatile int *const *const atfork_locks[] = {
 	&__syslog_lockptr,
 	&__timezone_lockptr,
 	&__bump_lockptr,
+#ifndef __linux__
+	&__dlerror_lockptr,
+	&__services_lockptr,
+#endif
 };
 
 static void dummy(int x) { }

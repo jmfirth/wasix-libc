@@ -4,6 +4,10 @@
 #include "pthread_impl.h"
 #include "dynlink.h"
 #include "atomic.h"
+#ifndef __linux__
+#include "lock.h"
+#include "fork_impl.h"
+#endif
 
 #define malloc __libc_malloc
 #define calloc __libc_calloc
@@ -22,6 +26,25 @@ char *dlerror()
 		return s;
 }
 
+#ifndef __linux__
+/* The older family is frozen: musl 1.2.2's lock, whose name it exports. */
+static volatile int freebuf_queue_lock[1];
+static void **freebuf_queue;
+extern hidden volatile int *const __dlerror_lockptr;
+volatile int *const __dlerror_lockptr = freebuf_queue_lock;
+
+void __dl_thread_cleanup(void)
+{
+	pthread_t self = __pthread_self();
+	if (self->dlerror_buf && self->dlerror_buf != (void *)-1) {
+		LOCK(freebuf_queue_lock);
+		void **p = (void **)self->dlerror_buf;
+		*p = freebuf_queue;
+		freebuf_queue = p;
+		UNLOCK(freebuf_queue_lock);
+	}
+}
+#else
 /* Atomic singly-linked list, used to store list of thread-local dlerror
  * buffers for deferred free. They cannot be freed at thread exit time
  * because, by the time it's known they can be freed, the exiting thread
@@ -41,12 +64,20 @@ void __dl_thread_cleanup(void)
 		*(void **)self->dlerror_buf = h;
 	} while (a_cas_p(&freebuf_queue, h, self->dlerror_buf) != h);
 }
+#endif
 
 hidden void __dl_vseterr(const char *fmt, va_list ap)
 {
+#ifndef __linux__
+	LOCK(freebuf_queue_lock);
+	void **q = freebuf_queue;
+	freebuf_queue = 0;
+	UNLOCK(freebuf_queue_lock);
+#else
 	void **q;
 	do q = freebuf_queue;
 	while (q && a_cas_p(&freebuf_queue, q, 0) != q);
+#endif
 
 	while (q) {
 		void **p = *q;
