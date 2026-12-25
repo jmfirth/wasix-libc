@@ -3404,10 +3404,45 @@ static int __sigaction_inner(int sig, const struct sigaction *restrict sa, struc
 	return r;
 }
 
+/* firebox#A70: Linux discards a pending signal when the program ignores it, or
+ * sets it to a default that does (do_sigaction), for the process and for every
+ * thread, blocked or not. One that comes later and is blocked is pending again. */
+static void __fbx_discard_ignored(int sig, const struct sigaction *sa)
+{
+	const int w = (sig - 1) / 32, bit = 1u << (sig - 1) % 32;
+	struct pthread *self = __pthread_self();
+	if (sa->sa_handler != SIG_IGN && !(sa->sa_handler == SIG_DFL
+	    && (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT)))
+		return;
+	if (!self) return;
+	/* One the host still has for this thread was sent before, too. Without a
+	 * block it is ignored as it comes. */
+	if (__wasm_thread_sig_blocked(sig)) (void)__wasi_sched_yield();
+	int found = __fbx_claim_pending_bit(__fbx_process_pending(w), bit);
+	found |= __fbx_claim_pending_bit(__fbx_thread_pending(self, w), bit);
+	/* A vfork child has one thread; the others are its parent's. */
+	if (!__fbx_vfork_pend && self->next != self) {
+		sigset_t set;
+		__block_app_sigs(&set);
+		__tl_lock();
+		for (struct pthread *t = self->next; t != self; t = t->next)
+			found |= __fbx_claim_pending_bit((volatile int *)&t->pending_sigs[w], bit);
+		__tl_unlock();
+		__restore_sigs(&set);
+	}
+	if (!found) return;
+	siginfo_t si;
+	while (__fbx_rtsigq_pop_si(sig, &si)) __fbx_note_consumed(sig, &si);
+	while (__fbx_signal_info_fill_si(sig, 0) == 2);
+	__fbx_note_consumed(sig, NULL);
+}
+
 int __sigaction(int sig, const struct sigaction *restrict sa, struct sigaction *restrict old)
 {
 	if (default_handler == NULL) default_handler = &__default_handler;
-	return __sigaction_inner(sig, sa, old);
+	int r = __sigaction_inner(sig, sa, old);
+	if (sa && !r) __fbx_discard_ignored(sig, sa);
+	return r;
 }
 #endif
 
@@ -3423,7 +3458,9 @@ weak_alias(__sigaction, sigaction);
 int __sigaction_external_default(int sig, const struct sigaction *restrict sa, struct sigaction *restrict old, sighandler_t _default_handler)
 {
 	if (default_handler == NULL) default_handler = _default_handler;
-	return __sigaction_inner(sig, sa, old);
+	int r = __sigaction_inner(sig, sa, old);
+	if (sa && !r) __fbx_discard_ignored(sig, sa);
+	return r;
 }
 
 weak_alias(__sigaction_external_default, sigaction_external_default);
@@ -3466,8 +3503,11 @@ int __wasm_sigaction(int sig, int action) {
 		return -1;
 	}
 
+	/* Not __sigaction: a signal that is ignored and blocked stays pending over
+	 * exec, and this is the new program's start. */
 	struct sigaction sa = { .sa_handler = a, .sa_flags = SA_RESTART };
-	if (__sigaction(sig, &sa, NULL) < 0) {
+	if (default_handler == NULL) default_handler = &__default_handler;
+	if (__sigaction_inner(sig, &sa, NULL) < 0) {
 		return -1;
 	}
 
