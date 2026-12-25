@@ -1950,6 +1950,15 @@ static int __fbx_claim_pending_bit(volatile int *word, int bit) {
 static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain);
 static inline void __fbx_note_consumed(int sig, siginfo_t *si);
 
+/* Hand a claimed pending signal to the host for its default action.
+ * firebox#SGV — the action consumes this instance; its siginfo record and
+ * timer go with it. */
+static void __fbx_default_action_by_host(int tid, int sig) {
+	__fbx_stdsigq_discard(sig);
+	__fbx_note_consumed(sig, NULL);
+	(void)__wasi_thread_signal(tid, (__wasi_signal_t)sig);
+}
+
 static int __wasm_drain_pending_pass(struct pthread *self) {
 	int tid = (int)__fbx_self_delivery_tid();
 	int delivered = 0;
@@ -1998,11 +2007,7 @@ static int __wasm_drain_pending_pass(struct pthread *self) {
 				 * frames. Default actions remain owned by the host. */
 				if (__fbx_handler_installed(sig)) __fbx_dispatch_signal(sig, 0, 1);
 				else {
-					/* firebox#SGV — the host's default action consumes this
-					 * instance; its siginfo record and timer go with it. */
-					__fbx_stdsigq_discard(sig);
-					__fbx_note_consumed(sig, NULL);
-					(void)__wasi_thread_signal(tid, (__wasi_signal_t)sig);
+					__fbx_default_action_by_host(tid, sig);
 				}
 			}
 		}
@@ -2832,6 +2837,27 @@ void __wasm_deliver_pending_rt_inline(void) {
 	if (looked) __wasm_drain_pending_sigs();
 }
 
+/* firebox#1C4 — whether a default action met by the drain below is the host's.
+ * Mostly libc carries it out itself, at once: an ignored signal is gone, a
+ * fatal one ends the process here. Two it can't do:
+ *   - stop the process;
+ *   - drop a fatal signal in process 1. An init survives one from its own
+ *     program, but one from outside `firebox run` is to end it, and only the
+ *     host knows the sender. Dropped here it never learned of the signal, and
+ *     the sender waited out its ten seconds. MEASURED: a process 1 that forks
+ *     all the time, SIGTERM from outside; fork blocks the signal for a moment,
+ *     and its bracket's drain took it.
+ * A realtime signal stays as it was: its records are a queue of their own. */
+static int __fbx_default_action_is_hosts(int sig) {
+	switch (sig) {
+	case SIGCHLD: case SIGURG: case SIGWINCH: case SIGCONT:
+		return 0;
+	case SIGTSTP: case SIGTTIN: case SIGTTOU:
+		return 1;
+	}
+	return __fbx_sig_is_std(sig) && getpid() == 1;
+}
+
 /* firebox#XH1 — deliver every signal PENDED on this thread, synchronously in
  * guest code. The EINTR-return-boundary generalisation of
  * __wasm_deliver_pending_rt_inline above: same direct __wasm_signal(s) call
@@ -2893,6 +2919,9 @@ static int __wasm_deliver_pending_inline_vote(void) {
 		if (ksa.handler != SIG_DFL && ksa.handler != SIG_IGN && ksa.handler != 0) {
 			ran = 1;
 			if (!(ksa.flags & SA_RESTART)) all_restart = 0;
+		} else if (ksa.handler == SIG_DFL && __fbx_default_action_is_hosts(s)) {
+			__fbx_default_action_by_host((int)__fbx_self_delivery_tid(), s);
+			continue;
 		}
 		__fbx_dispatch_signal(s, 0, 0);
 	}
