@@ -83,6 +83,24 @@ static void fdmask_clear(fd_set *set, int nfds) {
   }
 }
 
+#ifdef __linux__
+// Linux family only: legacy frozen (#B16 RET, firebox#9VQ).
+// firebox#2W2 — a conditions-only event (see poll.c) marks the set
+// Linux's select marks for that condition: POLLIN_SET holds POLLHUP and
+// POLLERR, POLLOUT_SET holds POLLERR. A hangup is not writability.
+static bool marks_set(const __wasi_event_t *event) {
+  if (event->type != __WASI_EVENTTYPE_FD_READ &&
+      event->type != __WASI_EVENTTYPE_FD_WRITE)
+    return false;
+  __wasi_eventrwflags_t f = event->fd_readwrite.flags;
+  if (f & __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY)
+    return (f & __WASI_EVENTRWFLAGS_FD_READWRITE_ERROR) ||
+           (event->type == __WASI_EVENTTYPE_FD_READ &&
+            (f & __WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP));
+  return true;
+}
+#endif
+
 int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
             fd_set *restrict errorfds, const struct timespec *restrict timeout,
             const sigset_t *sigmask) {
@@ -155,19 +173,51 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
   // decision. 782b63d's own socket-fd work is wanted and is left intact.
   sigset_t saved_mask;
   bool mask_applied = false;
+#ifdef __linux__
+  // Linux family only: legacy frozen (#B16 RET, firebox#9VQ).
+  int tick = __cloudlibc_cp_tick();
+#endif
   if (sigmask != NULL) {
     if (pthread_sigmask(SIG_SETMASK, sigmask, &saved_mask) == 0) {
       mask_applied = true;
     }
   }
 
+#ifdef __linux__
+  // firebox#MW3 — the clock's place in the list, filled in even without a
+  // timeout, so that it takes one store to make the wait a zero-length one.
+  size_t clock_slot = nsubscriptions;
+  if (subscriptions[nsubscriptions - 1].u.tag == __WASI_EVENTTYPE_CLOCK)
+    clock_slot--;
+  else
+    subscriptions[clock_slot] = (__wasi_subscription_t){
+        .u.tag = __WASI_EVENTTYPE_CLOCK,
+        .u.u.clock.id = __WASI_CLOCKID_REALTIME,
+    };
+  bool handler_ran = false;
+#endif
+
   // Execute poll().
   __wasi_size_t nevents;
+#ifdef __linux__
+  __wasi_event_t events[nsubscriptions + 1];
+#else
   __wasi_event_t events[nsubscriptions];
+#endif
   // firebox#TWX — POSIX XSH 2.9.5 cancellation point. Observe an
   // already-pending cancel BEFORE parking in the host await.
   __cloudlibc_testcancel();
 
+#ifdef __linux__
+  // firebox#MW3 — the mask above ran the handler of a signal that was already
+  // pending. GNU make's jobserver waits like this, with no timeout, for the
+  // SIGCHLD of a child that has just ended, and slept for good.
+  if (mask_applied && __cloudlibc_handler_ran_since(tick)) {
+    subscriptions[clock_slot].u.u.clock.timeout = 0;
+    nsubscriptions = clock_slot + 1;
+    handler_ran = true;
+  }
+#endif
   __wasi_errno_t error =
       __wasi_poll_oneoff(subscriptions, events, nsubscriptions, &nevents);
 
@@ -203,6 +253,18 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
     }
   }
 
+#ifdef __linux__
+  if (handler_ran) {
+    bool any = false;
+    for (size_t i = 0; i < nevents; ++i)
+      any |= marks_set(&events[i]);
+    if (!any) {
+      errno = EINTR;
+      return -1;
+    }
+  }
+#endif
+
   // Build result sets from poll_oneoff events. Only now, after every failure
   // return, are the caller's sets touched: POSIX leaves them unspecified on
   // error, and not clobbering them is the kinder reading.
@@ -217,6 +279,11 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
   int ready = 0;
   for (size_t i = 0; i < nevents; ++i) {
     const __wasi_event_t *event = &events[i];
+#ifdef __linux__
+    if (!marks_set(event))
+      continue;
+    fd_set *set = event->type == __WASI_EVENTTYPE_FD_READ ? readfds : writefds;
+#else
     fd_set *set;
     if (event->type == __WASI_EVENTTYPE_FD_READ)
       set = readfds;
@@ -224,18 +291,6 @@ int pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,
       set = writefds;
     else
       continue;
-    // firebox#2W2 — a conditions-only event (see poll.c) marks the set
-    // Linux's select marks for that condition: POLLIN_SET holds POLLHUP and
-    // POLLERR, POLLOUT_SET holds POLLERR. A hangup is not writability.
-    // Linux family only: legacy frozen (#B16 RET, firebox#9VQ).
-#ifdef __linux__
-    if (event->fd_readwrite.flags & __WASI_EVENTRWFLAGS_FD_READWRITE_NOT_READY) {
-      __wasi_eventrwflags_t f = event->fd_readwrite.flags;
-      bool counts = (f & __WASI_EVENTRWFLAGS_FD_READWRITE_ERROR) ||
-                    (set == readfds && (f & __WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP));
-      if (!counts)
-        continue;
-    }
 #endif
     int fd = (int)(intptr_t)event->userdata;
     unsigned long bit = 1UL << (fd % FDMASK_BITS);

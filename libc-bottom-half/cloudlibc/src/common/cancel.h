@@ -94,6 +94,25 @@ static inline int __cloudlibc_cp_tick(void) {
   return &__fbx_cancel_nudge_tick != 0 ? __fbx_cancel_nudge_tick() : 0;
 }
 
+// firebox#MW3 — a wait that installs its own signal mask (pselect, ppoll,
+// epoll_pwait): did a handler run on this thread since `tick`, taken before
+// the mask went in? A signal that was already pending when the mask unblocked
+// it has run its handler by then, and nothing is left to end the wait. The call
+// then asks the host with a zero timeout, returns what is ready, as Linux does,
+// and EINTR if nothing is. Returning EINTR without asking would hide a ready
+// descriptor for as long as a signal is pending at every call.
+//
+// Ask IMMEDIATELY before the wait's import, after __cloudlibc_testcancel. A
+// handler runs only inside an import or at a loop header (the runtime polls
+// for signals there), so with neither between this question and the wait's
+// import there is no gap (hence the clock slot filled in beforehand, and one
+// store after the question): a signal that comes later finds the import, and the
+// runtime ends a never-restart wait for a handler run on its way in. An
+// ignored signal does not count, because no handler ran.
+static inline int __cloudlibc_handler_ran_since(int tick) {
+  return __cloudlibc_cp_tick() != tick;
+}
+
 // After `error` came back from the import issued at `tick`: 1 to issue it
 // again. Acts on an enabled pending cancel first (never returns then).
 static inline int __cloudlibc_cp_restart(__wasi_errno_t error, int tick,
