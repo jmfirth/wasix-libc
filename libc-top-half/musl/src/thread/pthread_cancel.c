@@ -84,10 +84,12 @@ void __testcancel()
  * restarted (Linux: sock_intr_errno). timeout_option names the option that
  * applies to the call's direction, or is negative for a non-socket call;
  * a non-socket descriptor answers the query with an error and restarts. */
+#ifdef __linux__ /* older family: in sigaction.c, firebox#R0J */
 hidden int __fbx_cancel_nudge_tick(void)
 {
 	return __pthread_self()->sigdispatch_tick;
 }
+#endif
 
 hidden int __fbx_cancel_nudge_restartable(int tick, int fd, int timeout_option)
 {
