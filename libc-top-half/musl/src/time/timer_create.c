@@ -602,12 +602,16 @@ extern int32_t __wasilibc_thread_signal_posix_timer(int32_t tid, int32_t signo);
  * concurrency 7-8 and overrun 0. glibc spawns per expiry; POSIX allows both,
  * and musl is the libc Firebox is. The thread consumes the SENT expiry before
  * each call; it exits when none is waiting. */
+/* It starts with every signal blocked, but the function it calls may unblock
+ * some, so it takes the lock as the program's own calls do. */
+static void fbx_api_lock(void);
+static void fbx_api_unlock(void);
 static void *fbx_notify_thread(void *p)
 {
 	int idx = (int)(intptr_t)p - 1;
 	unsigned gen;
 	struct fbx_timer *t = &g_timers[idx];
-	pthread_mutex_lock(&g_lock);
+	fbx_api_lock();
 	gen = t->gen;
 	for (;;) {
 		if (!t->in_use || t->gen != gen || t->state != FBX_SENT) break;
@@ -617,14 +621,14 @@ static void *fbx_notify_thread(void *p)
 		void (*fn)(union sigval) = t->notify_fn;
 		union sigval v = t->value;
 		fbx_kick();
-		pthread_mutex_unlock(&g_lock);
+		fbx_api_unlock();
 		fn(v);
-		pthread_mutex_lock(&g_lock);
+		fbx_api_lock();
 	}
 	/* timer_create reuses no slot whose helper flag is set, so the flag is
 	 * this thread's whatever happened to the timer meanwhile. */
 	t->helper = 0;
-	pthread_mutex_unlock(&g_lock);
+	fbx_api_unlock();
 	return 0;
 }
 
