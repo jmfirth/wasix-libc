@@ -15,6 +15,7 @@
 #define FBX_HOST_NOTE_MAGIC 0x314e4246u /* "FBN1" */
 #define FBX_NOTE_MASK    1u
 #define FBX_NOTE_PENDING 2u
+#define FBX_NOTE_TARGET  4u /* with PENDING: self and ent_to are there */
 
 /* All sizes are the same at both widths. */
 struct __fbx_host_note {
@@ -43,6 +44,11 @@ struct __fbx_host_note {
 	uint32_t ent_size;
 	uint32_t list_stride, list_ent;
 	uint32_t timer_count, timer_stride, timer_signo, timer_notify, timer_state;
+	/* firebox#282: at ent_to in a ring's record is a pointer, 0 for a signal
+	 * sent to the process, or the thread it was sent to. Of those only the
+	 * calling thread's, which is self, outlive the exec. */
+	uint64_t self;
+	uint32_t ent_to;
 
 	/* A handler that runs inside the call may fork. */
 	void *outer;
@@ -50,7 +56,9 @@ struct __fbx_host_note {
 
 _Static_assert(offsetof(struct __fbx_host_note, own_set) == 16
 	&& offsetof(struct __fbx_host_note, std_stride) == 88
-	&& offsetof(struct __fbx_host_note, timer_state) == 140, "the host reads this");
+	&& offsetof(struct __fbx_host_note, timer_state) == 140
+	&& offsetof(struct __fbx_host_note, self) == 144
+	&& offsetof(struct __fbx_host_note, ent_to) == 152, "the host reads this");
 
 hidden void __fbx_note_mask(struct __fbx_host_note *, const sigset_t *);
 hidden void __fbx_note_pending(struct __fbx_host_note *);

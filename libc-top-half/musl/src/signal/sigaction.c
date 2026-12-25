@@ -1167,7 +1167,9 @@ hidden void __fbx_note_pending(struct __fbx_host_note *n)
 {
 	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
 	memset(n, 0, sizeof *n);
-	n->what = FBX_NOTE_PENDING;
+	n->what = FBX_NOTE_PENDING | FBX_NOTE_TARGET;
+	n->self = (uintptr_t)__pthread_self();
+	n->ent_to = offsetof(struct __fbx_sigq_ent, to);
 	n->ent_size = sizeof(struct __fbx_sigq_ent);
 	if (vp) {
 		n->own_set = (uintptr_t)vp->words;
