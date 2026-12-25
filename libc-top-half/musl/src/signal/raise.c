@@ -29,13 +29,11 @@ int __wasm_raise_self(int sig);
  * sigpending() must keep reporting the signal pending until sigwait()/
  * sigtimedwait() have accepted all N (Open POSIX sigwait/2-1). The RT-signal
  * FIFO ring (__fbx_rtsigq) is that depth's source of truth; until now it was
- * fed only by sigqueue(). __fbx_rtsigq_push no-ops (returns 0) for a non-RT
+ * fed only by sigqueue(). __fbx_sigq_push no-ops (returns 0) for a non-RT
  * signal. __wasm_thread_sig_blocked reports whether this raise will PEND
  * rather than dispatch — since firebox#35F it is the SINGLE authority, and
  * carries __block_all_sigs/__block_app_sigs windows too (the process-wide
  * __wasm_signals_blocked term that used to sit beside it is deleted). */
-extern int __fbx_rtsigq_push(int sig, union sigval value, int code,
-                             pid_t pid, uid_t uid);
 extern int __wasm_thread_sig_blocked(int sig);
 #endif
 
@@ -100,7 +98,7 @@ int raise(int sig)
 	    (sig >= 1 && sig <= 31 && sig != SIGKILL && sig != SIGSTOP)) {
 		union sigval sv;
 		memset(&sv, 0, sizeof sv);
-		(void)__fbx_rtsigq_push(sig, sv, SI_TKILL, getpid(), getuid());
+		(void)__fbx_sigq_push(__pthread_self(), sig, sv, SI_TKILL, getpid(), getuid(), 0);
 	}
 	/* firebox#90Y — honor the C raise() contract: 0 on success, -1 with
 	 * errno set on failure (the raw __wasi_errno_t was previously returned

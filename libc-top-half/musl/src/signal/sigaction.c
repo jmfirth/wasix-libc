@@ -807,9 +807,14 @@ struct __fbx_sigq_ent {
 	 * timer_t value), so the consumer can report si_timerid/si_overrun and
 	 * settle exactly that timer. 0 for every other code. */
 	int   timer;
+	/* firebox#282: the thread it was sent to, or 0 for the process. */
+	struct pthread *to;
 };
 struct __fbx_sigq {
-	volatile int lock[1];   /* futex lock, same discipline as __eintr_handler_lock */
+	/* Every dispatch takes it. A loop or a host call while it is held is where the
+	 * host starts a handler, which then waits for its own thread: only with all
+	 * signals blocked (__fbx_sigq_lock). */
+	volatile int lock[1];
 	int head;               /* index of the FIFO head */
 	int count;              /* live entries (0..__FBX_SIGQ_DEPTH) */
 	struct __fbx_sigq_ent ent[__FBX_SIGQ_DEPTH];
@@ -839,7 +844,7 @@ static struct __fbx_sigq __fbx_rtsigq[__FBX_RTSIG_N];
  * Same residual as the RT rings (#YBR): an instance the host disposes of
  * without entering the guest leaves its record behind. */
 struct __fbx_stdsigq {
-	volatile int lock[1];
+	volatile int lock[1];   /* as above: no loop, no host call while it is held */
 	int full;
 	struct __fbx_sigq_ent ent;
 };
@@ -925,16 +930,24 @@ int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
 
 int __fbx_rtsigq_push(int sig, union sigval value, int code,
                       pid_t pid, uid_t uid) {
-	return __fbx_rtsigq_push_timer(sig, value, code, pid, uid, 0);
+	return __fbx_sigq_push(0, sig, value, code, pid, uid, 0);
 }
 
 /* firebox#SGV — __fbx_rtsigq_push carrying the generating timer (SI_TIMER). */
 int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
                             pid_t pid, uid_t uid, int timer) {
+	return __fbx_sigq_push(0, sig, value, code, pid, uid, timer);
+}
+
+/* firebox#282: Linux has one queue for each thread and one for the process.
+ * Here they share the table, and a record says which it is in. A standard
+ * signal's one slot is shared too (it has no depth to get wrong). */
+hidden int __fbx_sigq_push(struct pthread *to, int sig, union sigval value, int code,
+                           pid_t pid, uid_t uid, int timer) {
 	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
 	if (vp) {
 		struct __fbx_sigq_ent e = { .value = value, .code = code, .pid = pid,
-		                            .uid = uid, .timer = timer };
+		                            .uid = uid, .timer = timer, .to = to };
 		if (__fbx_sig_is_std(sig)) {
 			if (__fbx_std_code_kept(code) && !(vp->std_full & 1u << sig)) {
 				vp->std[sig] = e;
@@ -977,6 +990,7 @@ int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
 		q->ent[tail].pid   = pid;
 		q->ent[tail].uid   = uid;
 		q->ent[tail].timer = timer;
+		q->ent[tail].to    = to;
 		q->count++;
 	}
 	UNLOCK(q->lock);
@@ -992,6 +1006,80 @@ int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
  * the same way. An SI_TIMER record reports si_timerid (si_overrun is filled
  * by __fbx_timer_signal_consumed at the consumption point). */
 int __fbx_rtsigq_pop_si(int sig, siginfo_t *si) {
+	return __fbx_sigq_take(sig, si, FBX_SIGQ_MINE) != 0;
+}
+
+/* A loop is a place where the host can start a handler, which would wait for
+ * the queue's lock that its own thread holds. So all signals are blocked before
+ * the lock is taken (as for #HXF). One that comes meanwhile is marked pending,
+ * and who calls these functions calls __wasm_drain_pending_sigs() afterwards.
+ * Not here: between a record that was taken and its handler's frame no other
+ * handler may run. */
+static void __fbx_sigq_lock(struct __fbx_sigq *q, unsigned long *mask) {
+	__block_all_sigs(mask);
+	LOCK(q->lock);
+}
+
+static inline void __wasm_restore_handler_mask(const unsigned long *saved);
+
+static void __fbx_sigq_unlock(struct __fbx_sigq *q, const unsigned long *mask) {
+	UNLOCK(q->lock);
+	__wasm_restore_handler_mask(mask);
+}
+
+/* The place, from the head, of the record that `whose` names, or -1. With the
+ * queue's lock. A thread's own come before the process's, as on Linux. */
+static int __fbx_sigq_find(const struct __fbx_sigq *q, int whose) {
+	struct pthread *self = __pthread_self();
+	int found = -1;
+	for (int n = 0; n < q->count; n++) {
+		struct pthread *to = q->ent[(q->head + n) % __FBX_SIGQ_DEPTH].to;
+		if (whose == FBX_SIGQ_ALL || (to == self && to && (whose & FBX_SIGQ_THREAD)))
+			return n;
+		if (!to && (whose & FBX_SIGQ_PROCESS)) {
+			if (!(whose & FBX_SIGQ_THREAD)) return n;
+			if (found < 0) found = n;
+		}
+	}
+	return found;
+}
+
+/* Close the gap that a record taken at place `n` leaves. With the lock. */
+static void __fbx_sigq_remove(struct __fbx_sigq *q, int n) {
+	for (; n > 0; n--)
+		q->ent[(q->head + n) % __FBX_SIGQ_DEPTH] = q->ent[(q->head + n - 1) % __FBX_SIGQ_DEPTH];
+	q->head = (q->head + 1) % __FBX_SIGQ_DEPTH;
+	q->count--;
+}
+
+int __fbx_rtsigq_count(int sig);
+
+hidden int __fbx_sigq_left(int sig, int whose) {
+	if (!__fbx_rtsigq_count(sig)) return 0;
+	/* A vfork child's set is one. */
+	if (__fbx_vfork_pend) return 1;
+	struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
+	unsigned long mask[_NSIG/(8*sizeof(long))];
+	__fbx_sigq_lock(q, mask);
+	int n = __fbx_sigq_find(q, whose);
+	__fbx_sigq_unlock(q, mask);
+	return n >= 0;
+}
+
+hidden void __fbx_sigq_drop_thread(struct pthread *t) {
+	for (int i = 0; i < __FBX_RTSIG_N; i++) {
+		struct __fbx_sigq *q = &__fbx_rtsigq[i];
+		if (!__atomic_load_n(&q->count, __ATOMIC_ACQUIRE)) continue;
+		unsigned long mask[_NSIG/(8*sizeof(long))];
+		__fbx_sigq_lock(q, mask);
+		for (int n = 0; n < q->count; )
+			if (q->ent[(q->head + n) % __FBX_SIGQ_DEPTH].to == t) __fbx_sigq_remove(q, n);
+			else n++;
+		__fbx_sigq_unlock(q, mask);
+	}
+}
+
+hidden int __fbx_sigq_take(int sig, siginfo_t *si, int whose) {
 	if (!si) return 0;
 	struct __fbx_sigq_ent e;
 	int got = 0;
@@ -1009,14 +1097,15 @@ int __fbx_rtsigq_pop_si(int sig, siginfo_t *si) {
 		}
 	} else if (__fbx_sig_is_rt(sig)) {
 		struct __fbx_sigq *q = &__fbx_rtsigq[sig - __FBX_RTSIG_MIN];
-		LOCK(q->lock);
-		if (q->count > 0) {
-			e = q->ent[q->head];
-			q->head = (q->head + 1) % __FBX_SIGQ_DEPTH;
-			q->count--;
+		unsigned long mask[_NSIG/(8*sizeof(long))];
+		__fbx_sigq_lock(q, mask);
+		int n = __fbx_sigq_find(q, whose);
+		if (n >= 0) {
+			e = q->ent[(q->head + n) % __FBX_SIGQ_DEPTH];
+			__fbx_sigq_remove(q, n);
 			got = 1;
 		}
-		UNLOCK(q->lock);
+		__fbx_sigq_unlock(q, mask);
 	}
 	if (!got) return 0;
 	memset(si, 0, sizeof *si);
@@ -1030,10 +1119,11 @@ int __fbx_rtsigq_pop_si(int sig, siginfo_t *si) {
 		si->si_pid   = e.pid;
 		si->si_uid   = e.uid;
 	}
-	return 1;
+	return e.to ? FBX_SIGQ_THREAD : FBX_SIGQ_PROCESS;
 }
 
-/* Live queued-record count for RT signal `sig` (0 for a non-RT signal). */
+/* Live queued-record count for RT signal `sig` (0 for a non-RT signal), for the
+ * process and all its threads. */
 int __fbx_rtsigq_count(int sig) {
 	if (!__fbx_sig_is_rt(sig)) return 0;
 	struct __fbx_vfork_pend *vp = __fbx_vfork_pend;
@@ -1175,7 +1265,7 @@ hidden int __fbx_vfork_tkill_lender(int sig)
 	memset(&none, 0, sizeof none);
 	/* Realtime instances queue; a full queue coalesces, as for any tkill. */
 	void *window = __fbx_vfork_window_shut();
-	(void)__fbx_rtsigq_push(sig, none, SI_TKILL, pid, uid);
+	(void)__fbx_sigq_push(self, sig, none, SI_TKILL, pid, uid, 0);
 	__fbx_vfork_window_open(window);
 	a_or((volatile int *)&self->pending_sigs[(sig - 1) / 32], 1 << ((sig - 1) % 32));
 	return 1;
@@ -1212,15 +1302,16 @@ hidden int __fbx_vfork_notify_lender(pid_t registrant, int sig, union sigval val
 	pid_t pid = getpid();
 	if (registrant == pid) return 0;
 	uid_t uid = getuid();
-	void *window = __fbx_vfork_window_shut();
-	int full = __fbx_rtsigq_push(sig, value, code, pid, uid);
-	__fbx_vfork_window_open(window);
-	if (full) return 1;
 	struct __fbx_sig_vfork_undo *u = __fbx_sig_undo;
 	while (u && u->outer) u = u->outer;
 	struct pthread *self = __pthread_self();
 	unsigned long bit = 1UL << (sig - 1) % (8 * sizeof(long));
-	if (u && self && !(u->blocked[(sig - 1) / (8 * sizeof(long))] & bit))
+	int here = u && self && !(u->blocked[(sig - 1) / (8 * sizeof(long))] & bit);
+	void *window = __fbx_vfork_window_shut();
+	int full = __fbx_sigq_push(here ? self : 0, sig, value, code, pid, uid, 0);
+	__fbx_vfork_window_open(window);
+	if (full) return 1;
+	if (here)
 		a_or((volatile int *)&self->pending_sigs[(sig - 1) / 32], 1 << ((sig - 1) % 32));
 	else
 		(void)__wasi_proc_signal((__wasi_pid_t)registrant, (__wasi_signal_t)sig);
@@ -2726,13 +2817,17 @@ void __wasm_deliver_pending_rt_inline(void) {
 	 * that stood here is gone; the per-signal `__wasm_thread_sig_blocked(s)`
 	 * test in the loop below is the same predicate, correctly scoped to THIS
 	 * thread, and now also carries __block_all_sigs/__block_app_sigs. */
+	int looked = 0;
 	for (int s = __FBX_RTSIG_MIN; s <= __FBX_RTSIG_MAX; s++) {
 		if (__fbx_rtsigq_count(s) <= 0) continue;
+		looked = 1;
+		if (!__fbx_sigq_left(s, FBX_SIGQ_MINE)) continue;
 		if (!__fbx_handler_installed(s)) continue;
 		if (__wasm_in_handler[s] > 0) continue;
 		if (__wasm_thread_sig_blocked(s)) continue;
 		__fbx_dispatch_signal(s, 0, 0);
 	}
+	if (looked) __wasm_drain_pending_sigs();
 }
 
 /* firebox#XH1 — deliver every signal PENDED on this thread, synchronously in
@@ -2929,6 +3024,7 @@ int __wasm_inline_delivery_end_restart(void) {
  * that does not overlap the handler body). */
 int __wasm_signal_self(int sig, int code) {
 	if (sig < 1 || sig >= _NSIG) return 0;
+	struct pthread *to = code == SI_TKILL ? __pthread_self() : 0;
 	if (__wasm_in_any_handler() > 0) {
 		/* IN-HANDLER cases: each accepted RT raise owns one ring record, and
 		 * a standard one its single slot (firebox#YZ2: the caller's pid and
@@ -2942,7 +3038,7 @@ int __wasm_signal_self(int sig, int code) {
 			 * enqueue too. Keep its depth before recording the pending bit. */
 			if (__fbx_sig_is_rt(sig) || __fbx_sig_is_std(sig)) {
 				union sigval sv = {0};
-				(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
+				(void)__fbx_sigq_push(to, sig, sv, code, getpid(), getuid(), 0);
 			}
 			__wasm_pend_signal(sig);
 			return 1;
@@ -2952,7 +3048,7 @@ int __wasm_signal_self(int sig, int code) {
 		if (__wasm_nodefer_active[sig] > 0) {
 			if (__fbx_sig_is_rt(sig) || __fbx_sig_is_std(sig)) {
 				union sigval sv = {0};
-				(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
+				(void)__fbx_sigq_push(to, sig, sv, code, getpid(), getuid(), 0);
 			}
 			__fbx_dispatch_signal(sig, 0, 0);
 			return 1;
@@ -2971,7 +3067,7 @@ int __wasm_signal_self(int sig, int code) {
 			 * handler (#VYD): enqueue this instance before dispatch. */
 			if (__fbx_sig_is_rt(sig) || __fbx_sig_is_std(sig)) {
 				union sigval sv = {0};
-				(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
+				(void)__fbx_sigq_push(to, sig, sv, code, getpid(), getuid(), 0);
 			}
 			__fbx_dispatch_signal(sig, 0, 0);
 			return 1;
@@ -3016,7 +3112,7 @@ int __wasm_signal_self(int sig, int code) {
 	{
 		union sigval sv;
 		memset(&sv, 0, sizeof sv);
-		(void)__fbx_rtsigq_push(sig, sv, code, getpid(), getuid());
+		(void)__fbx_sigq_push(to, sig, sv, code, getpid(), getuid(), 0);
 	}
 	__fbx_dispatch_signal(sig, 0, 0);
 	__wasm_deliver_pending_rt_inline();
@@ -3436,9 +3532,10 @@ static void __fbx_discard_ignored(int sig, const struct sigaction *sa)
 	}
 	if (!found) return;
 	siginfo_t si;
-	while (__fbx_rtsigq_pop_si(sig, &si)) __fbx_note_consumed(sig, &si);
+	while (__fbx_sigq_take(sig, &si, FBX_SIGQ_ALL)) __fbx_note_consumed(sig, &si);
 	while (__fbx_signal_info_fill_si(sig, 0) >= 2);
 	__fbx_note_consumed(sig, NULL);
+	__wasm_drain_pending_sigs();
 }
 
 int __sigaction(int sig, const struct sigaction *restrict sa, struct sigaction *restrict old)
@@ -3722,8 +3819,10 @@ static void __fbx_handler_frames_unwind(int keep, int rearm) {
 		/* A jump may abandon an RT ring drain after consuming only its
 		 * first record. The remaining instances are still pending on Linux;
 		 * re-arm their bit so restoring the saved mask can deliver them. */
-		if (rearm && __fbx_rtsigq_count(f->sig) > 0)
+		if (rearm && __fbx_sigq_left(f->sig, FBX_SIGQ_THREAD))
 			__fbx_rtsig_repend(f->sig);
+		if (rearm && __fbx_sigq_left(f->sig, FBX_SIGQ_PROCESS))
+			a_or(__fbx_process_pending((f->sig - 1) / 32), 1 << (f->sig - 1) % 32);
 	}
 	__fbx_handler_frame_count = keep;
 }

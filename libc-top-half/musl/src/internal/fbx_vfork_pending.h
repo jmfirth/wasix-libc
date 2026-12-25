@@ -54,6 +54,20 @@ static inline volatile int *__fbx_thread_pending(struct pthread *t, int w)
 hidden __wasi_tid_t __fbx_self_delivery_tid(void);
 hidden int __fbx_vfork_tkill_lender(int sig);
 hidden void *__fbx_vfork_window_shut(void);
+
+/* firebox#282: whose records of a signal (sigaction.c). A realtime signal sent
+ * to a thread is that thread's; the process's may be taken by any thread. */
+enum { FBX_SIGQ_PROCESS = 1, FBX_SIGQ_THREAD = 2, FBX_SIGQ_MINE = 3, FBX_SIGQ_ALL = 4 };
+/* Queue a record for thread `to`, or with 0 for the process. */
+hidden int __fbx_sigq_push(struct pthread *to, int sig, union sigval value, int code,
+                           pid_t pid, uid_t uid, int timer);
+/* Take the calling thread's oldest record of `sig`, else the process's, of those
+ * `whose` names. Returns whose it was, or 0. */
+hidden int __fbx_sigq_take(int sig, siginfo_t *si, int whose);
+/* Are there records of realtime `sig` that `whose` names? */
+hidden int __fbx_sigq_left(int sig, int whose);
+/* `t` ends, or begins where another one was: what was sent to it is gone. */
+hidden void __fbx_sigq_drop_thread(struct pthread *t) __attribute__((__weak__));
 hidden void __fbx_vfork_window_open(void *window);
 /* A process-directed signal for a process this vfork child borrows from. */
 hidden int __fbx_vfork_notify_lender(pid_t registrant, int sig, union sigval value, int code);

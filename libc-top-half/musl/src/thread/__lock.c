@@ -114,8 +114,8 @@ hidden void __firebox_deregister_held_lock(volatile int *l)
 	 * place where a signal is taken (the runtime's signal poll), and here the
 	 * lock is still held: a handler that needs it waits for its own thread.
 	 * The signal queues' locks (sigaction.c) are taken by every dispatch, and
-	 * their sections hold no other loop and no host call, so with this no
-	 * handler can start inside one. */
+	 * their sections hold no other loop and no host call, or block all signals
+	 * first, so with this no handler can start inside one. */
 	if (n && self->firebox_held_locks[n - 1] == l) {
 		self->firebox_held_locks[n - 1] = 0;
 		self->firebox_held_locks_count = n - 1;

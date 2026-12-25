@@ -22,6 +22,7 @@
 #include <stdalign.h>
 #ifndef __wasilibc_unmodified_upstream
 #include "fbx_fncall.h"  /* firebox#DFZ */
+#include "fbx_vfork_pending.h"
 #endif
 
 static void dummy_0()
@@ -229,6 +230,8 @@ _Noreturn void __pthread_exit(void *result)
 	 * resetting need_locks below. */
 	self->tid = 0;
 	UNLOCK(self->killlock);
+	/* firebox#282: what was sent to this thread goes with it, as on Linux. */
+	if (__fbx_sigq_drop_thread) __fbx_sigq_drop_thread(self);
 
 #ifdef __wasilibc_unmodified_upstream
 	/* Process robust list in userspace to handle non-pshared mutexes
@@ -748,6 +751,8 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	new->stack_size = stack - stack_limit;
 	new->guard_size = guard;
 	new->self = new;
+	/* firebox#282: one sent to an ended thread whose memory this was. */
+	if (__fbx_sigq_drop_thread) __fbx_sigq_drop_thread(new);
 	new->tsd = (void *)tsd;
 	new->locale = &libc.global_locale;
 	if (attr._a_detach) {

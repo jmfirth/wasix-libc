@@ -18,8 +18,6 @@
  * the target could see. Feed the ring here (threads share linear memory) + set
  * the TARGET thread's pending bit so its next raise()/syscall boundary drains
  * the queued instances. __fbx_rtsigq_push no-ops for a non-RT signal. */
-extern int __fbx_rtsigq_push(int sig, union sigval value, int code,
-                             pid_t pid, uid_t uid);
 extern volatile int __wasm_pending_sigs[];
 int __wasm_signal_self(int sig, int code);
 int __wasm_thread_sig_blocked(int sig);
@@ -80,7 +78,7 @@ int pthread_kill(pthread_t t, int sig)
 		pid_t pid = getpid();
 		uid_t uid = getuid();
 		void *window = __fbx_vfork_window_shut();
-		(void)__fbx_rtsigq_push(sig, sv, SI_TKILL, pid, uid);
+		(void)__fbx_sigq_push(t, sig, sv, SI_TKILL, pid, uid, 0);
 		__fbx_vfork_window_open(window);
 		int word = (sig - 1) / 32;
 		int bit  = 1 << ((sig - 1) % 32);

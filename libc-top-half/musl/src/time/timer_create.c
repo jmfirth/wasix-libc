@@ -247,13 +247,12 @@ int timer_create(clockid_t clk, struct sigevent *restrict evp, timer_t *restrict
 #include <common/clock.h>
 #include <wasi/api.h>
 #include "fbx_host_note.h"
+#include "fbx_vfork_pending.h"
 
 /* Cross-thread signal delivery + RT-depth machinery (shared with raise.c /
- * pthread_kill.c / sigtimedwait.c). __fbx_rtsigq_push_timer records an
+ * pthread_kill.c / sigtimedwait.c). __fbx_sigq_push records an
  * SI_TIMER siginfo for a realtime signal (and nothing for a standard one).
  * __wasm_pending_sigs[] is the process-wide pending bitmask. */
-extern int __fbx_rtsigq_push_timer(int sig, union sigval value, int code,
-                                   pid_t pid, uid_t uid, int timer);
 extern volatile int __wasm_pending_sigs[];
 
 #define FBX_TIMER_MAX 512   /* > 256 so timer_create/speculative/2-1 never
@@ -671,8 +670,8 @@ static void fbx_deliver(const struct fbx_deliver *d)
 		 * pending depth (mirrors pthread_kill.c's RT feed). */
 		int word = (sig - 1) / 32;
 		int bit  = 1 << ((sig - 1) % 32);
-		(void)__fbx_rtsigq_push_timer(sig, d->value, SI_TIMER, getpid(), getuid(),
-		                              d->timer);
+		(void)__fbx_sigq_push(d->owner, sig, d->value, SI_TIMER, getpid(), getuid(),
+		                      d->timer);
 		/* firebox#KFC — the owner's own set only: this expiry is directed
 		 * at the owner thread, and the process-wide word is the process's
 		 * set, where a sibling's sigwait would take it. fbx_shows_pending

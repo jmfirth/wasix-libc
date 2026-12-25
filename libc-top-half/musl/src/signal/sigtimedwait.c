@@ -70,16 +70,15 @@ int sigtimedwait(const sigset_t *restrict mask, siginfo_t *restrict si, const st
 
 /* The process's pending set (a thread's own set is self->pending_sigs[]). */
 extern volatile int __wasm_pending_sigs[];
+void __wasm_drain_pending_sigs(void);
 
 /* firebox#C2Q/#HPT — guest-side RT-signal siginfo FIFO (defined in
  * sigaction.c). The synchronous accept here is a CONSUMER of the same queue
  * the SA_SIGINFO async dispatch drains, so a sigqueue'd RT si_value is handed
  * back here too (sigwaitinfo/7-1: lowest-numbered RT signal first via the
  * low-to-high scan in __sigtw_claim, FIFO within a signal via the ring). */
-extern int __fbx_rtsigq_pop_si(int sig, siginfo_t *si);
 __attribute__((__visibility__("hidden")))
 int __fbx_signal_info_fill_si(int sig, siginfo_t *si);
-extern int __fbx_rtsigq_count(int sig);
 
 /* Try to atomically claim a pending signal that is a member of `set`,
  * preferring the LOWEST-numbered signal (POSIX leaves selection unspecified
@@ -166,9 +165,13 @@ static void __sigtw_set_acceptance(const sigset_t *set, int on)
  * __fbx_note_consumed has the whole contract). */
 extern void __fbx_timer_signal_consumed(int sig, siginfo_t *si) __attribute__((__weak__));
 
-/* Returns 1 when the host still holds more records for `sig` (firebox#2FX,
- * CMQ) and leaves it to the caller to re-pend it, 0 when it doesn't, and -1 when
- * the mark stood for no signal at all.
+/* Fill in the signal that was claimed from this thread's set (`*own`) or from the
+ * process's. Returns 1 when more are left there and the caller must re-pend it,
+ * 0 when not, and -1 when the mark stood for no signal at all.
+ *
+ * firebox#282 — a thread takes its own records and the process's, and counts what
+ * is left of the same kind: another thread's are none of its business. `*own`
+ * says afterwards whose the record was.
  *
  * firebox#9FX — a host that marks the signal itself does it in one step with
  * handing out the record. Doing it here once more could come after another thread
@@ -181,11 +184,11 @@ extern void __fbx_timer_signal_consumed(int sig, siginfo_t *si) __attribute__((_
  * with pthread_kill() of the same signal. Such a mark is not a signal
  * (the handler path has the same rule, sigaction.c #PNB). It was returned as one,
  * with no value and SI_USER, in the place of one that stayed queued. Only the
- * process's mark: a thread's own comes with a directed signal, whose record
- * another thread may have taken, and that waiter must still return.
+ * process's mark: a thread's own is without a record when the queue was full, and
+ * still stands for one signal.
  * A vfork child has one set for both, so nothing is skipped there: its 32
  * records are for all signals together, and a mark can be without one (#NGZ). */
-static int __sigtw_fill_si(siginfo_t *si, int sig, int own)
+static int __sigtw_fill_si(siginfo_t *si, int sig, int *own)
 {
 	/* firebox#SGV — the accepted instance's record is consumed whether or not
 	 * the caller asked for it (sigtimedwait(set, NULL, ts) is valid). Leaving
@@ -200,27 +203,33 @@ static int __sigtw_fill_si(siginfo_t *si, int sig, int own)
 	 * signal's single record (SI_QUEUE, SI_ASYNCIO) pops the same way.
 	 * firebox#2FX (CMQ) — then the host's record for it (another process's
 	 * sigqueue, a queue notification, a host-coded SIGCHLD). */
-	int host_pending = 0;
-	if (!__fbx_rtsigq_pop_si(sig, si)) {
-		int host_record = __fbx_signal_info_fill_si(sig, si);
-		if (host_record) {
-			host_pending = host_record == 2;
-		} else if (!own && sig >= SIGRTMIN) {
-			return -1;
-		} else {
-			/* Minimal siginfo: only si_signo is authoritative from the libc
-			 * pending bitmask (a raise()/kill()-delivered signal carries no
-			 * queued value). si_code SI_USER matches a kill()/raise()-delivered
-			 * signal. */
-			memset(si, 0, sizeof *si);
-			si->si_signo = sig;
-			si->si_code = SI_USER;
-		}
+	int left = 0, rt = sig >= SIGRTMIN, host_record = 0;
+	if ((*own || !rt) && __fbx_sigq_take(sig, si, FBX_SIGQ_THREAD | !rt)) {
+		left = __fbx_sigq_left(sig, FBX_SIGQ_THREAD);
+	} else if ((host_record = __fbx_signal_info_fill_si(sig, si)) != 0) {
+		/* The process's mark stands for the host's records and for those
+		 * the process sent itself. The host is asked first: whether it has
+		 * more only it can say, and here one look tells the rest. */
+		left = host_record == 2;
+		if (__fbx_sigq_left(sig, FBX_SIGQ_PROCESS)) left = 1, *own = 0;
+	} else if (__fbx_sigq_take(sig, si, FBX_SIGQ_PROCESS)) {
+		left = __fbx_sigq_left(sig, FBX_SIGQ_PROCESS);
+		*own = 0;
+	} else if (!*own && rt) {
+		return -1;
+	} else {
+		/* Minimal siginfo: only si_signo is authoritative from the libc
+		 * pending bitmask (a raise()/kill()-delivered signal carries no
+		 * queued value). si_code SI_USER matches a kill()/raise()-delivered
+		 * signal. */
+		memset(si, 0, sizeof *si);
+		si->si_signo = sig;
+		si->si_code = SI_USER;
 	}
 	/* A timer's instance: SI_TIMER, si_value, si_timerid, si_overrun, and
 	 * the timer settles (POSIX: the overrun count is reset on acceptance). */
 	if (__fbx_timer_signal_consumed != NULL) __fbx_timer_signal_consumed(sig, si);
-	return host_pending;
+	return left;
 }
 
 /* Take one pending signal of `set`: its number, or 0 when none is pending.
@@ -230,15 +239,17 @@ static int __sigtw_take(const sigset_t *set, siginfo_t *si)
 	int own, sig;
 	while ((sig = __sigtw_claim(set, &own))) {
 		__sigtw_set_acceptance(set, 0);
-		int host_pending = __sigtw_fill_si(si, sig, own);
-		if (host_pending >= 0) {
+		int left = __sigtw_fill_si(si, sig, &own);
+		if (left >= 0) {
 			/* firebox#C2Q — RT depth coherence: __sigtw_claim cleared the
 			 * pending bit, but if more queued records remain for this RT
 			 * signal, re-mark it pending so the next accept finds them (FIFO
 			 * depth). A no-op for a non-RT signal or a now-empty queue (the
 			 * common single-instance case), so the standard-signal path is
 			 * behaviorally unchanged. */
-			if (host_pending || __fbx_rtsigq_count(sig) > 0) __sigtw_repend(sig, own);
+			if (left) __sigtw_repend(sig, own);
+			/* What came while the queue was locked. */
+			__wasm_drain_pending_sigs();
 			return sig;
 		}
 		__sigtw_set_acceptance(set, 1);
