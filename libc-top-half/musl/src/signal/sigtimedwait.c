@@ -166,9 +166,22 @@ static void __sigtw_set_acceptance(const sigset_t *set, int on)
  * __fbx_note_consumed has the whole contract). */
 extern void __fbx_timer_signal_consumed(int sig, siginfo_t *si) __attribute__((__weak__));
 
-/* Returns nonzero when the host still holds more records for `sig`
- * (firebox#2FX, CMQ), so the caller re-pends it. */
-static int __sigtw_fill_si(siginfo_t *si, int sig)
+/* Returns 1 when the host still holds more records for `sig` (firebox#2FX,
+ * CMQ), so the caller re-pends it, 0 when it doesn't, and -1 when the mark
+ * stood for no signal at all.
+ *
+ * firebox#A70 — the last case: every realtime signal has a record, and the
+ * record is there before its mark. A waiter that finds more records re-pends
+ * and takes them at once, so a mark can arrive when its record was already
+ * taken: another process's sigqueue() while this one waits, or kill(getpid())
+ * with pthread_kill() of the same signal. Such a mark is not a signal
+ * (the handler path has the same rule, sigaction.c #PNB). It was returned as one,
+ * with no value and SI_USER, in the place of one that stayed queued. Only the
+ * process's mark: a thread's own comes with a directed signal, whose record
+ * another thread may have taken, and that waiter must still return.
+ * A vfork child has one set for both, so nothing is skipped there: its 32
+ * records are for all signals together, and a mark can be without one (#NGZ). */
+static int __sigtw_fill_si(siginfo_t *si, int sig, int own)
 {
 	/* firebox#SGV — the accepted instance's record is consumed whether or not
 	 * the caller asked for it (sigtimedwait(set, NULL, ts) is valid). Leaving
@@ -188,6 +201,8 @@ static int __sigtw_fill_si(siginfo_t *si, int sig)
 		int host_record = __fbx_signal_info_fill_si(sig, si);
 		if (host_record) {
 			host_pending = host_record == 2;
+		} else if (!own && sig >= SIGRTMIN) {
+			return -1;
 		} else {
 			/* Minimal siginfo: only si_signo is authoritative from the libc
 			 * pending bitmask (a raise()/kill()-delivered signal carries no
@@ -202,6 +217,29 @@ static int __sigtw_fill_si(siginfo_t *si, int sig)
 	 * the timer settles (POSIX: the overrun count is reset on acceptance). */
 	if (__fbx_timer_signal_consumed != NULL) __fbx_timer_signal_consumed(sig, si);
 	return host_pending;
+}
+
+/* Take one pending signal of `set`: its number, or 0 when none is pending.
+ * This thread no longer accepts `set` when one was taken. */
+static int __sigtw_take(const sigset_t *set, siginfo_t *si)
+{
+	int own, sig;
+	while ((sig = __sigtw_claim(set, &own))) {
+		__sigtw_set_acceptance(set, 0);
+		int host_pending = __sigtw_fill_si(si, sig, own);
+		if (host_pending >= 0) {
+			/* firebox#C2Q — RT depth coherence: __sigtw_claim cleared the
+			 * pending bit, but if more queued records remain for this RT
+			 * signal, re-mark it pending so the next accept finds them (FIFO
+			 * depth). A no-op for a non-RT signal or a now-empty queue (the
+			 * common single-instance case), so the standard-signal path is
+			 * behaviorally unchanged. */
+			if (host_pending || __fbx_rtsigq_count(sig) > 0) __sigtw_repend(sig, own);
+			return sig;
+		}
+		__sigtw_set_acceptance(set, 1);
+	}
+	return 0;
 }
 
 int sigtimedwait(const sigset_t *restrict set, siginfo_t *restrict si, const struct timespec *restrict timeout)
@@ -246,20 +284,8 @@ int sigtimedwait(const sigset_t *restrict set, siginfo_t *restrict si, const str
 		 * sample-then-recheck pattern, mirroring sigsuspend). */
 		int tick = self->sigsuspend_tick;
 
-		int own;
-		int sig = __sigtw_claim(set, &own);
-		if (sig) {
-			__sigtw_set_acceptance(set, 0);
-			int host_pending = __sigtw_fill_si(si, sig);
-			/* firebox#C2Q — RT depth coherence: __sigtw_claim cleared the
-			 * pending bit, but if more queued records remain for this RT
-			 * signal, re-mark it pending so the next accept finds them (FIFO
-			 * depth). A no-op for a non-RT signal or a now-empty queue (the
-			 * common single-instance case), so the standard-signal path is
-			 * behaviorally unchanged. */
-			if (host_pending || __fbx_rtsigq_count(sig) > 0) __sigtw_repend(sig, own);
-			return sig;
-		}
+		int sig = __sigtw_take(set, si);
+		if (sig) return sig;
 
 		if (zero_timeout) {
 			/* Polled, nothing ready: POSIX EAGAIN. */
@@ -276,14 +302,9 @@ int sigtimedwait(const sigset_t *restrict set, siginfo_t *restrict si, const str
 		if (r == ETIMEDOUT) {
 			/* One last claim attempt to close the race where the signal
 			 * pended exactly as the wait timed out. */
-			sig = __sigtw_claim(set, &own);
+			sig = __sigtw_take(set, si);
+			if (sig) return sig;
 			__sigtw_set_acceptance(set, 0);
-			if (sig) {
-				int host_pending = __sigtw_fill_si(si, sig);
-				/* firebox#C2Q — RT depth coherence (see the main-loop claim). */
-				if (host_pending || __fbx_rtsigq_count(sig) > 0) __sigtw_repend(sig, own);
-				return sig;
-			}
 			errno = EAGAIN;
 			return -1;
 		}
