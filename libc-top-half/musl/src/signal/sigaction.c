@@ -2590,6 +2590,18 @@ static void __fbx_dispatch_signal(int sig, int host_entry, int from_drain) {
 	}
 }
 
+#ifndef __linux__
+/* firebox#R0J — how many handlers ran on this thread, for pselect
+ * (__cloudlibc_handler_ran_since, a weak reference). It is here, next to the
+ * count, and not in pthread_cancel.c: a static program with one thread doesn't
+ * link that file, so pselect never saw a handler and slept. Without this file
+ * no handler can run. */
+hidden int __fbx_cancel_nudge_tick(void)
+{
+	return __pthread_self()->sigdispatch_tick;
+}
+#endif
+
 #if defined(__linux__) && defined(__wasm_exception_handling__)
 /* firebox#QY4 — set when the host has said that an exception leaving a handler
  * it invoked continues into the code the signal interrupted: the host returns
