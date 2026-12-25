@@ -552,14 +552,11 @@ static size_t wasix_res_mem_end(void) {
 //
 // firebox#AZD: memory that a mapping holds counts towards RLIMIT_DATA and
 // RLIMIT_AS when malloc asks for more: all that was grown here, minus the holes.
-// mmap itself isn't refused yet (firebox#AV8). Not in the PICTHIN archive: it lies
-// in the program, and the counter in libc.so.
-#ifndef __FIREBOX_MMAN_PIC_THIN__
-extern __attribute__((__visibility__("hidden"))) uintptr_t __wasilibc_mapped;
+// mmap itself isn't refused yet (firebox#AV8). Weak: sbrk.c has the counter that is
+// read. Where this file is linked into a program or library and sbrk is in libc.so,
+// this one stays its own and nobody reads it, so those mappings don't count.
+__attribute__((__weak__, __visibility__("hidden"))) uintptr_t __wasilibc_mapped;
 #define wasix_mapped_add(n) ((void)__atomic_fetch_add(&__wasilibc_mapped, (uintptr_t)(n), __ATOMIC_RELAXED))
-#else
-#define wasix_mapped_add(n) ((void)(n))
-#endif
 static uintptr_t wasix_res_grow(size_t pages) {
     if (pages == 0) return (uintptr_t)-1;
     size_t old = __builtin_wasm_memory_grow(0, pages);

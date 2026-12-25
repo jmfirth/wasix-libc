@@ -17,6 +17,7 @@
  *   cc -shared -fPIC -o libfs_a.so fs_liba.c   (and fs_libb.c, fs_libc.c)
  */
 #define _GNU_SOURCE
+#include <sched.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -1608,6 +1609,34 @@ static int row_sbrk_beside_malloc(void)
 	return status == 0;
 }
 
+/* A thread that is refused a block past the limit takes nothing from the others. */
+static atomic_int asker_on, asker_stop;
+static void *ask_too_much(void *unused)
+{
+	(void)unused;
+	while (!asker_stop) { sbrk(1 << 30); asker_on = 1; }
+	return 0;
+}
+static int row_refused_sbrk_beside_malloc(void)
+{
+	int status = -1;
+	pid_t pid = fork();
+	if (!pid) {
+		pthread_t t;
+		if (setrlimit(RLIMIT_DATA, &(struct rlimit){256 << 20, 256 << 20})) _exit(101);
+		if (pthread_create(&t, 0, ask_too_much, 0)) _exit(102);
+		while (!asker_on) sched_yield();
+		int refused = 0;
+		for (int i = 0; i < 1000; i++) if (!malloc(100000)) refused++;
+		asker_stop = 1;
+		pthread_join(t, 0);
+		_exit(refused ? 1 : 0);
+	}
+	waitpid(pid, &status, 0);
+	snprintf(detail, sizeof detail, "status %#x: 1 malloc was refused below the limit", status);
+	return status == 0;
+}
+
 /* RLIMIT_DATA is an amount: memory that was mapped and given back before
  * doesn't count. */
 static int row_data_limit_after_mmap(void)
@@ -1732,6 +1761,7 @@ int main(int argc, char **argv)
 	ROW("data_limit_with_mmap", row_data_limit_with_mmap());
 	ROW("refused_malloc_keeps_break", row_refused_malloc_keeps_break());
 	ROW("sbrk_beside_malloc", row_sbrk_beside_malloc());
+	ROW("refused_sbrk_beside_malloc", row_refused_sbrk_beside_malloc());
 	ROW("data_limit_after_mmap", row_data_limit_after_mmap());
 	ROW("strerror_negative", row_strerror_negative());
 	ROW("thrd_sleep", row_thrd_sleep());

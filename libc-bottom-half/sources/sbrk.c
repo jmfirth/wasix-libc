@@ -112,11 +112,18 @@ static uintptr_t current_break(void) {
 // before anything else can grow — is what makes malloc work there at all.
 __attribute__((__visibility__("hidden")))
 void *__wasilibc_sbrk_aligned(uintptr_t size, uintptr_t align) {
-    // Counted before it is taken, so that two threads don't pass the limit together.
+    // Counted before it is taken, so that two threads don't pass the limit together,
+    // and only if it fits: a request past the limit must not use up the room of others.
     uintptr_t limit = __atomic_load_n(&__wasilibc_sbrk_limit, __ATOMIC_RELAXED);
-    uintptr_t used = __atomic_fetch_add(&handed_out, size, __ATOMIC_RELAXED);
-    used += __atomic_load_n(&__wasilibc_mapped, __ATOMIC_RELAXED);
-    if (used > limit || size > limit - used) goto refuse;
+    uintptr_t before = __atomic_load_n(&handed_out, __ATOMIC_RELAXED);
+    do {
+        uintptr_t used = before + __atomic_load_n(&__wasilibc_mapped, __ATOMIC_RELAXED);
+        if (limit != (uintptr_t)-1 && (used > limit || size > limit - used)) {
+            errno = ENOMEM;
+            return (void *)-1;
+        }
+    } while (!__atomic_compare_exchange_n(&handed_out, &before, before + size, 0,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 
     for (;;) {
         uintptr_t brk = current_break();
