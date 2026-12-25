@@ -6,9 +6,7 @@
 #include <fcntl.h>     /* firebox#RK5 — fcntl/F_SETFD/FD_CLOEXEC for EPOLL_CLOEXEC */
 #include <unistd.h>    /* firebox#RK5 — close, on the mark-failure path */
 #include <wasi/libc.h>
-#ifdef __linux__
 #include "pthread_impl.h"   /* firebox#MW3 — sigdispatch_tick, for epoll_pwait */
-#endif
 
 int epoll_create(int size)
 {
@@ -176,8 +174,6 @@ int epoll_pwait(int fd, struct epoll_event *ev, int cnt, int to, const sigset_t 
      * installed. */
     sigset_t saved_mask;
     int mask_applied = 0;
-#ifdef __linux__
-    /* Linux family only: legacy frozen (#B16 RET, firebox#9VQ). */
     struct pthread *self = __pthread_self();
     int tick = self->sigdispatch_tick;
     /* A pending signal that the mask unblocks ends Linux's epoll_pwait even if
@@ -191,7 +187,6 @@ int epoll_pwait(int fd, struct epoll_event *ev, int cnt, int to, const sigset_t 
             if (pending.__bits[i] & ~sigs->__bits[i])
                 ends_wait = 1;
     }
-#endif
     if (sigs != NULL) {
         if (pthread_sigmask(SIG_SETMASK, sigs, &saved_mask) == 0) {
             mask_applied = 1;
@@ -209,7 +204,6 @@ int epoll_pwait(int fd, struct epoll_event *ev, int cnt, int to, const sigset_t 
     {
         cnt = 64;
     }
-#ifdef __linux__
     /* firebox#MW3 — the mask above ran the handler of a signal that was
      * already pending: no wait, which nothing would end, but what is ready,
      * and EINTR if nothing is, as on Linux. Asked immediately before the
@@ -221,12 +215,9 @@ int epoll_pwait(int fd, struct epoll_event *ev, int cnt, int to, const sigset_t 
         cut_short = 1;
         timeout = 0;
     }
-#endif
     int error = __wasi_epoll_wait(fd, &ev2[0], cnt, timeout, &ret_val);
-#ifdef __linux__
     if (error == 0 && ret_val == 0 && cut_short)
         error = __WASI_ERRNO_INTR;
-#endif
     /* firebox#B28 — restore before touching errno below: pthread_sigmask's
      * SIG_SETMASK drain can dispatch a handler, and a handler may clobber
      * errno. Placed here so EVERY return path below is covered by one
