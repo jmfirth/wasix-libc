@@ -11,6 +11,9 @@
 #include <time.h>
 #include <wasi/libc.h>
 #ifdef __linux__
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/resource.h>
 #endif
 
@@ -31,7 +34,16 @@ static bool wants_io(const struct pollfd *pollfd) {
   return (pollfd->events & (POLLRDNORM | POLLIN | POLLWRNORM | POLLOUT | POLLRDHUP)) != 0;
 }
 
+// firebox#MW3 — poll() for ppoll() too, which includes this file: with `tick`,
+// a handler that ran on this thread since then ends the call without a wait,
+// with EINTR if nothing is ready. ppoll() cannot ask that itself: the clock
+// readings and the loops below each give a signal a place to run its handler
+// before the wait has begun.
+#ifdef __linux__
+static int poll_since(struct pollfd *fds, size_t nfds, int timeout, const int *tick) {
+#else
 int poll(struct pollfd *fds, size_t nfds, int timeout) {
+#endif
 #ifdef __linux__
   // firebox#B67 (SYS): Linux refuses more entries than RLIMIT_NOFILE with
   // EINVAL before it reads one. Here the arrays below are sized by nfds on
@@ -171,13 +183,39 @@ int poll(struct pollfd *fds, size_t nfds, int timeout) {
     };
   }
 
+#ifdef __linux__
+  // firebox#MW3 — the clock's place in the list, filled in even if this wait
+  // has none, so that it takes one store to make the wait a zero-length one.
+  size_t clock_slot = nsubscriptions;
+  if (nsubscriptions != 0 &&
+      subscriptions[nsubscriptions - 1].u.tag == __WASI_EVENTTYPE_CLOCK)
+    clock_slot--;
+  else
+    subscriptions[clock_slot] = (__wasi_subscription_t){
+        .u.tag = __WASI_EVENTTYPE_CLOCK,
+        .u.u.clock.id = __WASI_CLOCKID_REALTIME,
+    };
+  bool handler_ran = false;
+#endif
+
   // Execute poll().
   __wasi_size_t nevents;
+#ifdef __linux__
+  __wasi_event_t events[nsubscriptions + 1];
+#else
   __wasi_event_t events[nsubscriptions];
+#endif
   // firebox#TWX — POSIX XSH 2.9.5 cancellation point. Observe an
   // already-pending cancel BEFORE parking in the host await.
   __cloudlibc_testcancel();
 
+#ifdef __linux__
+  if (tick != NULL && __cloudlibc_handler_ran_since(*tick)) {
+    subscriptions[clock_slot].u.u.clock.timeout = 0;
+    nsubscriptions = clock_slot + 1;
+    handler_ran = true;
+  }
+#endif
   __wasi_errno_t error =
       __wasi_poll_oneoff(subscriptions, events, nsubscriptions, &nevents);
   if (error != 0) {
@@ -297,6 +335,11 @@ int poll(struct pollfd *fds, size_t nfds, int timeout) {
     any_demoted = true;
     continue;
   }
+#ifdef __linux__
+  // firebox#MW3 — the zero-length wait is over, whatever `sliced` says.
+  if (handler_ran)
+    sliced = false;
+#endif
   // Review F3: the slice ended with nothing to report. Re-arm every demoted
   // entry so the next round probes it for a hangup, and lengthen the slice.
   if (retval == 0 && clock_fired && sliced) {
@@ -315,6 +358,18 @@ int poll(struct pollfd *fds, size_t nfds, int timeout) {
     final_probe_done = true;
     continue;
   }
+#ifdef __linux__
+  if (retval == 0 && handler_ran) {
+    errno = EINTR;
+    return -1;
+  }
+#endif
   return retval;
   }
 }
+
+#if defined(__linux__) && !defined(FBX_PPOLL)
+int poll(struct pollfd *fds, size_t nfds, int timeout) {
+  return poll_since(fds, nfds, timeout, NULL);
+}
+#endif

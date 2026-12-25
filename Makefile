@@ -69,6 +69,9 @@ LIBC_BOTTOM_HALF_ALL_SOURCES = \
 # end of the archive, but once that LLD review lands and propagates into LLVM
 # then we don't have to do this.
 LIBC_BOTTOM_HALF_ALL_SOURCES := $(filter-out $(LIBC_BOTTOM_HALF_SOURCES)/chdir.c,$(LIBC_BOTTOM_HALF_ALL_SOURCES))
+# firebox#MW3: ppoll is in the Linux family only; here its file would be an empty
+# object, and this family's archive is frozen.
+LIBC_BOTTOM_HALF_ALL_SOURCES := $(filter-out %/cloudlibc/src/libc/poll/ppoll.c,$(LIBC_BOTTOM_HALF_ALL_SOURCES))
 LIBC_BOTTOM_HALF_ALL_SOURCES := $(LIBC_BOTTOM_HALF_ALL_SOURCES) $(LIBC_BOTTOM_HALF_SOURCES)/chdir.c
 
 # shm_open.c is included in the main libc.
