@@ -1333,6 +1333,9 @@ extern int32_t __imported_fbx_signal_info_get_full(int32_t sig, uint64_t *value,
 	__attribute__((__import_module__(__FBX_WASIX_MODULE),
 	               __import_name__("signal_info_get_full")));
 
+/* 0: the host has no record of `sig`. Else one was taken: 1 when it was the
+ * last, 2 when more are left, 3 when more are left and the host has marked the
+ * signal pending for them (firebox#9FX). An older host doesn't say 3. */
 __attribute__((__visibility__("hidden")))
 int __fbx_signal_info_fill_si(int sig, siginfo_t *si)
 {
@@ -1341,14 +1344,15 @@ int __fbx_signal_info_fill_si(int sig, siginfo_t *si)
 	int32_t code;
 	if (__imported_fbx_signal_info_get_full(sig, &value, &pid, &uid, &code, &pending))
 		return 0;
-	if (!si) return pending ? 2 : 1;
+	int left = pending & 2 ? 3 : pending ? 2 : 1;
+	if (!si) return left;
 	memset(si, 0, sizeof *si);
 	si->si_signo = sig;
 	si->si_code = code;
 	memcpy(&si->si_value, &value, sizeof si->si_value);
 	si->si_pid = (pid_t)pid;
 	si->si_uid = (uid_t)uid;
-	return pending ? 2 : 1;
+	return left;
 }
 #endif
 
@@ -3433,7 +3437,7 @@ static void __fbx_discard_ignored(int sig, const struct sigaction *sa)
 	if (!found) return;
 	siginfo_t si;
 	while (__fbx_rtsigq_pop_si(sig, &si)) __fbx_note_consumed(sig, &si);
-	while (__fbx_signal_info_fill_si(sig, 0) == 2);
+	while (__fbx_signal_info_fill_si(sig, 0) >= 2);
 	__fbx_note_consumed(sig, NULL);
 }
 

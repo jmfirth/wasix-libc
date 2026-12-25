@@ -167,8 +167,12 @@ static void __sigtw_set_acceptance(const sigset_t *set, int on)
 extern void __fbx_timer_signal_consumed(int sig, siginfo_t *si) __attribute__((__weak__));
 
 /* Returns 1 when the host still holds more records for `sig` (firebox#2FX,
- * CMQ), so the caller re-pends it, 0 when it doesn't, and -1 when the mark
- * stood for no signal at all.
+ * CMQ) and leaves it to the caller to re-pend it, 0 when it doesn't, and -1 when
+ * the mark stood for no signal at all.
+ *
+ * firebox#9FX — a host that marks the signal itself does it in one step with
+ * handing out the record. Doing it here once more could come after another thread
+ * took the rest, and the mark would stand for nothing.
  *
  * firebox#A70 — the last case: every realtime signal has a record, and the
  * record is there before its mark. A waiter that finds more records re-pends
